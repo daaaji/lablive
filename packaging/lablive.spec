@@ -3,7 +3,8 @@
 import os
 SRC = os.path.abspath(os.path.join(SPECPATH, ".."))
 HIDDEN = ["matplotlib.backends.backend_agg", "matplotlib.backends.backend_tkagg", "serial.tools.list_ports",
-          "lablive.sim"]
+          "pyvisa", "pyvisa.ctwrapper", "pyvisa.ctwrapper.highlevel",
+          "lablive.gpibdev", "lablive.cli.k2400", "lablive.sim"]
 EXCL = ["PyQt5", "PyQt6", "PySide2", "PySide6", "IPython", "jupyter", "pytest", "scipy", "pandas"]
 
 def an(script):

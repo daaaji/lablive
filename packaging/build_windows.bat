@@ -5,7 +5,7 @@ setlocal
 cd /d "%~dp0"
 if not exist ".buildenv\Scripts\python.exe" (py -3.12 -m venv .buildenv || python -m venv .buildenv)
 ".buildenv\Scripts\python.exe" -m pip install --upgrade pip
-".buildenv\Scripts\python.exe" -m pip install pyinstaller pyserial "numpy>=1.25" "matplotlib>=3.6" || goto :fail
+".buildenv\Scripts\python.exe" -m pip install pyinstaller pyserial "pyvisa>=1.13" "numpy>=1.25" "matplotlib>=3.6" || goto :fail
 ".buildenv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --distpath ..\dist --workpath ..\build lablive.spec || goto :fail
 for /f "usebackq delims=" %%V in (`".buildenv\Scripts\python.exe" -c "import sys; sys.path.insert(0, '..'); import lablive; print(lablive.__version__)"`) do set "VER=%%V"
 set "MAKENSIS=makensis"

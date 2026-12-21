@@ -88,6 +88,9 @@ Section "lablive (필수)" SecCore
   FileOpen $0 "$INSTDIR\led-pulses.bat" w
   FileWrite $0 '@"%~dp0lablive-cli.exe" pulses %*$\r$\n'
   FileClose $0
+  FileOpen $0 "$INSTDIR\led-k2400.bat" w
+  FileWrite $0 '@"%~dp0lablive-cli.exe" k2400 %*$\r$\n'
+  FileClose $0
   FileOpen $0 "$INSTDIR\led-gui.bat" w
   FileWrite $0 '@start "" "%~dp0lablive.exe" %*$\r$\n'
   FileClose $0
@@ -95,7 +98,7 @@ Section "lablive (필수)" SecCore
   FileWrite $0 '@"%~dp0lablive-cli.exe" selftest %*$\r$\n'
   FileClose $0
   FileOpen $0 "$INSTDIR\lablive-shell.bat" w
-  FileWrite $0 '@echo off$\r$\nchcp 65001 >nul$\r$\nset "PATH=%~dp0;%PATH%"$\r$\nset "PYTHONUTF8=1"$\r$\ncd /d "%USERPROFILE%"$\r$\necho lablive ${VERSION}$\r$\necho   commands: led-gui  led-live  led-iv  led-profile  led-check  led-pulses  lablive-selftest   (add -h for help)$\r$\necho   e.g.  led-iv --unknown     led-profile list     led-check --off$\r$\n'
+  FileWrite $0 '@echo off$\r$\nchcp 65001 >nul$\r$\nset "PATH=%~dp0;%PATH%"$\r$\nset "PYTHONUTF8=1"$\r$\ncd /d "%USERPROFILE%"$\r$\necho lablive ${VERSION}$\r$\necho   commands: led-gui  led-live  led-iv  led-profile  led-check  led-pulses  led-k2400  lablive-selftest   (add -h for help)$\r$\necho   e.g.  led-iv --unknown     led-profile list     led-check --off     led-k2400 scan$\r$\n'
   FileClose $0
 
   CreateDirectory "$SMPROGRAMS\${APP}"
