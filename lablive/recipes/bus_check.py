@@ -13,7 +13,7 @@ class BusCheckRecipe(Recipe):
     params = []
 
     def run(self, ctx: RunContext):
-        hits = scan_all_buses(ctx.registry, sim=ctx.sim)
+        hits = scan_all_buses(ctx.registry, sim=ctx.sim, warn=ctx.log)
         rows = []
         matched = 0
         for h in hits:

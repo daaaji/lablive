@@ -50,7 +50,7 @@ echo set "PYTHONUTF8=1"
 echo call "%~dp0.venv\Scripts\activate.bat"
 echo cd /d "!HOME_DIR!"
 echo echo lablive 0.9.0b8   data: !HOME_DIR!
-echo echo   led-gui / led-check / led-iv / led-live / led-profile / led-pulses / led-k2400 / lablive-selftest   ^(-h for help^)
+echo echo   lablive / led-gui / led-check / led-iv / led-live / led-profile / led-pulses / led-k2400 / lablive-selftest   ^(-h for help^)
 echo cmd /k
 ) > "%~dp0lablive_shell.bat"
 (

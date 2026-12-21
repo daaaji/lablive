@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
@@ -62,16 +62,24 @@ def save_bench(path: str | os.PathLike[str], data: dict[str, Any]) -> None:
     os.replace(tmp, p)
 
 
-def _scan_visa(registry: DriverRegistry, timeout_ms: int = 1500) -> list[dict[str, Any]]:
+def _scan_visa(
+    registry: DriverRegistry,
+    timeout_ms: int = 1500,
+    warn: Callable[[str], None] | None = None,
+) -> list[dict[str, Any]]:
     """GPIB 및 USBTMC 리소스를 읽기 전용(*IDN?)으로 탐색."""
     out: list[dict[str, Any]] = []
     try:
         from ..gpibdev import _open_rm
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        if warn:
+            warn(f"[경고] GPIB/USB(VISA) 스캔 건너뜀: {e}")
         return out
     try:
         rm = _open_rm()
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        if warn:
+            warn(f"[경고] GPIB/USB(VISA) 스캔 건너뜀: {e}")
         return out
     try:
         for pattern in ("GPIB?*::INSTR", "USB?*::INSTR"):
@@ -163,7 +171,11 @@ def _scan_serial(registry: DriverRegistry, skip_addresses: set[str] | None = Non
     return out
 
 
-def scan_all_buses(registry: DriverRegistry, sim: bool = False) -> list[dict[str, Any]]:
+def scan_all_buses(
+    registry: DriverRegistry,
+    sim: bool = False,
+    warn: Callable[[str], None] | None = None,
+) -> list[dict[str, Any]]:
     """전체 물리 버스(GPIB, USBTMC, RS-232)를 읽기 전용으로 스캔한다."""
     if sim:
         out = []
@@ -180,7 +192,7 @@ def scan_all_buses(registry: DriverRegistry, sim: bool = False) -> list[dict[str
                 }
             )
         return out
-    results = _scan_visa(registry)
+    results = _scan_visa(registry, warn=warn)
     results += _scan_serial(registry)
     return results
 

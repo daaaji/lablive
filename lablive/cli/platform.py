@@ -150,7 +150,7 @@ def main(argv=None):
     if a.cmd == "bench":
         bench_path = config.bench_file()
         if a.bcmd == "scan":
-            hits = scan_all_buses(drv_reg, sim=a.sim)
+            hits = scan_all_buses(drv_reg, sim=a.sim, warn=print)
             if not hits:
                 print("감지된 장비 없음")
                 return 1
@@ -302,7 +302,7 @@ def main(argv=None):
 
     if a.cmd == "estop":
         bm = BusManager()
-        hits = scan_all_buses(drv_reg, sim=a.sim)
+        hits = scan_all_buses(drv_reg, sim=a.sim, warn=print)
         ok_all = True
         try:
             for h in hits:
