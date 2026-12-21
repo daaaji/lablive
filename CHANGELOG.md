@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0b8 — 2026-12-21
+- Keithley 2400 GPIB 모드(NI-VISA / `pyvisa` 선택 의존성) 추가 — RS-232와 듀얼 모드 공존:
+  - `lablive/gpibdev.py`: `GpibDevice`, 리소스 정규화(`GPIB0::24::INSTR`, `gpib:24`, `GPIB`), 자동 탐색·스캔
+  - `Keithley2400(port, transport="auto"|"rs232"|"gpib")`: 지난번 연결 방식 우선 자동 탐색, IEEE-488 SDC + `*CLS`, `*OPC?` 완료 확인, VISA I/O 예외 포함 `safe_off()`, 읽기 전용 `status_summary()`
+  - CLI 공통 `--k-bus {auto,rs232,gpib}` 및 `--k-port GPIB0::24::INSTR` 지원; `led-check --scan` COM+GPIB 통합 탐색, `led-check --speed` 2400 단독 및 GPIB 속도 측정
+  - GUI `장비` 창에 GPIB 자동/리소스 선택 및 COM+GPIB 통합 `[포트 찾기]` 추가, `meta.json`에 `k_transport` 기록
+  - `led-k2400` CLI 및 `extras/bench/gpib_2400.py` 단독 2400 GPIB 명령 모드(`status`, `scan`, `off`, `cmd`, `repl`, `source-i`, `source-v`, `speed`) 추가 (`lablive/__init__.py` 지연 import로 `pyvisa`만 있는 환경에서도 단독 실행)
+  - 시뮬레이터(`sim.py`)에 가상 GPIB 2400(`GPIB0::24::INSTR`) 추가 및 `lablive-selftest` GPIB 항목 추가
+- `extras/bench/`에 81110A·DSO6104A·GPIB·TDR·ITO 벤치 스크립트 9종 및 역할별 `README.md` 병합
+
 ## 0.9.0b7 — 2026-11-25
 11/25 셔터 캘리브레이션 회차(청색 100 mA, 1936-R 50 Hz, 100–1000 ms × 8회)에서 나온 문제와 요청 반영.
 - 판독이 약 19 s마다 2–5 s 멈추던 문제 수정 (pd.csv·k.csv 동시 공백, 펄스 64개 중 13개 손실/훼손)

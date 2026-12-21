@@ -33,7 +33,8 @@ def main(argv=None):
         cfg["profile"] = ""
     if a.current:
         cfg["current_mA"] = a.current * 1e3
-    app = run_app(cfg=cfg, sim=a.sim, pm_port=a.pm_port, k_port=a.k_port)
+    k_port = a.k_port or (a.k_bus.upper() if a.k_bus != "auto" else None)
+    app = run_app(cfg=cfg, sim=a.sim, pm_port=a.pm_port, k_port=k_port)
     if not a.sim:
         try:
             config.save_user(last={k: app.cfg[k] for k in DEFAULTS if k != "duration"})

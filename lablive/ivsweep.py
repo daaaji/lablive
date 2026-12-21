@@ -295,6 +295,7 @@ def run_iv(pm, k, *, mode="current", levels, compliance=12.0, i_max, ilim=None, 
     os.makedirs(run_dir, exist_ok=True)
     meta = {"kind": "iv", "mode": mode, "started": datetime.now().isoformat(timespec="seconds"),
             "profile": profile.name if profile else None, "note": note, "pm_port": pm.port, "k_port": k.port,
+            "k_transport": getattr(k, "transport", "rs232"),
             "args": {"levels": levels, "compliance": compliance, "i_max": i_max, "ilim": ilim, "dwell": dwell,
                      "n_avg": n_avg, "back": back, "lambda_nm": lambda_nm, "rsense": rsense}}
     st0 = pm.save_state()

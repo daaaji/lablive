@@ -12,3 +12,7 @@ lablive_gui.bat
 runs/
 profiles/
 logs/
+extras/bench/*.csv
+extras/bench/*.bin
+extras/bench/*.txt
+extras/bench/ito_cal.json

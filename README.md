@@ -1,6 +1,6 @@
-# lablive 0.9.0b7 (beta)
+# lablive 0.9.0b8 (beta)
 
-Keithley 2400(정전류 LED 구동) + Newport 1936-R(광전류)로 LED를 켜고, 광출력이 안정 범위에 들어왔는지 실시간으로 판정한다.
+Keithley 2400(정전류 LED 구동, **RS-232 / GPIB 지원**) + Newport 1936-R(광전류)로 LED를 켜고, 광출력이 안정 범위에 들어왔는지 실시간으로 판정한다.
 LED마다 프로파일(전류 상한, 전압 상한, 경고 전압, 전류별 기준 열 모델, 측정 회차)을 두고 회차 간 변화를 비교한다.
 셔터 캘리브레이션처럼 빛이 켜졌다 꺼졌다 하는 측정은 펄스 모드로 펄스 폭·도달률을 잰다 (1936-R data store 고속 캡처 포함).
 
@@ -42,11 +42,12 @@ LED마다 프로파일(전류 상한, 전압 상한, 경고 전압, 전류별 �
 | 명령 | 하는 일 | 장비 |
 |---|---|---|
 | `led-gui` | 측정 창: 설정 → 시작 → 실시간 판정/전류 조정 → 정지 → 요약 | LED 켬 |
-| `led-check` | 포트 자동 탐색, *IDN?, 1936-R 설정, 오류 큐, 2400 출력 상태 | LED 안 켬 |
+| `led-check` | 포트·GPIB 자동 탐색, *IDN?, 1936-R 설정, 오류 큐, 2400 출력 상태 | LED 안 켬 |
 | `led-check --off` | 2400 OUTPUT OFF (확인까지 재시도) | 비상용 |
-| `led-check --scan` | 모든 COM 포트에 무엇이 붙어 있는지 (어댑터 이름, *IDN?) | LED 안 켬 |
+| `led-check --scan` | 모든 COM 포트와 GPIB 리소스에 무엇이 붙어 있는지 (*IDN?) | LED 안 켬 |
 | `led-check --speed` | 통신/판독 속도 측정 → 표 + `<home>\logs\speed_*.json` | 2400 출력 ON (0 A) |
 | `led-check --pm-restore` | 1936-R을 평소 설정으로 복구 (`--pm-save-default`로 지금 설정을 평소 설정으로 저장) | |
+| `led-k2400 [status\|scan\|off\|cmd\|repl\|source-i\|source-v\|speed]` | Keithley 2400 단독 GPIB(및 RS-232) 명령 모드 / 대화형 콘솔 | `status`/`scan` LED 안 켬 |
 | `led-profile new/set/show/list/add/link/history` | 프로파일 관리 | 불필요 |
 | `led-iv --profile X` | I-V-L 스윕 (문턱, 발진 구간, 효율, 동저항) | LED 켬 |
 | `led-iv --unknown` | 정보 없는 LED 안전 탐색 → 제안 i_max/compliance, 프로파일 생성 | LED 켬 |
@@ -56,8 +57,10 @@ LED마다 프로파일(전류 상한, 전압 상한, 경고 전압, 전류별 �
 | `led-pulses <회차 폴더 또는 CSV> [--widths …]` | 기록된 광전류에서 펄스 폭·도달률 다시 계산 (b6 이하 회차도) | 불필요 |
 | `lablive-selftest` | 시뮬레이터로 전체 흐름 확인 | 불필요 |
 
-모든 명령에 `-h`(도움말), `--sim`(시뮬레이터; 데이터는 `<home>\sim`에 따로), `--home <폴더>`(데이터 폴더 지정).
+모든 명령에 `-h`(도움말), `--sim`(시뮬레이터; 데이터는 `<home>\sim`에 따로), `--home <폴더>`(데이터 폴더 지정),
+`--k-port <COM4|GPIB0::24::INSTR|gpib>`, `--k-bus <auto|rs232|gpib>`.
 포트는 매번 `*IDN?`으로 찾는다 (USB-시리얼 어댑터에 시리얼 번호가 없어 COM 번호가 꽂는 위치를 따라 바뀜).
+2400은 RS-232와 GPIB(NI-VISA / `pyvisa`) 둘 다 지원하며, `auto`(기본)에서는 지난번 연결 방식을 먼저 시도하고 실패하면 다른 방식으로 자동 전환한다.
 
 ## 측정 창 (led-gui, 그리고 led-live의 그래프 창)
 
@@ -199,19 +202,53 @@ led-iv --unknown --ceiling 0.05 --p-max 0.3        상한을 올려 다시 (보�
 - led-iv 추가 (정전류 스윕 기본, 1936-R 필터 없이 읽어 kHz 발진을 표준편차로 검출)
 - led-check 추가 (1936reset.py 대체)
 
-## 장비 명령 (RS-232)
+## 장비 명령 (RS-232 / GPIB)
 
 lablive가 실제로 보내는 명령만 정리했다. 확인한 장비: 1936-R 펌웨어 v1.2.4, 2400 펌웨어 C34.
 
 ### 통신 규칙
 
-| | Newport 1936-R | Keithley 2400 |
-|---|---|---|
-| 포트 설정 | 38400 8N1 (고정) | 9600 8N1, 흐름제어 없음 (앞면 메뉴 COMMUNICATION → RS-232) |
-| 명령 끝 / 응답 끝 | CR / CRLF | CR / CR |
-| 시작할 때 | `ECHO 0` (에코가 켜져 있으면 응답 앞에 명령이 되돌아옴) | CR 한 번 + `*CLS` (입력 버퍼에 남은 깨진 문자열 정리) |
-| 설정 명령 | 그대로 보내고 다시 읽어 확인 | `명령;*OPC?` → `1`이 올 때까지 대기 (연달아 보내면 명령이 사라짐) |
-| 오류 큐 | `ERRSTR?` (비워질 때까지) | `:SYST:ERR?` (`0,"No error"`까지) |
+| | Newport 1936-R (RS-232) | Keithley 2400 (RS-232) | Keithley 2400 (GPIB) |
+|---|---|---|---|
+| 연결 설정 | 38400 8N1 (고정) | 9600 8N1, 흐름제어 없음 (`MENU → COMMUNICATION → RS-232`) | IEEE-488 주소(기본 24, `GPIB0::24::INSTR`), `MENU → COMMUNICATION → GPIB` + NI-488.2/NI-VISA + `pip install pyvisa` |
+| 명령 끝 / 응답 끝 | CR / CRLF | CR / CR | LF / EOI (`read_termination=None`) |
+| 시작할 때 | `ECHO 0` (에코가 켜져 있으면 응답 앞에 명령이 되돌아옴) | CR 한 번 + `*CLS` (입력 버퍼에 남은 깨진 문자열 정리) | IEEE-488 SDC(`inst.clear()`) + `*CLS` (RS-232 전용 `:SYST:LOC`는 보내지 않음) |
+| 설정 명령 | 그대로 보내고 다시 읽어 확인 | `명령;*OPC?` → `1`이 올 때까지 대기 (연달아 보내면 명령이 사라짐) | `명령;*OPC?` → `1` 확인 (하드웨어 핸드셰이크 + 완료 동기화) |
+| 오류 큐 | `ERRSTR?` (비워질 때까지) | `:SYST:ERR?` (`0,"No error"`까지) | `:SYST:ERR?` (`0,"No error"`까지) |
+
+### Keithley 2400 GPIB 명령 모드 사용법
+
+Keithley 2400이 RS-232와 GPIB에서 사용하는 SCPI 명령 집합은 동일하므로 `lablive`의 모든 명령과 GUI에서 그대로 GPIB로 전환할 수 있습니다.
+
+```powershell
+# 1) 선택 의존성 설치 (NI-488.2 + NI-VISA 필요)
+pip install ".[gpib]"     # 또는 pip install pyvisa
+
+# 2) 기존 lablive 명령에서 2400을 GPIB로 사용
+led-check --scan                                # COM + GPIB 리소스 전체 탐색
+led-check --k-bus gpib                          # GPIB 자동 탐색으로 2400 확인
+led-check --k-port GPIB0::24::INSTR --speed     # GPIB 속도 측정 (1936-R 없어도 2400 단독 측정)
+led-live --profile blue --current 0.1 --k-bus gpib
+led-gui --k-bus gpib                            # GUI [장비] 창에서 'GPIB (자동)' 또는 리소스 선택 가능
+
+# 3) 2400 단독 GPIB 명령 모드 (led-k2400 또는 python extras/bench/gpib_2400.py)
+led-k2400                                       # 읽기 전용 상태 요약 (출력/설정 변경 없음)
+led-k2400 scan                                  # GPIB 버스 전체 장비 *IDN? 탐색
+led-k2400 off                                   # 비상/안전 OUTPUT OFF
+led-k2400 cmd "*IDN?" ":OUTP?" ":SYST:ERR?"     # SCPI 단발 실행 (설정 명령은 ;*OPC? + 오류 확인)
+led-k2400 repl                                  # 대화형 GPIB SCPI + 단축 명령(iset/vset/on/off/read/speed)
+led-k2400 source-i -i 0.01 -c 12 -n 5           # 정전류 구동·측정 (종료/오류 시 자동 safe_off)
+led-k2400 source-v -v 5.0 --ilim 0.01 -n 5      # 정전압 구동·측정 (종료/오류 시 자동 safe_off)
+led-k2400 --sim repl                            # 장비 없이 가상 GPIB0::24::INSTR로 연습
+```
+
+## 벤치 진단 및 보조 스크립트 (`extras/`)
+
+- [`extras/bench/`](extras/bench/README.md) — NI GPIB-USB-HS / USBTMC 환경의 81110A·DSO6104A·2400 벤치 스크립트 모음:
+  - GPIB/USB 점검: `gpib_scan.py`, `gpib_check.py`, `gpib_health.py`, `gpib_integrity.py`, `scope_usb_test.py`
+  - 2400 GPIB 명령 모드: `gpib_2400.py` (`lablive.cli.k2400` 래퍼, `pyvisa`만으로 단독 실행 가능)
+  - 81110A + DSO6104A 검증 및 경로 측정: `pulse_scope_test.py`, `precise_timing.py`, `tdr_cable.py`, `ito_link_test.py`
+- `extras/led_settle.py` — LED ON 순간 10 kHz data store 캡처 보조 스크립트
 
 ### Newport 1936-R
 

@@ -714,8 +714,8 @@ class SettingsWindow(tk.Toplevel):
             out["lambda_nm"] = int(out["lambda_nm"])
         if not 0 < out["pd_rate"] <= 50:
             raise ValueError("1936-R 읽기는 0–50 Hz (RS-232 왕복 시간 한계)")
-        if not 0 < out["k_rate"] <= 10:
-            raise ValueError("2400 읽기는 0–10 Hz (9600 baud, NPLC 1 기준 한계 약 10 Hz — led-check --speed)")
+        if not 0 < out["k_rate"] <= 20:
+            raise ValueError("2400 읽기는 0–20 Hz (RS-232 9600 baud 한계 약 10 Hz, GPIB 더 빠름 — led-check --speed)")
         if not 0 < out["compliance"] <= 21:
             raise ValueError("전압 상한은 0 < V ≤ 21")
         out["rsense"] = self.rs.get()
@@ -999,49 +999,58 @@ class PathsWindow(tk.Toplevel):
 
 # =====================================================================
 class DevicesWindow(tk.Toplevel):
-    """포트 선택. '자동' = 시작할 때마다 모든 COM 포트에 *IDN?을 보내 찾음 (USB-시리얼 어댑터는 꽂는 위치에 따라
-    COM 번호가 바뀌므로 기본). [포트 찾기]는 각 포트를 잠깐 열어 무엇이 붙어 있는지 표로 보여 준다."""
+    """포트/GPIB 리소스 선택. '자동' = 시작할 때마다 COM 포트·GPIB 리소스에 *IDN?을 보내 찾음.
+    [포트 찾기]는 각 COM 포트와 GPIB 리소스를 잠깐 열어 무엇이 붙어 있는지 표로 보여 준다."""
     AUTO = "자동"
+    GPIB_AUTO = "GPIB (자동)"
 
     def __init__(self, app):
         super().__init__(app.root)
         self.app = app
-        self.title("장비 / 포트")
+        self.title("장비 / 포트 (RS-232 · GPIB)")
         self.transient(app.root)
-        self.geometry("760x420")
+        self.geometry("820x440")
         busy = app.running or app.busy or app.attached
         top = ttk.Frame(self, padding=10)
         top.pack(fill="x")
+        from .gpibdev import list_gpib_resources
         from .serialdev import list_ports_info
-        ports = [p for p, _ in list_ports_info()]
+        com_info = list_ports_info()
+        gpib_info = list_gpib_resources()
+        com_ports = [p for p, _ in com_info]
+        gpib_ports = [p for p, _ in gpib_info]
         self.pm = tk.StringVar(value=app.pm_port or self.AUTO)
-        self.k = tk.StringVar(value=app.k_port or self.AUTO)
+        k_init = self.GPIB_AUTO if (app.k_port or "").upper() == "GPIB" else (app.k_port or self.AUTO)
+        self.k = tk.StringVar(value=k_init)
         st = "disabled" if busy else "readonly"
-        ttk.Label(top, text="Newport 1936-R (38400)").grid(row=0, column=0, sticky="w")
-        self.cb_pm = ttk.Combobox(top, textvariable=self.pm, values=[self.AUTO] + ports, width=14, state=st)
+        st_k = "disabled" if busy else "normal"
+        ttk.Label(top, text="Newport 1936-R (RS-232 38400)").grid(row=0, column=0, sticky="w")
+        self.cb_pm = ttk.Combobox(top, textvariable=self.pm, values=[self.AUTO] + com_ports, width=24, state=st)
         self.cb_pm.grid(row=0, column=1, sticky="w", padx=6)
-        ttk.Label(top, text="Keithley 2400 (9600)").grid(row=1, column=0, sticky="w", pady=(4, 0))
-        self.cb_k = ttk.Combobox(top, textvariable=self.k, values=[self.AUTO] + ports, width=14, state=st)
+        ttk.Label(top, text="Keithley 2400 (RS-232 / GPIB)").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.cb_k = ttk.Combobox(top, textvariable=self.k,
+                                 values=[self.AUTO, self.GPIB_AUTO] + com_ports + gpib_ports, width=24, state=st_k)
         self.cb_k.grid(row=1, column=1, sticky="w", padx=6, pady=(4, 0))
         self.b_scan = ttk.Button(top, text="포트 찾기", command=self.scan, state="disabled" if busy else "normal")
         self.b_scan.grid(row=0, column=2, rowspan=2, padx=10)
         if busy and app.s is not None and getattr(app.s, "pm", None) is not None:
             msg = f"측정 중 — 사용 중인 포트: 1936-R {app.s.pm.port}, 2400 {app.s.k.port} (변경은 정지 후)"
         else:
-            msg = ("'자동' 권장: 시작할 때마다 모든 COM 포트에 *IDN?을 보내 찾음 (어댑터를 다른 USB 구멍에 꽂아도 동작). "
-                   "고정하면 그 포트만 열고 *IDN?으로 맞는 장비인지 확인.")
-        ttk.Label(top, text=msg, foreground="#555", wraplength=720, justify="left").grid(
+            msg = ("'자동' 권장: 시작할 때마다 COM 포트와 GPIB 리소스에 *IDN?을 보내 찾음. "
+                   "2400을 GPIB로 쓰려면 전면 MENU→COMMUNICATION→GPIB로 설정하고 'GPIB (자동)' 또는 "
+                   "GPIB0::24::INSTR을 선택/입력.")
+        ttk.Label(top, text=msg, foreground="#555", wraplength=780, justify="left").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
         fr = ttk.Frame(self, padding=(10, 0))
         fr.pack(fill="both", expand=True)
         cols = ("port", "desc", "kind", "idn")
         self.tv = ttk.Treeview(fr, columns=cols, show="headings", height=8)
-        for c, w, t in zip(cols, (70, 230, 80, 360), ("포트", "어댑터", "장비", "*IDN? 응답")):
+        for c, w, t in zip(cols, (150, 210, 80, 360), ("포트 / 리소스", "인터페이스", "장비", "*IDN? 응답")):
             self.tv.heading(c, text=t)
             self.tv.column(c, width=w, anchor="w", stretch=c == "idn")
         self.tv.pack(fill="both", expand=True)
-        for p, d in list_ports_info():
+        for p, d in com_info + gpib_info:
             self.tv.insert("", "end", iid=p, values=(p, d, "", "([포트 찾기]로 확인)"))
         self.status = ttk.Label(self, text="", foreground="#555", padding=(10, 2))
         self.status.pack(fill="x")
@@ -1053,10 +1062,11 @@ class DevicesWindow(tk.Toplevel):
         ttk.Button(b, text="닫기", command=self.destroy).pack(side="right")
 
     def scan(self):
+        from .gpibdev import scan_gpib_instruments
         from .newport1936 import echo_off
         from .serialdev import kick, scan_instruments
         self.b_scan.configure(state="disabled")
-        self.status.configure(text="포트 확인 중 … (포트당 1~2초)")
+        self.status.configure(text="COM / GPIB 확인 중 … (포트당 1~2초)")
         q = queue.Queue()
 
         def work():
@@ -1064,6 +1074,8 @@ class DevicesWindow(tk.Toplevel):
                 res = scan_instruments([("1936-R", 38400, "NEWPORT", echo_off),
                                         ("2400", 9600, "KEITHLEY", kick, lambda d: d.write("*CLS", 0.1))],
                                        log=lambda m: q.put(("log", m)), roles={"1936-R": "pm", "2400": "k"})
+                res += scan_gpib_instruments([("2400", "KEITHLEY"), ("81110A", "81110"), ("DSO6104A", "6104")],
+                                             log=lambda m: q.put(("log", m)))
                 q.put(("done", res))
             except Exception as e:  # noqa: BLE001
                 q.put(("err", str(e)))
@@ -1090,22 +1102,25 @@ class DevicesWindow(tk.Toplevel):
         poll()
 
     def _show(self, res):
+        from .gpibdev import is_gpib_spec
         self.tv.delete(*self.tv.get_children())
         found = {}
         for r in res:
             self.tv.insert("", "end", values=(r["port"], r["desc"], r["kind"] or "-", r["idn"] or "응답 없음"))
             if r["kind"]:
                 found.setdefault(r["kind"], r["port"])
-        ports = [r["port"] for r in res]
-        self.cb_pm.configure(values=[self.AUTO] + ports)
-        self.cb_k.configure(values=[self.AUTO] + ports)
+        com_ports = [r["port"] for r in res if not is_gpib_spec(r["port"])]
+        all_ports = [r["port"] for r in res]
+        self.cb_pm.configure(values=[self.AUTO] + com_ports)
+        self.cb_k.configure(values=[self.AUTO, self.GPIB_AUTO] + all_ports)
         self.b_scan.configure(state="normal")
-        txt = ", ".join(f"{k} → {p}" for k, p in found.items()) or "장비 응답 없음 — 전원/케이블/2400 RS-232 설정 확인"
-        self.status.configure(text=f"찾음: {txt}   (포트를 고정하려면 위에서 고르고 [적용], 보통은 '자동' 그대로)")
+        txt = ", ".join(f"{k} → {p}" for k, p in found.items()) or "장비 응답 없음 — 전원/케이블/2400 RS-232·GPIB 설정 확인"
+        self.status.configure(text=f"찾음: {txt}   (고정하려면 위에서 고르고 [적용], 보통은 '자동' 그대로)")
 
     def apply(self):
-        pm = None if self.pm.get() == self.AUTO else self.pm.get()
-        k = None if self.k.get() == self.AUTO else self.k.get()
+        pm = None if self.pm.get() in ("", self.AUTO) else self.pm.get().strip()
+        kv = self.k.get().strip()
+        k = None if kv in ("", self.AUTO) else ("GPIB" if kv == self.GPIB_AUTO else kv)
         if pm and pm == k:
             messagebox.showerror("포트", "두 장비에 같은 포트", parent=self)
             return

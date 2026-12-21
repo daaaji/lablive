@@ -24,7 +24,7 @@ BARE = {"kind": "bare", "n": 3.0, "v1": 2.70, "r": 12.0, "vdrop": 0.05, "v_osc":
 P["kind"] = "module"
 P["i_droop"] = None
 P["i_srh"] = None
-PM_PORT, K_PORT = "SIM-PM", "SIM-K"
+PM_PORT, K_PORT, K_GPIB = "SIM-PM", "SIM-K", "GPIB0::24::INSTR"
 ST = {}
 HEAT = {}
 DS = {"t0": None, "vals": [], "n": 0, "iv": 1}
@@ -308,6 +308,24 @@ class FakeSerial:
             return self.resp(ST["func"])
         elif c == ":SOUR:CURR:LEV?":
             return self.resp(f"{ST['I']:.6E}")
+        elif c == ":SOUR:CURR:RANG?":
+            return self.resp(f"{ST.get('irng', 1e-3):.6E}")
+        elif c.startswith(":SOUR:CURR:RANG "):
+            ST["irng"] = float(arg)
+        elif c == ":SOUR:VOLT:LEV?":
+            return self.resp(f"{ST['V']:.6E}")
+        elif c == ":SOUR:VOLT:RANG?":
+            return self.resp(f"{ST.get('vrng', 20.0):.6E}")
+        elif c.startswith(":SOUR:VOLT:RANG "):
+            ST["vrng"] = float(arg)
+        elif c == ":SENS:VOLT:PROT?":
+            return self.resp(f"{ST['vcomp']:.6E}")
+        elif c == ":SENS:CURR:PROT?":
+            return self.resp(f"{ST['icomp']:.6E}")
+        elif c == ":SYST:RSEN?":
+            return self.resp("1" if ST.get("rsense") else "0")
+        elif c.startswith(":SYST:RSEN "):
+            ST["rsense"] = arg.upper() in ("ON", "1")
         elif c == ":OUTP ON" and not ST["out"]:
             HEAT["c0"] = comps()
             ST["out"], ST["t_on"] = True, time.perf_counter()
@@ -326,22 +344,72 @@ class FakeSerial:
             return self.resp("1" if trip else "0")
 
 
+class FakeVisaResource:
+    """GPIB Keithley 2400 시뮬레이터 (FakeSerial과 같은 물리 상태 ST/HEAT를 공유)."""
+    def __init__(self, res):
+        self.resource_name = res
+        self.timeout = 5000
+        self.write_termination = "\n"
+        self.read_termination = None
+        self._s = FakeSerial(K_PORT, 9600)
+
+    def clear(self):
+        self._s.reset_input_buffer()
+
+    def close(self):
+        pass
+
+    def write(self, cmd):
+        time.sleep(0.005)            # GPIB는 RS-232 9600 baud보다 훨씬 빠름
+        with _lock:
+            self._s.handle(cmd.strip())
+
+    def query(self, cmd):
+        time.sleep(0.005)
+        with _lock:
+            self._s.reset_input_buffer()
+            self._s.handle(cmd.strip())
+            return self._s.read(self._s.in_waiting).decode("ascii", "replace").strip()
+
+
+class FakeVisaRM:
+    visalib = "SIM-VISA"
+
+    def list_resources(self, query="?*::INSTR"):
+        if "GPIB" in query.upper() or query.startswith("?"):
+            return (K_GPIB,)
+        return ()
+
+    def open_resource(self, res):
+        if res.upper() in (K_GPIB.upper(), "SIM-K-GPIB"):
+            return FakeVisaResource(res)
+        raise OSError(f"no such VISA resource {res}")
+
+    def close(self):
+        pass
+
+
 _installed = False
 
 
 def install():
-    """pyserial을 시뮬레이터로 교체 (프로세스 전체). 이미 import된 lablive 모듈에도 적용된다."""
+    """pyserial과 GPIB VISA 백엔드를 시뮬레이터로 교체 (프로세스 전체). 이미 import된 lablive 모듈에도 적용된다."""
     global _installed
-    import serial
-    from serial.tools import list_ports
     import os
+    from . import gpibdev
     use(os.environ.get("LABLIVE_SIM_LED", "module"))
     sp = os.environ.get("LABLIVE_SIM_SHUTTER")
     SHUTTER["plan"] = shutter_plan(sp) if sp else None
-    serial.Serial = FakeSerial
-    # 2400을 앞 번호로 (랩 PC처럼): 1936-R 탐색이 2400 포트에 38400 baud로 *IDN?을 보내는 경우를 재현
-    list_ports.comports = lambda: [types.SimpleNamespace(device=K_PORT, description="SIM 2400"),
-                                   types.SimpleNamespace(device=PM_PORT, description="SIM 1936-R")]
+    gpibdev._rm_factory = FakeVisaRM
+    try:
+        import serial
+        from serial.tools import list_ports
+        serial.Serial = FakeSerial
+        # 2400을 앞 번호로 (랩 PC처럼): 1936-R 탐색이 2400 포트에 38400 baud로 *IDN?을 보내는 경우를 재현
+        list_ports.comports = lambda: [types.SimpleNamespace(device=K_PORT, description="SIM 2400"),
+                                       types.SimpleNamespace(device=PM_PORT, description="SIM 1936-R")]
+    except ImportError:
+        pass
     reset()
     _installed = True
 

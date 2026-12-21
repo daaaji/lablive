@@ -30,7 +30,7 @@ def _default_path():
 def build_parser():
     ap = common.parser("led-check", "장비 연결 확인 / 비상 OFF / 1936-R 복구")
     ap.add_argument("--off", action="store_true", help="2400 OUTPUT OFF")
-    ap.add_argument("--scan", action="store_true", help="모든 COM 포트 확인 (장비 연결 전 진단용)")
+    ap.add_argument("--scan", action="store_true", help="모든 COM 포트와 GPIB 리소스 확인 (장비 연결 전 진단용)")
     ap.add_argument("--speed", action="store_true", help="통신/판독 속도 측정 (2400은 0 A로 출력 ON)")
     ap.add_argument("-n", type=int, default=30, help="--speed 반복 횟수")
     ap.add_argument("--pm-save-default", action="store_true", help="현재 1936-R 설정을 평소 설정으로 저장")
@@ -89,9 +89,22 @@ def main(argv=None):
     if a.speed:
         pm = k = None
         try:
-            pm = Newport1936(a.pm_port)
-            k = Keithley2400(a.k_port, exclude=(pm.port,))
-            print(f"1936-R {pm.port} (38400 baud), 2400 {k.port} (9600 baud), {a.n}회씩")
+            try:
+                pm = Newport1936(a.pm_port)
+            except RuntimeError as e:
+                print(f"1936-R 없음 ({e}) — 2400만 측정")
+            try:
+                k = Keithley2400(a.k_port, exclude=(pm.port,) if pm else (), transport=a.k_bus)
+            except RuntimeError as e:
+                print(f"2400 없음 ({e})")
+            if not pm and not k:
+                raise RuntimeError("측정할 장비가 없음 (1936-R / 2400 모두 연결 안 됨)")
+            parts = []
+            if pm:
+                parts.append(f"1936-R {pm.port} (38400 baud)")
+            if k:
+                parts.append(f"2400 {k.port} ({k.bus_info})")
+            print(", ".join(parts) + f", {a.n}회씩")
             res = speed_test(pm, k, a.n)
         finally:
             for d in (pm, k):
@@ -103,18 +116,21 @@ def main(argv=None):
         print("최대 Hz = 1/평균 (그 동작만 연속으로 할 때의 상한). lablive 기본: 1936-R 20 Hz, 2400 2 Hz")
         p = os.path.join(config.logs_dir(), f"speed_{datetime.now():%Y%m%d_%H%M%S}.json")
         with open(p, "w", encoding="utf-8") as f:
-            json.dump({"pm_port": pm.port if pm else None, "k_port": k.port if k else None, "results": res},
+            json.dump({"pm_port": pm.port if pm else None, "k_port": k.port if k else None,
+                       "k_transport": k.transport if k else None, "results": res},
                       f, ensure_ascii=False, indent=1)
         print(f"→ {p}")
         return 0
     if a.scan:
+        from ..gpibdev import scan_gpib_instruments
         from ..newport1936 import echo_off
         from ..serialdev import kick, scan_instruments
         res = scan_instruments([("1936-R", 38400, "NEWPORT", echo_off),
                                 ("2400", 9600, "KEITHLEY", kick, lambda d: d.write("*CLS", 0.1))],
                                roles={"1936-R": "pm", "2400": "k"})
+        res += scan_gpib_instruments([("2400", "KEITHLEY"), ("81110A", "81110"), ("DSO6104A", "6104")])
         for r in res:
-            print(f"{r['port']:8s} {r['kind'] or '-':7s} {r['desc'][:40]:40s} {r['idn'] or '응답 없음'}")
+            print(f"{r['port']:20s} {r['kind'] or '-':9s} {r['desc'][:32]:32s} {r['idn'] or '응답 없음'}")
         return 0 if any(r["kind"] for r in res) else 1
     pm = k = None
     ok = True
@@ -126,8 +142,8 @@ def main(argv=None):
             ok = False
             print(f"1936-R  없음 — {e}")
         try:
-            k = Keithley2400(a.k_port, exclude=(pm.port,) if pm else ())
-            print(f"2400    {k.port}  {k.idn()}")
+            k = Keithley2400(a.k_port, exclude=(pm.port,) if pm else (), transport=a.k_bus)
+            print(f"2400    {k.port} ({k.bus_info})  {k.idn()}")
         except RuntimeError as e:
             ok = False
             print(f"2400    없음 — {e}")

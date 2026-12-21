@@ -11,6 +11,9 @@ from serial.tools import list_ports
 
 
 class SerialDevice:
+    transport = "rs232"
+    io_errors = (serial.SerialException, OSError)
+
     def __init__(self, port, baud, term="\r", eol=b"\r", timeout=2.0):
         self.port, self.baud, self.term, self.eol, self.timeout = port, baud, term, eol, timeout
         self.lock = threading.RLock()
@@ -35,6 +38,12 @@ class SerialDevice:
             time.sleep(0.5)
             self.open()
 
+    def flush_input(self):
+        try:
+            self.s.reset_input_buffer()
+        except (serial.SerialException, OSError):
+            pass
+
     def write(self, cmd, pause=0.03):
         with self.lock:
             self.s.write((cmd + self.term).encode("ascii"))
@@ -46,6 +55,16 @@ class SerialDevice:
             self.s.reset_input_buffer()
             self.s.write((cmd + self.term).encode("ascii"))
             return self._read_line().decode("ascii", "replace").strip()
+
+    def write_opc(self, cmd, pause=0.0):
+        """명령 + *OPC? → 실행 완료 응답('1')까지 대기. 반환: 완료 확인 여부."""
+        with self.lock:
+            self.s.reset_input_buffer()
+            self.s.write((cmd + ";*OPC?" + self.term).encode("ascii"))
+            ok = self._read_line().decode("ascii", "replace").strip().endswith("1")
+        if pause:
+            time.sleep(pause)
+        return ok
 
     def _read_line(self):
         """eol까지 읽기. pyserial read_until은 1바이트씩 읽어 바이트마다 GIL을 놓고 다시 잡는다 —
@@ -120,7 +139,9 @@ def remember_port(role, port):
     if not port or str(port).startswith("SIM"):
         return
     try:
-        from . import config
+        from . import config, sim
+        if sim.installed():
+            return
         lp = dict(_last_ports())
         if lp.get(role) != port:
             lp[role] = port

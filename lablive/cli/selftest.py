@@ -87,9 +87,20 @@ def main(argv=None):
 
     from . import check as ccheck
     from . import iv as civ
+    from . import k2400 as ck2400
     from . import live as clive
     from . import profile as cprof
     check("포트 자동 탐색 / led-check", lambda: ccheck.main(H) == 0)
+
+    def k2400_gpib():
+        rc1 = ck2400.main(["--sim", "scan"])
+        rc2 = ck2400.main(["--sim", "status"])
+        rc3 = ck2400.main(["--sim", "cmd", "*IDN?", ":OUTP?"])
+        rc4 = ck2400.main(["--sim", "source-i", "--current", "0.01", "--compliance", "12", "--read", "2", "--interval", "0"])
+        rc5 = ccheck.main(H + ["--k-bus", "gpib"])
+        return (rc1 == 0 and rc2 == 0 and rc3 == 0 and rc4 == 0 and rc5 == 0 and not sim.ST["out"]), \
+            "GPIB0::24::INSTR scan/status/cmd/source-i + led-check --k-bus gpib OK"
+    check("2400 GPIB 명령 모드 (led-k2400 / --k-bus gpib)", k2400_gpib)
     check("led-profile new", lambda: cprof.main(H + ["new", "t", "--lambda", "275", "--i-max", "0.25",
                                                      "--desc", "selftest"]) == 0)
 

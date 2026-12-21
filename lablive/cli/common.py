@@ -23,7 +23,10 @@ def parser(prog, desc, ports=True):
                     help="시뮬레이터 (장비 없이 연습/설치 확인). 데이터는 <home>/sim 에 따로")
     if ports:
         ap.add_argument("--pm-port", help="1936-R 포트 (기본: *IDN? 자동 탐색)")
-        ap.add_argument("--k-port", help="2400 포트 (기본: *IDN? 자동 탐색)")
+        ap.add_argument("--k-port",
+                        help="2400 포트/GPIB 리소스 (예: COM4, GPIB0::24::INSTR, gpib — 기본: *IDN? 자동 탐색)")
+        ap.add_argument("--k-bus", choices=("auto", "rs232", "gpib"), default="auto",
+                        help="2400 통신 방식 (기본: auto = RS-232/GPIB 자동 탐색)")
     return ap
 
 
@@ -48,12 +51,13 @@ def open_instruments(a, need_pm=True, need_k=True):
         if need_pm:
             pm = Newport1936(a.pm_port)
         if need_k:
-            k = Keithley2400(a.k_port, exclude=(pm.port,) if pm else ())
+            k = Keithley2400(a.k_port, exclude=(pm.port,) if pm else (), transport=getattr(a, "k_bus", "auto"))
     except Exception:
         if pm:
             pm.close()
         raise
-    print("  ".join(x for x in (f"1936-R: {pm.port}" if pm else "", f"2400: {k.port}" if k else "") if x))
+    print("  ".join(x for x in (f"1936-R: {pm.port}" if pm else "",
+                                f"2400: {k.port} ({k.bus_info})" if k else "") if x))
     return pm, k
 
 

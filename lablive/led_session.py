@@ -169,7 +169,8 @@ class LedSession:
                          prior=({k_: v for k_, v in self.prior.items()} if self.prior else None),
                          prior_status=self.prior_how)
         self.meta.update(args=self.args, started=datetime.now().isoformat(timespec="seconds"),
-                         pm_port=pm.port, k_port=k.port, pm_idn=pm.idn(), k_idn=k.idn(),
+                         pm_port=pm.port, k_port=k.port, k_transport=getattr(k, "transport", "rs232"),
+                         pm_idn=pm.idn(), k_idn=k.idn(),
                          pm_stale_errors=pm.errors())
         self.pm_state = pm.save_state()
         self.meta["pm_state_before"] = self.pm_state
