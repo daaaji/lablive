@@ -4,11 +4,17 @@ import os
 SRC = os.path.abspath(os.path.join(SPECPATH, ".."))
 HIDDEN = ["matplotlib.backends.backend_agg", "matplotlib.backends.backend_tkagg", "serial.tools.list_ports",
           "pyvisa", "pyvisa.ctwrapper", "pyvisa.ctwrapper.highlevel",
-          "lablive.gpibdev", "lablive.cli.k2400", "lablive.sim"]
+          "yaml", "openpyxl",
+          "lablive.gpibdev", "lablive.cli.k2400", "lablive.cli.platform",
+          "lablive.core", "lablive.core.bus", "lablive.core.driver", "lablive.core.bench",
+          "lablive.core.safety", "lablive.core.store", "lablive.core.export", "lablive.core.recipe",
+          "lablive.drivers", "lablive.recipes", "lablive.sim"]
+DATAS = [(os.path.join(SRC, "lablive", "drivers"), os.path.join("lablive", "drivers")),
+         (os.path.join(SRC, "lablive", "recipes"), os.path.join("lablive", "recipes"))]
 EXCL = ["PyQt5", "PyQt6", "PySide2", "PySide6", "IPython", "jupyter", "pytest", "scipy", "pandas"]
 
 def an(script):
-    return Analysis([os.path.join(SPECPATH, script)], pathex=[SRC], hiddenimports=HIDDEN, excludes=EXCL,
+    return Analysis([os.path.join(SPECPATH, script)], pathex=[SRC], datas=DATAS, hiddenimports=HIDDEN, excludes=EXCL,
                     noarchive=False)
 
 a_gui, a_cli = an("app_gui.py"), an("app_cli.py")

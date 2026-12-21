@@ -1,0 +1,64 @@
+"""Agilent/HP 81110A 펄스 발생기 드라이버 훅."""
+from __future__ import annotations
+
+import time
+
+from ..core.bus import Priority
+from ..core.driver import BaseDriver
+
+
+class Driver(BaseDriver):
+    def setup_pulse(
+        self,
+        period_s: float = 1e-6,
+        width_s: float = 100e-9,
+        high_v: float = 1.0,
+        low_v: float = 0.0,
+        tran_s: float = 2e-9,
+        source: str = "INT2",
+    ) -> dict[str, float]:
+        """TDR/펄스 출력 설정 후 레벨 되읽기 검증 및 출력 ON."""
+        cmds = [
+            "*RST",
+            "*CLS",
+            ":ARM:SOUR IMM",
+            f":TRIG:SOUR {source}",
+            ":DIG:PATT OFF",
+            f":PULS:PER {period_s:.6g}",
+            f":PULS:WIDT1 {width_s:.6g}",
+            f":PULS:TRAN1 {tran_s:.6g}",
+            ":OUTP1:IMP:EXT 50OHM",
+            ":HOLD VOLT",
+            f":VOLT1:HIGH {high_v:.6g}V",
+            f":VOLT1:LOW {low_v:.6g}V",
+        ]
+        for c in cmds:
+            self.raw_write(c)
+        hi = float(self.raw_query(":VOLT1:HIGH?"))
+        lo = float(self.raw_query(":VOLT1:LOW?"))
+        if abs(hi - high_v) > max(0.1, 0.1 * abs(high_v)) or abs(lo - low_v) > max(0.1, 0.1 * abs(low_v)):
+            raise RuntimeError(f"81110A 레벨 되읽기 이상: HIGH={hi}, LOW={lo} (기대 {high_v}, {low_v})")
+        self.raw_write(":OUTP1 ON")
+        time.sleep(0.15)
+        errs = self.errors()
+        if errs:
+            self.safe_off()
+            raise RuntimeError("81110A 설정 오류: " + "; ".join(errs))
+        return {"high_v": hi, "low_v": lo, "period_s": period_s, "width_s": width_s, "tran_s": tran_s}
+
+    def output(self, ch: int, on: bool) -> None:
+        pri = Priority.CONTROL if on else Priority.EMERGENCY
+        self.raw_write(f":OUTP{int(ch)} {'ON' if on else 'OFF'}", priority=pri)
+
+    def safe_off(self) -> bool:
+        """EMERGENCY 우선순위로 OUT1/OUT2를 모두 끄고 확인."""
+        self.transport.worker.emergency_cancel(self.device_id)
+        ok = True
+        for ch in (1, 2):
+            try:
+                self.raw_write(f":OUTP{ch} OFF", priority=Priority.EMERGENCY)
+                if not self.raw_query(f":OUTP{ch}?", priority=Priority.EMERGENCY).strip().endswith("0"):
+                    ok = False
+            except Exception:  # noqa: BLE001
+                ok = False
+        return ok

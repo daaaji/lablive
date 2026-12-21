@@ -1,6 +1,15 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-21
+- **범용 계측 플랫폼 1단계(MVP) 코어 추가** (기존 `led-*` 명령과 공존):
+  - `lablive/core/bus.py`: 물리 버스별 전용 워커 + 우선순위 큐(`EMERGENCY > CONTROL > BULK > POLL`). 공유 버스(`GPIB0`) 직렬화, 독립 채널(`COMx`, `USB0::...`) 병렬 실행, 대용량 전송 중 동일 장비 `POLL` 일시정지, 비상 명령 시 `POLL` 취소
+  - `lablive/core/driver.py` + `lablive/drivers/`: 역할(`source_meter`, `optical_detector`, `pulse_generator`, `oscilloscope`) + YAML 명령 매핑 + Python 안전 훅 혼합 드라이버 4종(`keithley2400`, `newport1936`, `agilent81110a`, `agilent_dso6104a`), `<home>/drivers/` 동적 로드
+  - `lablive/core/bench.py`: `bench.yaml` + 자동(`*IDN?`)/수동 장비 바인딩
+  - `lablive/core/safety.py`: 2단계 안전(경고 시 숙지 확인 체크 / 절대 상한 차단) + PBKDF2 해시 관리자 PIN 잠금 `limits.json` + 변경 감사 로그
+  - `lablive/core/store.py` + `lablive/core/export.py`: SQLite(`lablive.db`) 통합 저장(회차·시계열·압축 파형·감사 로그) + 선택 항목 다중 시트 `.xlsx` / CSV 폴더 / CSV ZIP 내보내기
+  - `lablive/core/recipe.py` + `lablive/recipes/`: Python 레시피 엔진(`<home>/recipes/` 동적 로드, 종료/오류 시 자동 `safe_off()`), 내장 레시피 3종(`bus_check`, `tdr`, `smu_iv`)
+  - `lablive/cli/platform.py`: 통합 CLI `lablive` (`bench`, `drivers`, `recipes`, `run`, `limits`, `runs`, `export`, `estop`)
+  - `tests/test_platform.py`: 버스 스케줄러, 동적 플러그인, 2단계 안전/관리자 PIN 감사 로그, SQLite 저장/다중 시트 Export 단위·통합 테스트
 - Keithley 2400 GPIB 모드(NI-VISA / `pyvisa` 선택 의존성) 추가 — RS-232와 듀얼 모드 공존:
   - `lablive/gpibdev.py`: `GpibDevice`, 리소스 정규화(`GPIB0::24::INSTR`, `gpib:24`, `GPIB`), 자동 탐색·스캔
   - `Keithley2400(port, transport="auto"|"rs232"|"gpib")`: 지난번 연결 방식 우선 자동 탐색, IEEE-488 SDC + `*CLS`, `*OPC?` 완료 확인, VISA I/O 예외 포함 `safe_off()`, 읽기 전용 `status_summary()`

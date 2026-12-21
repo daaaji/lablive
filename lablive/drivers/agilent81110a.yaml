@@ -1,0 +1,32 @@
+name: agilent81110a
+model: Agilent/HP 81110A Pulse Generator
+roles:
+  - pulse_generator
+match_idn:
+  - "81110"
+transports:
+  - gpib
+defaults:
+  write_term: "\n"
+  timeout_s: 30.0
+  opc_sync: false
+limits_defaults:
+  high_V:
+    warn: 2.0
+    hard: 5.0
+    unit: V
+commands:
+  idn: "*IDN?"
+  rst: "*RST"
+  cls: "*CLS"
+  err_pop: ":SYST:ERR?"
+  cal: ":CAL?"
+  tst: "*TST?"
+  output_on: ":OUTP1 ON"
+  output_off: ":OUTP1 OFF"
+  output1_query: ":OUTP1?"
+  output2_off: ":OUTP2 OFF"
+  output2_query: ":OUTP2?"
+  high_query: ":VOLT1:HIGH?"
+  low_query: ":VOLT1:LOW?"
+hook_class: Driver

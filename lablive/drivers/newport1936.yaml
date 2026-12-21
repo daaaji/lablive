@@ -1,0 +1,29 @@
+name: newport1936
+model: Newport 1936-R Optical Power Meter
+roles:
+  - optical_detector
+match_idn:
+  - NEWPORT
+  - "1936"
+transports:
+  - rs232
+defaults:
+  baud: 38400
+  term: "\r"
+  eol: "\r"
+  timeout_s: 3.0
+  opc_sync: false
+commands:
+  idn: "*IDN?"
+  echo_off: "ECHO 0"
+  err_pop: "ERRSTR?"
+  read_power: "PM:P?"
+  set_mode: "PM:MODE {value}"
+  set_units: "PM:UNITs {value}"
+  set_lambda: "PM:Lambda {value}"
+  set_auto: "PM:AUTO {value}"
+  set_range: "PM:RANge {value}"
+  set_filter: "PM:FILTer {value}"
+  set_analog_filter: "PM:ANALOGFILTER {value}"
+  set_digital_filter: "PM:DIGITALFILTER {value}"
+hook_class: Driver

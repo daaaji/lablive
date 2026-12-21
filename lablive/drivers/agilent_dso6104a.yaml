@@ -1,0 +1,29 @@
+name: agilent_dso6104a
+model: Agilent DSO6104A Oscilloscope
+roles:
+  - oscilloscope
+match_idn:
+  - "6104"
+  - "DSO6"
+transports:
+  - usb
+  - gpib
+defaults:
+  write_term: "\n"
+  timeout_s: 20.0
+  chunk_size: 1048576
+  opc_sync: false
+limits_defaults:
+  input_50ohm_V:
+    warn: 3.0
+    hard: 5.0
+    unit: V
+commands:
+  idn: "*IDN?"
+  cls: "*CLS"
+  err_pop: ":SYST:ERR?"
+  opt: "*OPT?"
+  run: ":RUN"
+  stop: ":STOP"
+  oper_cond: ":OPER:COND?"
+hook_class: Driver

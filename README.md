@@ -388,3 +388,28 @@ with LedSession(pm, k, 0.1, prof["compliance_V"], i_max=prof["i_max_A"], profile
     if s.wait_stable(timeout=1800):
         ...   # LED 켜진 채 다른 측정
 ```
+
+## 범용 계측 플랫폼 1단계 (`lablive` CLI)
+
+기존 `led-*` 명령을 그대로 유지하면서, 장비 계층(`YAML` 명령 스펙 + Python 안전 훅)과 측정 레시피 계층을 분리한 범용 코어가 추가되었습니다.
+
+- **물리 버스 스케줄러 (`lablive/core/bus.py`)**: `GPIB0` 공유 버스는 단일 워커가 직렬화하고, `COMx`/`USB0::...`는 병렬 실행합니다. 우선순위(`EMERGENCY > CONTROL > BULK > POLL`)로 비상 OFF가 폴링을 즉시 제칩니다.
+- **확장 폴더 (재빌드 불필요)**: `<home>/drivers/` (`*.yaml` + 선택적 `*.py` 훅), `<home>/recipes/` (`*.py`)에 파일을 넣으면 자동으로 인식합니다.
+- **2단계 안전 & 관리자 PIN 잠금 (`limits.json`)**: 경고 기준 초과는 숙지 확인 후 실행(감사 기록 저장), 절대 상한은 차단됩니다. 상한 수정은 관리자 PIN 설정 후 변경자·사유와 함께 기록됩니다.
+- **통합 저장 & 다중 시트 내보내기 (`lablive.db`)**: 회차·시계열·압축 파형·감사 로그를 SQLite에 저장하고 체크한 항목만 `.xlsx` 다중 시트 / CSV 폴더 / CSV ZIP으로 내보낼 수 있습니다.
+
+```powershell
+lablive bench scan --sim --save                     # 전체 버스(GPIB/USB/RS-232) 스캔 및 bench.yaml 저장
+lablive drivers                                     # 로드된 드라이버 목록 (내장 + 사용자)
+lablive recipes                                     # 로드된 레시피 목록 (내장 + 사용자)
+lablive run bus_check --sim                         # 읽기 전용 버스 점검
+lablive run tdr --sim -P cable=nA1 -P reps=1        # TDR 측정 (81110A + DSO6104A)
+lablive run smu_iv --sim -P points=5 -P i_stop=0.02 # 2400 I-V (검출기 연결 시 I-V-L)
+lablive limits show                                 # 경고/절대 상한 확인
+lablive limits init-pin                             # 관리자 PIN 최초 설정/변경
+lablive limits set keithley2400 current_A --warn 0.15 --hard 0.5 --operator kim --reason "DUT 정격"
+lablive limits log                                  # 상한 변경·경고 확인 감사 로그
+lablive runs list                                   # SQLite 회차 목록
+lablive export <run_id> -o out.xlsx --format xlsx --items tdr_summary
+lablive estop --sim                                 # 전체 출력 장비 비상 OFF
+```

@@ -1,0 +1,757 @@
+"""물리 버스별 전용 워커 + 우선순위 큐 (EMERGENCY > CONTROL > BULK > POLL).
+
+- 공유 버스(GPIB0::10, GPIB0::24 등): 같은 보드 번호("GPIB0")를 쓰는 장비끼리
+  단일 워커 스레드에서 직렬화해 주소 간 경합과 타임아웃을 막는다.
+- 독립 채널(COMx, USB0::..., SIM-...): 각자 독립 워커 스레드로 병렬 실행한다.
+- 대용량 전송(bulk_context): 같은 장비의 POLL 작업을 자동 일시정지/건너뛴다.
+- 비상 명령(emergency_cancel): 대기 중인 POLL 작업을 취소해 EMERGENCY 명령이
+  즉시 실행되게 한다.
+"""
+from __future__ import annotations
+
+import contextlib
+import itertools
+import math
+import queue
+import re
+import struct
+import threading
+import time
+from enum import IntEnum
+from typing import Any, Callable
+
+_GPIB_BOARD_RE = re.compile(r"^GPIB(\d*)(?:::|:|$)", re.IGNORECASE)
+_NUM_RE = re.compile(r"[-+]?\d+(?:\.\d*)?(?:[Ee][-+]?\d+)?")
+
+
+class Priority(IntEnum):
+    EMERGENCY = 0
+    CONTROL = 10
+    BULK = 20
+    POLL = 30
+
+
+def bus_key(address: str) -> str:
+    """장비 주소에서 물리 버스 식별자를 추출한다.
+
+    - GPIB0::10::INSTR, GPIB0::24::INSTR -> 'GPIB0' (공유 버스 직렬화)
+    - USB0::0x0957::..., COM7, ASRL7::INSTR, SIM-PM -> 정규화된 전체 주소 (독립 병렬)
+    """
+    s = str(address).strip()
+    u = s.upper()
+    m = _GPIB_BOARD_RE.match(u)
+    if m and ("::" in u or ":" in u or u == "GPIB"):
+        board = m.group(1) or "0"
+        return f"GPIB{board}"
+    if u.startswith("GPIB") and u[4:].isdigit():
+        return "GPIB0"
+    return u
+
+
+class _Task:
+    __slots__ = ("priority", "seq", "device_id", "fn", "done", "result", "error", "cancelled")
+
+    def __init__(self, priority: int, seq: int, device_id: str | None, fn: Callable[[], Any]):
+        self.priority = int(priority)
+        self.seq = seq
+        self.device_id = device_id
+        self.fn = fn
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+        self.cancelled = False
+
+    def __lt__(self, other: _Task) -> bool:
+        if self.priority != other.priority:
+            return self.priority < other.priority
+        return self.seq < other.seq
+
+
+class BusWorker:
+    """물리 버스 1개에 대응하는 전용 우선순위 워커 스레드."""
+
+    def __init__(self, key: str):
+        self.key = key
+        self._q: queue.PriorityQueue[_Task | None] = queue.PriorityQueue()
+        self._seq = itertools.count()
+        self._lock = threading.Lock()
+        self._bulk_pause: dict[str, int] = {}
+        self._cancel_poll_all_gen = 0
+        self._cancel_poll_dev: dict[str, int] = {}
+        self._task_gen: dict[int, tuple[int, int]] = {}
+        self._closed = False
+        self._thread = threading.Thread(target=self._loop, name=f"bus-{key}", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            if item.priority < 0:
+                # sentinel
+                return
+            if item.cancelled:
+                item.done.set()
+                continue
+            if item.priority >= Priority.POLL:
+                with self._lock:
+                    gen_all, gen_dev = self._task_gen.pop(item.seq, (0, 0))
+                    paused = bool(item.device_id and self._bulk_pause.get(item.device_id, 0) > 0)
+                    cancelled = (
+                        gen_all < self._cancel_poll_all_gen
+                        or (
+                            item.device_id is not None
+                            and gen_dev < self._cancel_poll_dev.get(item.device_id, 0)
+                        )
+                    )
+                if paused or cancelled:
+                    item.cancelled = True
+                    item.result = None
+                    item.done.set()
+                    continue
+            else:
+                with self._lock:
+                    self._task_gen.pop(item.seq, None)
+            try:
+                item.result = item.fn()
+            except BaseException as e:  # noqa: BLE001
+                item.error = e
+            finally:
+                item.done.set()
+
+    def submit(
+        self,
+        fn: Callable[[], Any],
+        priority: Priority | int = Priority.CONTROL,
+        device_id: str | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        if self._closed:
+            raise RuntimeError(f"버스 워커({self.key})가 이미 닫힘")
+        if threading.current_thread() is self._thread:
+            return fn()
+        seq = next(self._seq)
+        task = _Task(int(priority), seq, device_id, fn)
+        if task.priority >= Priority.POLL:
+            with self._lock:
+                self._task_gen[seq] = (
+                    self._cancel_poll_all_gen,
+                    self._cancel_poll_dev.get(device_id, 0) if device_id is not None else 0,
+                )
+        self._q.put(task)
+        if not task.done.wait(timeout):
+            task.cancelled = True
+            raise TimeoutError(f"버스({self.key}) 명령 타임아웃 ({timeout} s)")
+        if task.error is not None:
+            raise task.error
+        return task.result
+
+    @contextlib.contextmanager
+    def bulk_context(self, device_id: str):
+        """대용량 전송 중 같은 장비의 POLL 작업을 자동 건너뛴다."""
+        with self._lock:
+            self._bulk_pause[device_id] = self._bulk_pause.get(device_id, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                cnt = self._bulk_pause.get(device_id, 1) - 1
+                if cnt <= 0:
+                    self._bulk_pause.pop(device_id, None)
+                else:
+                    self._bulk_pause[device_id] = cnt
+
+    def emergency_cancel(self, device_id: str | None = None) -> None:
+        """대기 중인 POLL 작업을 취소 표시해 EMERGENCY 작업이 즉시 실행되게 한다."""
+        with self._lock:
+            if device_id is None:
+                self._cancel_poll_all_gen += 1
+            else:
+                self._cancel_poll_dev[device_id] = self._cancel_poll_dev.get(device_id, 0) + 1
+
+    def close(self, timeout: float = 3.0) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        sentinel = _Task(-1, next(self._seq), None, lambda: None)
+        self._q.put(sentinel)
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout)
+
+
+class BusManager:
+    """물리 버스 키별 BusWorker를 생성·재사용·종료하는 관리자."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._workers: dict[str, BusWorker] = {}
+
+    def worker_for(self, address: str) -> BusWorker:
+        key = bus_key(address)
+        with self._lock:
+            w = self._workers.get(key)
+            if w is None or w._closed:
+                w = BusWorker(key)
+                self._workers[key] = w
+            return w
+
+    def workers(self) -> list[BusWorker]:
+        with self._lock:
+            return list(self._workers.values())
+
+    def close_all(self) -> None:
+        with self._lock:
+            ws = list(self._workers.values())
+            self._workers.clear()
+        for w in ws:
+            w.close()
+
+
+class BaseBusTransport:
+    """모든 버스 전송 계층의 공통 인터페이스."""
+
+    transport: str = "generic"
+
+    def __init__(self, address: str, worker: BusWorker, device_id: str | None = None):
+        self.address = address
+        self.worker = worker
+        self.device_id = device_id or address
+        self.io_errors: tuple[type[BaseException], ...] = (OSError,)
+
+    def _run(self, fn: Callable[[], Any], priority: Priority = Priority.CONTROL) -> Any:
+        return self.worker.submit(fn, priority=priority, device_id=self.device_id)
+
+    def clear(self, priority: Priority = Priority.CONTROL) -> None:
+        pass
+
+    def write(self, cmd: str, pause: float = 0.0, priority: Priority = Priority.CONTROL) -> None:
+        raise NotImplementedError
+
+    def query(self, cmd: str, priority: Priority = Priority.CONTROL) -> str:
+        raise NotImplementedError
+
+    def write_opc(self, cmd: str, pause: float = 0.0, priority: Priority = Priority.CONTROL) -> bool:
+        resp = self.query(f"{cmd};*OPC?", priority=priority)
+        if pause:
+            time.sleep(pause)
+        return resp.strip().endswith("1")
+
+    def read_raw(self, priority: Priority = Priority.BULK) -> bytes:
+        raise NotImplementedError
+
+    def query_binary_values(
+        self,
+        cmd: str,
+        datatype: str = "H",
+        is_big_endian: bool = False,
+        priority: Priority = Priority.BULK,
+    ) -> list[Any]:
+        raise NotImplementedError
+
+    def reopen(self, priority: Priority = Priority.EMERGENCY) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class SerialBusTransport(BaseBusTransport):
+    """RS-232 전송 (lablive.serialdev.SerialDevice를 BusWorker 위에서 실행)."""
+
+    transport = "rs232"
+
+    def __init__(
+        self,
+        address: str,
+        worker: BusWorker,
+        baud: int = 9600,
+        term: str = "\r",
+        eol: bytes = b"\r",
+        timeout: float = 2.0,
+        device_id: str | None = None,
+    ):
+        super().__init__(address, worker, device_id=device_id)
+        import serial
+        from ..serialdev import SerialDevice
+
+        self.io_errors = (serial.SerialException, OSError)
+        self._dev = SerialDevice(address, baud, term=term, eol=eol, timeout=timeout)
+
+    def clear(self, priority: Priority = Priority.CONTROL) -> None:
+        from ..serialdev import kick
+
+        def _do():
+            kick(self._dev)
+            self._dev.flush_input()
+
+        self._run(_do, priority=priority)
+
+    def write(self, cmd: str, pause: float = 0.0, priority: Priority = Priority.CONTROL) -> None:
+        self._run(lambda: self._dev.write(cmd, pause), priority=priority)
+
+    def query(self, cmd: str, priority: Priority = Priority.CONTROL) -> str:
+        return self._run(lambda: self._dev.query(cmd), priority=priority)
+
+    def write_opc(self, cmd: str, pause: float = 0.0, priority: Priority = Priority.CONTROL) -> bool:
+        return self._run(lambda: self._dev.write_opc(cmd, pause), priority=priority)
+
+    def flush_input(self, priority: Priority = Priority.CONTROL) -> None:
+        self._run(lambda: self._dev.flush_input(), priority=priority)
+
+    def read_raw_until(self, marker: bytes, timeout: float = 60.0, priority: Priority = Priority.BULK) -> bytes:
+        def _do() -> bytes:
+            s = self._dev.s
+            buf = bytearray()
+            t_end = time.monotonic() + timeout
+            while time.monotonic() < t_end:
+                chunk = s.read(max(1, s.in_waiting))
+                if chunk:
+                    buf += chunk
+                    if marker in buf:
+                        time.sleep(0.02)
+                        if s.in_waiting:
+                            buf += s.read(s.in_waiting)
+                        break
+                elif marker in buf:
+                    break
+            return bytes(buf)
+
+        return self._run(_do, priority=priority)
+
+    def reopen(self, priority: Priority = Priority.EMERGENCY) -> None:
+        self._run(lambda: self._dev.reopen(), priority=priority)
+
+    def close(self) -> None:
+        self._run(lambda: self._dev.close(), priority=Priority.EMERGENCY)
+
+
+class VisaBusTransport(BaseBusTransport):
+    """GPIB 및 USBTMC (NI-VISA / pyvisa) 공통 전송.
+
+    pyvisa는 선택 의존성 — 인스턴스 생성 시점에만 로드하므로 RS-232 전용 환경에서도
+    이 모듈을 안전하게 import 할 수 있다.
+    """
+
+    def __init__(
+        self,
+        address: str,
+        worker: BusWorker,
+        timeout: float = 5.0,
+        write_term: str = "\n",
+        read_term: str | None = None,
+        chunk_size: int | None = None,
+        device_id: str | None = None,
+    ):
+        super().__init__(address, worker, device_id=device_id)
+        from ..gpibdev import _open_rm, _visa_io_error
+
+        self.transport = "usb" if address.upper().startswith("USB") else "gpib"
+        self.timeout = timeout
+        self.write_term = write_term
+        self.read_term = read_term
+        self.chunk_size = chunk_size
+        self.io_errors = _visa_io_error()
+        self._open_rm = _open_rm
+        self.rm = None
+        self.inst = None
+        self._open()
+
+    def _open(self) -> None:
+        def _do():
+            self.rm = self._open_rm()
+            try:
+                inst = self.rm.open_resource(self.address)
+                inst.timeout = int(self.timeout * 1000)
+                inst.write_termination = self.write_term
+                inst.read_termination = self.read_term
+                if self.chunk_size:
+                    inst.chunk_size = self.chunk_size
+                self.inst = inst
+            except Exception:
+                try:
+                    self.rm.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.rm = None
+                raise
+
+        self._run(_do, priority=Priority.CONTROL)
+
+    def _close_raw(self) -> None:
+        try:
+            if self.inst is not None:
+                self.inst.close()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self.inst = None
+        try:
+            if self.rm is not None:
+                self.rm.close()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self.rm = None
+
+    def clear(self, priority: Priority = Priority.CONTROL) -> None:
+        def _do():
+            try:
+                self.inst.clear()
+            except self.io_errors:
+                pass
+
+        self._run(_do, priority=priority)
+
+    def write(self, cmd: str, pause: float = 0.0, priority: Priority = Priority.CONTROL) -> None:
+        def _do():
+            self.inst.write(cmd)
+
+        self._run(_do, priority=priority)
+        if pause:
+            time.sleep(pause)
+
+    def query(self, cmd: str, priority: Priority = Priority.CONTROL) -> str:
+        return self._run(lambda: self.inst.query(cmd).strip(), priority=priority)
+
+    def write_opc(self, cmd: str, pause: float = 0.0, priority: Priority = Priority.CONTROL) -> bool:
+        ok = self._run(lambda: self.inst.query(f"{cmd};*OPC?").strip().endswith("1"), priority=priority)
+        if pause:
+            time.sleep(pause)
+        return ok
+
+    def read_raw(self, priority: Priority = Priority.BULK) -> bytes:
+        with self.worker.bulk_context(self.device_id):
+            return self._run(lambda: self.inst.read_raw(), priority=priority)
+
+    def query_binary_values(
+        self,
+        cmd: str,
+        datatype: str = "H",
+        is_big_endian: bool = False,
+        priority: Priority = Priority.BULK,
+    ) -> list[Any]:
+        with self.worker.bulk_context(self.device_id):
+            return self._run(
+                lambda: self.inst.query_binary_values(
+                    cmd, datatype=datatype, is_big_endian=is_big_endian, container=list
+                ),
+                priority=priority,
+            )
+
+    def reopen(self, priority: Priority = Priority.EMERGENCY) -> None:
+        def _do():
+            self._close_raw()
+            time.sleep(0.3)
+            self.rm = self._open_rm()
+            inst = self.rm.open_resource(self.address)
+            inst.timeout = int(self.timeout * 1000)
+            inst.write_termination = self.write_term
+            inst.read_termination = self.read_term
+            if self.chunk_size:
+                inst.chunk_size = self.chunk_size
+            self.inst = inst
+            try:
+                self.inst.clear()
+            except self.io_errors:
+                pass
+
+        self._run(_do, priority=priority)
+
+    def close(self) -> None:
+        try:
+            self._run(self._close_raw, priority=Priority.EMERGENCY)
+        except Exception:  # noqa: BLE001
+            self._close_raw()
+
+
+class SimBusTransport(BaseBusTransport):
+    """--sim 모드용 가상 장비 전송 (4종 기본 장비 + 커스텀 응답 지원)."""
+
+    transport = "sim"
+
+    def __init__(self, address: str, worker: BusWorker, kind: str, device_id: str | None = None):
+        super().__init__(address, worker, device_id=device_id)
+        self.kind = kind
+        self._state: dict[str, Any] = {
+            "func": "CURR",
+            "I": 0.0,
+            "V": 0.0,
+            "irng": 1e-3,
+            "vrng": 20.0,
+            "vcomp": 12.0,
+            "icomp": 0.1,
+            "rsense": False,
+            "out": False,
+            "out1": False,
+            "out2": False,
+            "high": 1.0,
+            "low": 0.0,
+            "per": 1e-6,
+            "wid": 100e-9,
+            "tran": 2e-9,
+            "errs": [],
+            "pm": {
+                "PM:MODE?": "0",
+                "PM:UNITs?": "3",
+                "PM:Lambda?": "275",
+                "PM:AUTO?": "1",
+                "PM:RANge?": "4",
+                "PM:FILTer?": "2",
+                "PM:ANALOGFILTER?": "0",
+                "PM:DIGITALFILTER?": "500",
+                "PM:DS:INTerval?": "1",
+            },
+            "wav_points": 1000,
+        }
+
+    def clear(self, priority: Priority = Priority.CONTROL) -> None:
+        self._run(lambda: None, priority=priority)
+
+    def write(self, cmd: str, pause: float = 0.0, priority: Priority = Priority.CONTROL) -> None:
+        self._run(lambda: self._handle(cmd.strip()), priority=priority)
+        if pause:
+            time.sleep(pause)
+
+    def query(self, cmd: str, priority: Priority = Priority.CONTROL) -> str:
+        return self._run(lambda: self._handle(cmd.strip()), priority=priority)
+
+    def write_opc(self, cmd: str, pause: float = 0.0, priority: Priority = Priority.CONTROL) -> bool:
+        c = cmd.strip()
+        def _do():
+            if c.endswith(";*OPC?"):
+                self._handle(c[:-6])
+            else:
+                self._handle(c)
+            return True
+
+        ok = self._run(_do, priority=priority)
+        if pause:
+            time.sleep(pause)
+        return ok
+
+    def query_binary_values(
+        self,
+        cmd: str,
+        datatype: str = "H",
+        is_big_endian: bool = False,
+        priority: Priority = Priority.BULK,
+    ) -> list[Any]:
+        with self.worker.bulk_context(self.device_id):
+            return self._run(lambda: self._binary_waveform(datatype, is_big_endian), priority=priority)
+
+    def read_raw(self, priority: Priority = Priority.BULK) -> bytes:
+        with self.worker.bulk_context(self.device_id):
+            vals = self._run(lambda: self._binary_waveform("B", False), priority=priority)
+            payload = bytes(int(v) & 0xFF for v in vals)
+            header = f"#6{len(payload):06d}".encode("ascii")
+            return header + payload
+
+    def _binary_waveform(self, datatype: str, is_big_endian: bool) -> list[int]:
+        n = int(self._state.get("wav_points", 1000))
+        # 합성 TDR 파형: t = -5 ~ +45 ns, 0 ns에 첫 계단(~1.0 V), 10.5 ns에 반사 계단(~1.95 V)
+        yinc = 4.0 / 65535.0 if datatype == "H" else 4.0 / 255.0
+        yorg = -0.5
+        out = []
+        for i in range(n):
+            t_ns = -5.0 + 50.0 * i / max(1, n - 1)
+            v = 0.0
+            if t_ns >= 0.0:
+                v += 1.0 * (1.0 - math.exp(-t_ns / 0.6))
+            if t_ns >= 10.5:
+                v += 0.95 * (1.0 - math.exp(-(t_ns - 10.5) / 0.8))
+            code = int(round((v - yorg) / yinc))
+            max_code = 65535 if datatype == "H" else 255
+            out.append(max(0, min(max_code, code)))
+        return out
+
+    def _handle(self, cmd: str) -> str:
+        time.sleep(0.002)
+        if cmd.endswith(";*OPC?"):
+            self._handle(cmd[:-6])
+            return "1"
+        if cmd == "*OPC?":
+            return "1"
+        if cmd == "*CLS":
+            self._state["errs"].clear()
+            return ""
+        if cmd == "*RST":
+            return ""
+        if cmd == "*TST?":
+            return "0"
+        if self.kind == "keithley2400":
+            return self._k2400(cmd)
+        if self.kind == "newport1936":
+            return self._n1936(cmd)
+        if self.kind == "agilent81110a":
+            return self._a81110(cmd)
+        if self.kind == "agilent_dso6104a":
+            return self._dso6104(cmd)
+        if cmd == "*IDN?":
+            return f"SIM,{self.kind.upper()},0000,1.0"
+        return ""
+
+    def _k2400(self, c: str) -> str:
+        st = self._state
+        if c == "*IDN?":
+            return "KEITHLEY INSTRUMENTS INC.,MODEL 2400,SIMULATOR,C34"
+        if c == ":SYST:ERR?":
+            return st["errs"].pop(0) if st["errs"] else '0,"No error"'
+        arg = c.split(None, 1)[1] if " " in c else None
+        if c.startswith(":SOUR:FUNC "):
+            st["func"] = arg.strip('"')
+        elif c == ":SOUR:FUNC?":
+            return st["func"]
+        elif c.startswith(":SOUR:CURR:LEV "):
+            st["I"] = float(arg)
+        elif c == ":SOUR:CURR:LEV?":
+            return f"{st['I']:.6E}"
+        elif c.startswith(":SOUR:CURR:RANG "):
+            if "AUTO" not in c:
+                st["irng"] = float(arg)
+        elif c == ":SOUR:CURR:RANG?":
+            return f"{st['irng']:.6E}"
+        elif c.startswith(":SOUR:VOLT:LEV "):
+            st["V"] = float(arg)
+        elif c == ":SOUR:VOLT:LEV?":
+            return f"{st['V']:.6E}"
+        elif c.startswith(":SOUR:VOLT:RANG "):
+            st["vrng"] = float(arg)
+        elif c == ":SOUR:VOLT:RANG?":
+            return f"{st['vrng']:.6E}"
+        elif c.startswith(":SENS:VOLT:PROT "):
+            st["vcomp"] = float(arg)
+        elif c == ":SENS:VOLT:PROT?":
+            return f"{st['vcomp']:.6E}"
+        elif c.startswith(":SENS:CURR:PROT "):
+            st["icomp"] = float(arg)
+        elif c == ":SENS:CURR:PROT?":
+            return f"{st['icomp']:.6E}"
+        elif c.startswith(":SYST:RSEN "):
+            st["rsense"] = arg.upper() in ("ON", "1")
+        elif c == ":SYST:RSEN?":
+            return "1" if st["rsense"] else "0"
+        elif c == ":OUTP ON":
+            st["out"] = True
+        elif c == ":OUTP OFF":
+            st["out"] = False
+        elif c == ":OUTP?":
+            return "1" if st["out"] else "0"
+        elif c == ":SENS:VOLT:PROT:TRIP?":
+            v = 6.20 + 5.3 * st["I"]
+            return "1" if (st["out"] and st["func"] == "CURR" and v > st["vcomp"]) else "0"
+        elif c == ":SENS:CURR:PROT:TRIP?":
+            i = max(0.0, (st["V"] - 6.20) / 5.3)
+            return "1" if (st["out"] and st["func"] == "VOLT" and i > st["icomp"]) else "0"
+        elif c == ":READ?":
+            if not st["out"]:
+                return "+0.000000E+00,+0.000000E+00"
+            if st["func"] == "CURR":
+                v = min(st["vcomp"], 6.20 + 5.3 * st["I"])
+                i = st["I"]
+            else:
+                v = st["V"]
+                i = min(st["icomp"], max(6e-5, (v - 6.20) / 5.3))
+                if i >= st["icomp"]:
+                    v = 6.20 + 5.3 * i
+            return f"{v:+.6E},{i:+.6E}"
+        return ""
+
+    def _n1936(self, c: str) -> str:
+        pm = self._state["pm"]
+        if c == "*IDN?":
+            return "NEWPORT 1936-R v1.2.4 (SIMULATOR)"
+        if c == "ERRSTR?":
+            return "0,No Error"
+        if c == "PM:P?":
+            return f"{1.33e-4:.6E}"
+        if c in pm:
+            return pm[c]
+        if " " in c:
+            k, v = c.split(" ", 1)
+            if k + "?" in pm:
+                pm[k + "?"] = v
+            if k == "PM:FILTer":
+                pm["PM:DIGITALFILTER?"] = "100"
+        return ""
+
+    def _a81110(self, c: str) -> str:
+        st = self._state
+        if c == "*IDN?":
+            return "HEWLETT-PACKARD,HP81110A,DE41B04346,REV 01.11.00"
+        if c == ":SYST:ERR?":
+            return '+0,"No error"'
+        if c == ":CAL?":
+            return "0"
+        if c == ":OUTP1 ON":
+            st["out1"] = True
+        elif c == ":OUTP1 OFF":
+            st["out1"] = False
+        elif c == ":OUTP1?":
+            return "1" if st["out1"] else "0"
+        elif c == ":OUTP2 ON":
+            st["out2"] = True
+        elif c == ":OUTP2 OFF":
+            st["out2"] = False
+        elif c == ":OUTP2?":
+            return "1" if st["out2"] else "0"
+        elif c.startswith(":VOLT1:HIGH "):
+            m = _NUM_RE.search(c[12:])
+            if m:
+                st["high"] = float(m.group())
+        elif c == ":VOLT1:HIGH?":
+            return f"{st['high']:.6E}"
+        elif c.startswith(":VOLT1:LOW "):
+            m = _NUM_RE.search(c[11:])
+            if m:
+                st["low"] = float(m.group())
+        elif c == ":VOLT1:LOW?":
+            return f"{st['low']:.6E}"
+        elif c.startswith(":PULS:PER "):
+            m = _NUM_RE.search(c[10:])
+            if m:
+                st["per"] = float(m.group())
+        elif c == ":PULS:PER?":
+            return f"{st['per']:.6E}"
+        elif c.startswith(":PULS:WIDT1 "):
+            m = _NUM_RE.search(c[12:])
+            if m:
+                st["wid"] = float(m.group())
+        elif c == ":PULS:WIDT1?":
+            return f"{st['wid']:.6E}"
+        elif c.startswith(":PULS:TRAN1 "):
+            m = _NUM_RE.search(c[12:])
+            if m:
+                st["tran"] = float(m.group())
+        elif c == ":PULS:TRAN1?":
+            return f"{st['tran']:.6E}"
+        return ""
+
+    def _dso6104(self, c: str) -> str:
+        st = self._state
+        if c == "*IDN?":
+            return "AGILENT TECHNOLOGIES,DSO6104A,MY44001915,06.16.0001"
+        if c == ":SYST:ERR?":
+            return '+0,"No error"'
+        if c == "*OPT?":
+            return "0"
+        if c == ":OPER:COND?":
+            return "0"
+        if c.startswith(":WAV:POIN "):
+            m = _NUM_RE.search(c[10:])
+            if m:
+                st["wav_points"] = int(float(m.group()))
+        elif c == ":WAV:PRE?":
+            n = int(st.get("wav_points", 1000))
+            xinc = 50e-9 / max(1, n - 1)
+            xorg = -5e-9
+            xref = 0
+            yinc = 4.0 / 65535.0
+            yorg = -0.5
+            yref = 0
+            return f"1,0,{n},1,{xinc:.6E},{xorg:.6E},{xref},{yinc:.6E},{yorg:.6E},{yref}"
+        elif c.endswith(":IMP?"):
+            return "ONEM"
+        elif c.endswith(":PROT?"):
+            return "0"
+        return ""

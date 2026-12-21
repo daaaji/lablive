@@ -1,0 +1,129 @@
+"""Keithley 2400 SMU 드라이버 훅 (버스 스케줄러 기반, RS-232 / GPIB 공통)."""
+from __future__ import annotations
+
+import math
+import re
+import time
+
+from ..core.bus import Priority
+from ..core.driver import BaseDriver
+
+_NUM = re.compile(r"[-+]?\d+(?:\.\d*)?(?:[Ee][-+]?\d+)?")
+
+
+class Driver(BaseDriver):
+    def __init__(self, spec, address, transport, device_id=None):
+        super().__init__(spec, address, transport, device_id=device_id)
+        self.mode: str | None = None
+        self._rng: float | None = None
+
+    def clear_and_cls(self) -> None:
+        self.clear()
+        self.raw_write("*CLS", pause=0.05)
+
+    def setup_current_source(self, compliance_v: float, rsense: bool = False, nplc: float = 1.0):
+        vr = 20 if compliance_v <= 21 else 200
+        self.clear()
+        cmds = [
+            "*CLS",
+            ":OUTP OFF",
+            f":SYST:RSEN {'ON' if rsense else 'OFF'}",
+            ":SOUR:FUNC CURR",
+            ":SOUR:CURR:MODE FIX",
+            ":SOUR:CURR:RANG:AUTO OFF",
+            ":SOUR:CURR:LEV 0",
+            ":SOUR:CURR:RANG 1e-3",
+            ":SENS:FUNC:CONC OFF",
+            ':SENS:FUNC "VOLT"',
+            f":SENS:VOLT:PROT {compliance_v:g}",
+            f":SENS:VOLT:RANG {vr}",
+            f":SENS:VOLT:NPLC {nplc:g}",
+            ":FORM:ELEM VOLT,CURR",
+        ]
+        failed = [c for c in cmds if not self.raw_ws(c)]
+        self.mode, self._rng = "I", 1e-3
+        return failed, self.errors()
+
+    def set_current(self, amps: float, auto_range: bool = True) -> bool:
+        """range 상승 시 range→level, 하강 시 level→range 순서 보장."""
+        if not auto_range:
+            return self.raw_ws(f":SOUR:CURR:LEV {amps:.6g}")
+        rng = next((r for r in (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0) if abs(amps) <= 1.05 * r), 1.0)
+        if self._rng is None or rng >= self._rng:
+            ok = self.raw_ws(f":SOUR:CURR:RANG {rng:g}") and self.raw_ws(f":SOUR:CURR:LEV {amps:.6g}")
+        else:
+            ok = self.raw_ws(f":SOUR:CURR:LEV {amps:.6g}") and self.raw_ws(f":SOUR:CURR:RANG {rng:g}")
+        self._rng = rng
+        return ok
+
+    def setup_voltage_source(self, ilim: float, rsense: bool = False, nplc: float = 1.0, vrange: float = 20.0):
+        self.clear()
+        cmds = [
+            "*CLS",
+            ":OUTP OFF",
+            f":SYST:RSEN {'ON' if rsense else 'OFF'}",
+            ":SOUR:FUNC VOLT",
+            ":SOUR:VOLT:MODE FIX",
+            f":SOUR:VOLT:RANG {vrange:g}",
+            ":SOUR:VOLT:LEV 0",
+            ":SENS:FUNC:CONC ON",
+            ':SENS:FUNC "VOLT","CURR"',
+            f":SENS:CURR:PROT {ilim:g}",
+            ":SENS:CURR:RANG:AUTO ON",
+            f":SENS:CURR:NPLC {nplc:g}",
+            ":FORM:ELEM VOLT,CURR",
+        ]
+        failed = [c for c in cmds if not self.raw_ws(c)]
+        self.mode = "V"
+        return failed, self.errors()
+
+    def set_voltage(self, volts: float) -> bool:
+        return self.raw_ws(f":SOUR:VOLT:LEV {volts:.6g}")
+
+    def output(self, on: bool) -> bool:
+        return self.raw_ws(":OUTP ON" if on else ":OUTP OFF", priority=Priority.CONTROL if on else Priority.EMERGENCY)
+
+    def output_is_on(self, priority: Priority = Priority.CONTROL) -> bool:
+        return self.raw_query(":OUTP?", priority=priority).strip().endswith("1")
+
+    def verify_current(self, amps: float):
+        func = self.raw_query(":SOUR:FUNC?").strip('"')
+        lev = self.raw_query(":SOUR:CURR:LEV?")
+        try:
+            ok = func.startswith("CURR") and abs(float(lev) - amps) <= 1e-6 + 1e-4 * abs(amps)
+        except ValueError:
+            ok = False
+        return ok, func, lev
+
+    def read(self, priority: Priority = Priority.CONTROL) -> tuple[float, float]:
+        resp = self.raw_query(":READ?", priority=priority)
+        if resp is None:
+            return math.nan, math.nan
+        v = [float(x) for x in _NUM.findall(resp)]
+        return (v[0], v[1]) if len(v) >= 2 else (math.nan, math.nan)
+
+    def tripped(self, priority: Priority = Priority.CONTROL) -> bool:
+        q = ":SENS:CURR:PROT:TRIP?" if self.mode == "V" else ":SENS:VOLT:PROT:TRIP?"
+        resp = self.raw_query(q, priority=priority)
+        return bool(resp and resp.strip().endswith("1"))
+
+    def safe_off(self, tries: int = 10) -> bool:
+        """EMERGENCY 우선순위로 대기 폴링을 취소하고 OUTPUT OFF 및 레벨 0을 확인."""
+        self.transport.worker.emergency_cancel(self.device_id)
+        io_err = self.transport.io_errors
+        for _ in range(tries):
+            try:
+                self.raw_write(":OUTP OFF", pause=0.02, priority=Priority.EMERGENCY)
+                lvl_cmd = ":SOUR:VOLT:LEV 0" if self.mode == "V" else ":SOUR:CURR:LEV 0"
+                self.raw_write(lvl_cmd, pause=0.02, priority=Priority.EMERGENCY)
+                if self.raw_query(":OUTP?", priority=Priority.EMERGENCY).strip().endswith("0"):
+                    return True
+            except io_err:
+                pass
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.transport.reopen(priority=Priority.EMERGENCY)
+            except Exception:  # noqa: BLE001
+                time.sleep(0.5)
+        return False

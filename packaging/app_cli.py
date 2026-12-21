@@ -3,10 +3,10 @@ import multiprocessing
 import sys
 
 from lablive import __version__
-from lablive.cli import check, gui, iv, k2400, live, profile, pulses, selftest
+from lablive.cli import check, gui, iv, k2400, live, platform, profile, pulses, selftest
 
 CMDS = {"live": live, "iv": iv, "profile": profile, "check": check, "pulses": pulses, "k2400": k2400,
-        "selftest": selftest, "gui": gui}
+        "platform": platform, "selftest": selftest, "gui": gui}
 
 
 def main():

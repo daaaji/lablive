@@ -1,0 +1,335 @@
+"""lablive — 범용 계측 플랫폼 통합 CLI (Phase 1).
+
+  lablive bench scan [--sim] [--save]         전체 물리 버스(GPIB/USB/RS-232) 읽기 전용 스캔
+  lablive bench show                         현재 bench.yaml 구성 보기
+  lablive bench set <alias> <driver> <addr>  수동 장비 바인딩 저장
+  lablive drivers                            로드된 드라이버 목록 (내장 + <home>/drivers)
+  lablive recipes                            로드된 레시피 목록 (내장 + <home>/recipes)
+  lablive run <recipe> [옵션]                레시피 실행 (2단계 안전 확인 + SQLite 저장 + 자동 safe_off)
+  lablive limits show                        장비별 경고/절대 상한 조회 (limits.json)
+  lablive limits init-pin                    관리자 PIN/비밀번호 최초 설정 또는 변경
+  lablive limits set <driver> <param> ...    관리자 PIN + 변경자/사유 입력 후 상한 수정 + 감사 로그
+  lablive limits log [-n 20]                 상한 변경·경고 확인 감사 로그 조회
+  lablive runs list [-n 20]                  SQLite(lablive.db) 회차 목록
+  lablive export <run_ids...> -o <out>       체크 항목 다중 시트 .xlsx / CSV 폴더 / CSV ZIP 내보내기
+  lablive estop [--sim]                      연결된 출력 장비 전체 비상 OFF (최우선 큐)
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+
+from .. import __version__, config
+from ..core.bench import load_bench, save_bench, scan_all_buses
+from ..core.bus import BusManager
+from ..core.driver import DriverRegistry
+from ..core.export import export_runs
+from ..core.recipe import RecipeRegistry, RecipeRunner
+from ..core.safety import LimitsStore
+from ..core.store import LabStore
+from . import common
+
+
+def _init_env(args):
+    common._utf8_console()
+    if getattr(args, "home", None):
+        config.set_home(args.home)
+    if getattr(args, "sim", False) and not getattr(args, "home", None):
+        config.set_home(os.path.join(config.home(), "sim"))
+    drv_reg = DriverRegistry().load_all(extra_dirs=(config.drivers_dir(),))
+    rec_reg = RecipeRegistry().load_all(extra_dirs=(config.recipes_dir(),))
+    store = LabStore(config.db_file())
+    limits = LimitsStore(config.limits_file(), defaults=drv_reg.limits_defaults())
+    return drv_reg, rec_reg, store, limits
+
+
+def _parse_kv(items: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"key=value 형식이 아님: {item}")
+        k, v = item.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def _prompt_warning_ack(messages: list[str]) -> bool:
+    print("\n=== 안전 경고 (경고 기준 초과) ===")
+    for m in messages:
+        print("  - " + m)
+    try:
+        ans = input("위 위험 내용을 숙지하셨습니까? 계속하려면 'yes' 또는 'y' 입력: ").strip().lower()
+    except EOFError:
+        return False
+    return ans in ("y", "yes", "예", "숙지")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="lablive", description=f"lablive 범용 계측 플랫폼 ({__version__})")
+    ap.add_argument("--home", help="데이터 폴더 (기본: ~/.lablive.json 또는 ~/lablive_data)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    # bench
+    p_bench = sub.add_parser("bench", help="벤치 장비 구성 및 자동/수동 바인딩")
+    bsub = p_bench.add_subparsers(dest="bcmd", required=True)
+    pb_scan = bsub.add_parser("scan", help="전체 버스(GPIB/USB/RS-232) 읽기 전용 스캔")
+    pb_scan.add_argument("--sim", action="store_true")
+    pb_scan.add_argument("--save", action="store_true", help="발견된 장비를 bench.yaml에 저장")
+    bsub.add_parser("show", help="현재 bench.yaml 표시")
+    pb_set = bsub.add_parser("set", help="수동 장비 바인딩 저장")
+    pb_set.add_argument("alias")
+    pb_set.add_argument("driver")
+    pb_set.add_argument("address")
+    pb_set.add_argument("--mode", choices=("auto", "manual"), default=None)
+
+    # drivers / recipes
+    sub.add_parser("drivers", help="로드된 드라이버 목록 (내장 + 사용자)")
+    sub.add_parser("recipes", help="로드된 레시피 목록 (내장 + 사용자)")
+
+    # run
+    p_run = sub.add_parser("run", help="측정 레시피 실행")
+    p_run.add_argument("recipe", help="레시피 이름 (lablive recipes 참고)")
+    p_run.add_argument("--sim", action="store_true", help="시뮬레이터 모드")
+    p_run.add_argument("--mode", choices=("auto", "manual"), default=None, help="장비 바인딩 방식")
+    p_run.add_argument("--bind", action="append", default=[], help="역할 직접 지정 (alias=driver@addr 또는 alias=addr)")
+    p_run.add_argument("--param", "-P", action="append", default=[], help="레시피 파라미터 (key=value)")
+    p_run.add_argument("--operator", default="", help="실행자 이름")
+    p_run.add_argument("--note", default="", help="회차 메모")
+    p_run.add_argument("--ack-warnings", action="store_true", help="경고 기준 초과 내용을 숙지했음을 미리 확인")
+
+    # limits
+    p_lim = sub.add_parser("limits", help="2단계 안전 상한(limits.json) 및 관리자 PIN 잠금")
+    lsub = p_lim.add_subparsers(dest="lcmd", required=True)
+    lsub.add_parser("show", help="현재 경고/절대 상한 조회")
+    pl_pin = lsub.add_parser("init-pin", help="관리자 PIN/비밀번호 설정 또는 변경")
+    pl_pin.add_argument("--pin", help="새 PIN (생략 시 숨김 입력)")
+    pl_pin.add_argument("--old-pin", help="기존 PIN (변경 시)")
+    pl_pin.add_argument("--operator", default="admin")
+    pl_pin.add_argument("--reason", default="PIN 설정")
+    pl_set = lsub.add_parser("set", help="상한 수정 (관리자 PIN + 변경자 + 사유 필수)")
+    pl_set.add_argument("driver")
+    pl_set.add_argument("param")
+    pl_set.add_argument("--warn", type=float, default=None)
+    pl_set.add_argument("--hard", type=float, default=None)
+    pl_set.add_argument("--unit", default=None)
+    pl_set.add_argument("--operator", required=True)
+    pl_set.add_argument("--reason", required=True)
+    pl_set.add_argument("--pin", help="관리자 PIN (생략 시 숨김 입력)")
+    pl_log = lsub.add_parser("log", help="감사 로그 조회 (상한 변경 / 경고 확인)")
+    pl_log.add_argument("-n", type=int, default=20)
+
+    # runs
+    p_runs = sub.add_parser("runs", help="통합 SQLite(lablive.db) 회차 조회")
+    rsub = p_runs.add_subparsers(dest="rcmd", required=True)
+    pr_list = rsub.add_parser("list", help="최근 회차 목록")
+    pr_list.add_argument("-n", type=int, default=20)
+
+    # export
+    p_exp = sub.add_parser("export", help="선택 항목 다중 시트 .xlsx / CSV 묶음 내보내기")
+    p_exp.add_argument("run_ids", nargs="+", help="내보낼 run_id 목록")
+    p_exp.add_argument("-o", "--output", required=True, help="출력 경로 (.xlsx, 폴더, 또는 .zip)")
+    p_exp.add_argument("--format", choices=("xlsx", "csv", "csv-zip"), default="xlsx")
+    p_exp.add_argument("--items", default="", help="쉼표로 구분된 선택 항목 이름 (생략 시 전체)")
+    p_exp.add_argument("--no-waveforms", action="store_true", help="대용량 파형 시트 제외")
+
+    # estop
+    p_es = sub.add_parser("estop", help="출력 장비 전체 비상 OFF (EMERGENCY 우선순위)")
+    p_es.add_argument("--sim", action="store_true")
+
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    a = ap.parse_args(argv)
+    drv_reg, rec_reg, store, limits = _init_env(a)
+
+    if a.cmd == "bench":
+        bench_path = config.bench_file()
+        if a.bcmd == "scan":
+            hits = scan_all_buses(drv_reg, sim=a.sim)
+            if not hits:
+                print("감지된 장비 없음")
+                return 1
+            for h in hits:
+                print(
+                    f"{h['address']:40s} [{h['transport']:5s}] "
+                    f"{(h.get('driver') or '-'):18s} {h.get('idn', '')}"
+                )
+            if a.save:
+                bench = load_bench(bench_path)
+                devs = bench.setdefault("devices", {})
+                for h in hits:
+                    if h.get("driver"):
+                        roles = h.get("roles") or []
+                        alias = {
+                            "source_meter": "smu",
+                            "optical_detector": "detector",
+                            "pulse_generator": "pulser",
+                            "oscilloscope": "scope",
+                        }.get(roles[0] if roles else "", h["driver"])
+                        devs[alias] = {"driver": h["driver"], "address": h["address"]}
+                save_bench(bench_path, bench)
+                print(f"저장됨: {bench_path}")
+            return 0
+        if a.bcmd == "show":
+            print(f"파일: {bench_path}")
+            print(json.dumps(load_bench(bench_path), ensure_ascii=False, indent=2))
+            return 0
+        if a.bcmd == "set":
+            drv_reg.get(a.driver)  # 유효성 확인
+            bench = load_bench(bench_path)
+            if a.mode:
+                bench["mode"] = a.mode
+            bench.setdefault("devices", {})[a.alias] = {"driver": a.driver, "address": a.address}
+            save_bench(bench_path, bench)
+            print(f"저장됨: {a.alias} -> {a.driver} @ {a.address} ({bench_path})")
+            return 0
+
+    if a.cmd == "drivers":
+        for s in drv_reg.list():
+            tag = "user" if s.is_user else "builtin"
+            print(f"{s.name:18s} [{tag:7s}] roles={','.join(s.roles):30s} bus={','.join(s.transports)}")
+        return 0
+
+    if a.cmd == "recipes":
+        for r in rec_reg.list():
+            tag = "user" if r["is_user"] else "builtin"
+            print(f"{r['name']:18s} [{tag:7s}] {r['description']}")
+            if r["required_roles"]:
+                print(f"  필수 역할: {r['required_roles']}")
+            if r["optional_roles"]:
+                print(f"  선택 역할: {r['optional_roles']}")
+            for p in r["params"]:
+                u = f" ({p.unit})" if p.unit else ""
+                print(f"  - {p.name}: {p.type.__name__} = {p.default!r}{u}  {p.help}")
+        return 0
+
+    if a.cmd == "run":
+        bench = load_bench(config.bench_file())
+        mode = a.mode or bench.get("mode") or "auto"
+        bindings = _parse_kv(a.bind)
+        raw_params = _parse_kv(a.param)
+        recipe = rec_reg.create(a.recipe)
+        runner = RecipeRunner(drv_reg, store, limits, config.bench_file())
+        run_id, summary, status = runner.execute(
+            recipe=recipe,
+            raw_params=raw_params,
+            mode=mode,
+            bindings=bindings,
+            operator=a.operator,
+            note=a.note,
+            ack_warnings=a.ack_warnings,
+            ack_callback=None if a.ack_warnings else _prompt_warning_ack,
+            sim=a.sim,
+        )
+        print(f"\n[{status.upper()}] run_id={run_id}")
+        print(f"요약: {json.dumps(summary, ensure_ascii=False)}")
+        print(f"DB:   {store.db_path}")
+        return 0
+
+    if a.cmd == "limits":
+        if a.lcmd == "show":
+            print(f"파일: {limits.path}  (관리자 PIN: {'설정됨' if limits.has_pin() else '미설정'})")
+            for drv, params in (limits.data.get("drivers") or {}).items():
+                print(f"  [{drv}]")
+                for pn, pv in params.items():
+                    u = f" {pv.get('unit')}" if pv.get("unit") else ""
+                    print(f"    {pn:18s} warn={pv.get('warn')}{u}  hard={pv.get('hard')}{u}")
+            return 0
+        if a.lcmd == "init-pin":
+            old_pin = a.old_pin
+            if limits.has_pin() and old_pin is None:
+                old_pin = getpass.getpass("기존 관리자 PIN: ")
+            new_pin = a.pin if a.pin is not None else getpass.getpass("새 관리자 PIN (4자 이상): ")
+            limits.set_admin_pin(new_pin, old_pin=old_pin, operator=a.operator, reason=a.reason, store=store)
+            print("관리자 PIN 설정 완료")
+            return 0
+        if a.lcmd == "set":
+            pin = a.pin if a.pin is not None else getpass.getpass("관리자 PIN: ")
+            entry = limits.update_limit(
+                a.driver,
+                a.param,
+                warn=a.warn,
+                hard=a.hard,
+                pin=pin,
+                operator=a.operator,
+                reason=a.reason,
+                store=store,
+                unit=a.unit,
+            )
+            print(f"상한 변경 완료: {a.driver}.{a.param} -> {entry}")
+            return 0
+        if a.lcmd == "log":
+            logs = store.list_audit_logs(limit=a.n)
+            if not logs:
+                print("감사 로그 없음")
+                return 0
+            for lg in logs:
+                print(
+                    f"{lg['timestamp']} [{lg['event_type']:12s}] by={lg['operator']} "
+                    f"target={lg['target']} old={lg['old']} new={lg['new']} reason={lg['reason']}"
+                )
+            return 0
+
+    if a.cmd == "runs":
+        runs = store.list_runs(limit=a.n)
+        if not runs:
+            print(f"저장된 회차 없음 ({store.db_path})")
+            return 0
+        for r in runs:
+            print(
+                f"{r['id']:28s} {r['recipe']:12s} {r['status']:9s} "
+                f"{r['started_at']}  {json.dumps(r['summary'], ensure_ascii=False)}"
+            )
+        return 0
+
+    if a.cmd == "export":
+        items = [x.strip() for x in a.items.split(",") if x.strip()] if a.items else None
+        out = export_runs(
+            store,
+            a.run_ids,
+            a.output,
+            fmt=a.format,
+            selected_items=items,
+            include_waveforms=not a.no_waveforms,
+        )
+        print(f"내보내기 완료: {out}")
+        return 0
+
+    if a.cmd == "estop":
+        bm = BusManager()
+        hits = scan_all_buses(drv_reg, sim=a.sim)
+        ok_all = True
+        try:
+            for h in hits:
+                drv_name = h.get("driver")
+                if not drv_name:
+                    continue
+                roles = h.get("roles") or []
+                if not any(r in ("source_meter", "pulse_generator") for r in roles):
+                    continue
+                d = drv_reg.open_driver(drv_name, h["address"], bm, sim=a.sim)
+                try:
+                    ok = d.safe_off()
+                    print(f"  ESTOP {drv_name} @ {h['address']}: {'OFF 확인' if ok else '실패!'}")
+                    ok_all &= ok
+                finally:
+                    d.close()
+        finally:
+            bm.close_all()
+        store.log_audit(event_type="estop", operator="cli", target="all", new_obj={"ok": ok_all}, reason="비상 정지")
+        return 0 if ok_all else 1
+
+    return 2
+
+
+def entry():
+    raise SystemExit(common.run(main, "platform"))
+
+
+if __name__ == "__main__":
+    entry()

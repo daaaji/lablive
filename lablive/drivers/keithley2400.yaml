@@ -1,0 +1,50 @@
+name: keithley2400
+model: Keithley 2400 SMU
+roles:
+  - source_meter
+match_idn:
+  - KEITHLEY
+  - "2400"
+transports:
+  - gpib
+  - rs232
+defaults:
+  baud: 9600
+  term: "\r"
+  eol: "\r"
+  write_term: "\n"
+  timeout_s: 5.0
+  opc_sync: true
+limits_defaults:
+  current_A:
+    warn: 0.2
+    hard: 1.0
+    unit: A
+  voltage_V:
+    warn: 15.0
+    hard: 21.0
+    unit: V
+  power_W:
+    warn: 1.5
+    hard: 5.0
+    unit: W
+commands:
+  idn: "*IDN?"
+  cls: "*CLS"
+  err_pop: ":SYST:ERR?"
+  output_on: ":OUTP ON"
+  output_off: ":OUTP OFF"
+  output_query: ":OUTP?"
+  source_func_query: ":SOUR:FUNC?"
+  set_curr_level: ":SOUR:CURR:LEV {value:.6g}"
+  get_curr_level: ":SOUR:CURR:LEV?"
+  set_curr_range: ":SOUR:CURR:RANG {value:g}"
+  set_volt_level: ":SOUR:VOLT:LEV {value:.6g}"
+  get_volt_level: ":SOUR:VOLT:LEV?"
+  set_volt_range: ":SOUR:VOLT:RANG {value:g}"
+  set_volt_prot: ":SENS:VOLT:PROT {value:g}"
+  set_curr_prot: ":SENS:CURR:PROT {value:g}"
+  volt_trip_query: ":SENS:VOLT:PROT:TRIP?"
+  curr_trip_query: ":SENS:CURR:PROT:TRIP?"
+  read: ":READ?"
+hook_class: Driver
