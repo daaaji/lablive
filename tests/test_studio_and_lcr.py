@@ -170,6 +170,13 @@ class TestFlowAndStudio(unittest.TestCase):
             self.assertIn("plot_z", win._plot_widgets)
             self.assertIn("num_live", win._plot_widgets)
 
+            # 노드 제목·포트 텍스트가 GC되지 않고 표시되는지 확인
+            ni = win._node_items["src_cf"]
+            self.assertEqual(ni._title_item.text(), ni.node.title)
+            self.assertTrue(ni._title_item.isVisible())
+            self.assertEqual(ni.out_ports["record"]._label_item.text(), "record")
+            self.assertTrue(ni.out_ports["record"]._label_item.isVisible())
+
             # 실시간 데이터 푸시 → _flush_queues → 플롯/숫자 반영 확인
             win.engine.push_source("src_cf", {"freq_Hz": 1000.0, "Z": 1200.0, "phase_deg": -75.0, "Cp": 4.7e-9})
             win.engine.push_source("src_cf", {"freq_Hz": 10000.0, "Z": 300.0, "phase_deg": -85.0, "Cp": 4.6e-9})

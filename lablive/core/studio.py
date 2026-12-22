@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QGraphicsPathItem,
     QGraphicsRectItem,
     QGraphicsScene,
-    QGraphicsTextItem,
+    QGraphicsSimpleTextItem,
     QGraphicsView,
     QGroupBox,
     QHBoxLayout,
@@ -62,7 +62,7 @@ _HEADER_COLORS = {
     "sink": "#e65100",
 }
 _PORT_RADIUS = 6.0
-_NODE_WIDTH = 200.0
+_NODE_WIDTH = 220.0
 _HEADER_HEIGHT = 28.0
 _PORT_STEP = 20.0
 
@@ -73,23 +73,23 @@ class PortItem(QGraphicsEllipseItem):
         self.node_item = node_item
         self.port_name = port_name
         self.is_output = is_output
-        color = "#ffb300" if port_name == "record" else "#80deea"
+        color = "#f59e0b" if port_name == "record" else "#ffffff"
         self.setBrush(QBrush(QColor(color)))
-        self.setPen(QPen(QColor("#263238"), 1.2))
+        self.setPen(QPen(QColor("#111111"), 1.4))
         x_pos = _NODE_WIDTH if is_output else 0.0
         self.setPos(x_pos, y_pos)
-        self.setZValue(3)
+        self.setZValue(4)
 
-        lbl = QGraphicsTextItem(port_name, node_item)
-        lbl.setDefaultTextColor(QColor("#eceff1"))
-        f = QFont()
-        f.setPointSize(8)
-        lbl.setFont(f)
+        self._label_item = QGraphicsSimpleTextItem(port_name, node_item)
+        self._label_item.setBrush(QBrush(QColor("#111111")))
+        f = QFont("Malgun Gothic", 8)
+        self._label_item.setFont(f)
+        self._label_item.setZValue(5)
+        br = self._label_item.boundingRect()
         if is_output:
-            br = lbl.boundingRect()
-            lbl.setPos(_NODE_WIDTH - br.width() - 10, y_pos - br.height() / 2)
+            self._label_item.setPos(_NODE_WIDTH - br.width() - 10, y_pos - br.height() / 2)
         else:
-            lbl.setPos(10, y_pos - lbl.boundingRect().height() / 2)
+            self._label_item.setPos(10, y_pos - br.height() / 2)
 
     def scene_center(self) -> QPointF:
         return self.mapToScene(QPointF(0, 0))
@@ -114,7 +114,7 @@ class EdgeItem(QGraphicsPathItem):
         self.setPath(path)
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
-        color = "#ffca28" if self.isSelected() else ("#ffb300" if self.edge.src_port == "record" else "#4dd0e1")
+        color = "#c62828" if self.isSelected() else ("#d97706" if self.edge.src_port == "record" else "#1565c0")
         pen = QPen(QColor(color), 2.5 if self.isSelected() else 2.0)
         painter.setPen(pen)
         painter.drawPath(self.path())
@@ -135,21 +135,23 @@ class NodeItem(QGraphicsRectItem):
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
-        self.setBrush(QBrush(QColor("#2b303a")))
-        self.setPen(QPen(QColor("#4f5b66"), 1.5))
+        self.setBrush(QBrush(QColor("#ffffff")))
+        self.setPen(QPen(QColor("#111111"), 1.6))
         self.setZValue(1)
 
-        header = QGraphicsRectItem(0, 0, _NODE_WIDTH, _HEADER_HEIGHT, self)
-        header.setBrush(QBrush(QColor(_HEADER_COLORS.get(node.kind, "#455a64"))))
-        header.setPen(QPen(Qt.PenStyle.NoPen))
+        self._header_rect = QGraphicsRectItem(0, 0, _NODE_WIDTH, _HEADER_HEIGHT, self)
+        self._header_rect.setBrush(QBrush(QColor("#f5f5f5")))
+        self._header_rect.setPen(QPen(QColor("#111111"), 1.2))
+        self._header_rect.setZValue(2)
 
-        title = QGraphicsTextItem(node.title, self)
-        title.setDefaultTextColor(QColor("#ffffff"))
-        tf = QFont()
+        self._title_item = QGraphicsSimpleTextItem(node.title, self)
+        self._title_item.setBrush(QBrush(QColor("#111111")))
+        tf = QFont("Malgun Gothic", 9)
         tf.setBold(True)
-        tf.setPointSize(9)
-        title.setFont(tf)
-        title.setPos(6, 4)
+        self._title_item.setFont(tf)
+        self._title_item.setZValue(5)
+        tbr = self._title_item.boundingRect()
+        self._title_item.setPos(8, (_HEADER_HEIGHT - tbr.height()) / 2)
 
         for i, pname in enumerate(node.inputs):
             y = _HEADER_HEIGHT + 16.0 + i * _PORT_STEP
@@ -157,6 +159,10 @@ class NodeItem(QGraphicsRectItem):
         for i, pname in enumerate(node.outputs):
             y = _HEADER_HEIGHT + 16.0 + i * _PORT_STEP
             self.out_ports[pname] = PortItem(self, pname, is_output=True, y_pos=y)
+
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        self.setPen(QPen(QColor("#1565c0") if self.isSelected() else QColor("#111111"), 2.2 if self.isSelected() else 1.6))
+        super().paint(painter, option, widget)
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
@@ -176,7 +182,7 @@ class FlowCanvas(QGraphicsView):
         super().__init__()
         self.studio = studio
         self.scene_obj = QGraphicsScene(self)
-        self.scene_obj.setBackgroundBrush(QBrush(QColor("#1e2229")))
+        self.scene_obj.setBackgroundBrush(QBrush(QColor("#ffffff")))
         self.setScene(self.scene_obj)
         self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
@@ -257,12 +263,22 @@ class PlotDisplayWidget(QGroupBox):
             self.num_lbl.setMinimumHeight(60)
             lay.addWidget(self.num_lbl)
         else:
-            pg.setConfigOptions(antialias=True)
+            pg.setConfigOptions(antialias=True, foreground="#111111", background="#ffffff")
             self.pw = pg.PlotWidget()
-            self.pw.setBackground("#181b20")
-            self.pw.showGrid(x=True, y=True, alpha=0.25)
+            self.pw.setBackground("#ffffff")
+            self.pw.showGrid(x=True, y=True, alpha=0.2)
+            for axis_name in ("bottom", "left"):
+                ax = self.pw.getAxis(axis_name)
+                ax.setPen(pg.mkPen("#111111"))
+                ax.setTextPen(pg.mkPen("#111111"))
             self.pw.setMinimumHeight(180)
-            self.curve = self.pw.plot(pen=pg.mkPen("#4dd0e1", width=2), symbol="o", symbolSize=4)
+            self.curve = self.pw.plot(
+                pen=pg.mkPen("#1565c0", width=2),
+                symbol="o",
+                symbolSize=5,
+                symbolBrush="#1565c0",
+                symbolPen="#1565c0",
+            )
             lay.addWidget(self.pw)
             self.apply_config()
 
