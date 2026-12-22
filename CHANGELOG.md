@@ -1,6 +1,10 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-22
+- **Keithley 2400 토글 OFF→ON 레벨 복원 버그 수정 & Studio 세션 로그 파일 자동 저장**:
+  - `lablive/core/flow.py`: `set_device_output()` 전환 중 해당 장비 폴링 일시정지(`_paused_drivers`)로 `:READ?` 경합 제거; `keithley2400` 토글 ON 시 `safe_off()`로 0이 된 `set_I_A`/`set_V`를 먼저 복원한 뒤 `:OUTP ON` 수행
+  - `lablive/core/studio.py`: `<home>/logs/studio_YYYYMMDD_HHMMSS.log` 자동 기록 추가 (`_append_log()`)
+  - `tests/test_studio_and_lcr.py`: `cc_hold`/`dc_bias_hold` 토글 OFF→ON 설정값 복원 및 `studio_*.log` 생성 검증 강화 (총 31개 테스트 통과)
 - **Studio 하이브리드 상시/시퀀스 실행 · 3단 시간축 · 중첩 조건문 그룹 · 실행 계획 미리보기**:
   - `lablive/core/flow.py`:
     - `eval_math_expr()` 안전 비교(`<`, `<=`, `>`, `>=`, `==`, `!=`) 및 논리(`and`, `or`, `not`) 연산 지원

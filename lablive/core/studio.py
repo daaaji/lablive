@@ -12,6 +12,8 @@ import math
 import os
 import queue
 import threading
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -613,6 +615,9 @@ class StudioWindow(QMainWindow):
         self.mode_reg = ModeRegistry().load_all(extra_dirs=(config.modes_dir(),))
         self.store = LabStore(config.db_file())
         self.limits = LimitsStore(config.limits_file(), defaults=self.drv_reg.limits_defaults())
+        log_dir = Path(config.home()) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = log_dir / f"studio_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
 
         self.graph: FlowGraph = PresetLibrary.load_preset("2400 DC Bias (9268) + 3532-50 C-f")
         self.engine = FlowEngine(self.graph, plot_callback=self._on_plot_data, error_callback=self._on_flow_error)
@@ -650,6 +655,16 @@ class StudioWindow(QMainWindow):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._flush_queues)
         self._timer.start(30)
+        self._append_log(f"로그 파일: {self.log_path}")
+
+    def _append_log(self, line: str) -> None:
+        self.log_box.appendPlainText(line)
+        try:
+            ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+            with open(self.log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"[{ts}] {line}\n")
+        except OSError:
+            pass
 
     def _build_toolbar(self) -> None:
         tb = QToolBar("Main")
@@ -1515,7 +1530,7 @@ class StudioWindow(QMainWindow):
                 if self._insp_toggle_btn is not None:
                     self._insp_toggle_btn.setEnabled(False)
             else:
-                self.log_box.appendPlainText(line)
+                self._append_log(line)
 
         while True:
             try:
@@ -1560,7 +1575,7 @@ class StudioWindow(QMainWindow):
         if self._insp_toggle_btn is not None:
             self._insp_toggle_btn.setEnabled(True)
         keep_alive_s = 0.2 if self.chk_keep_alive.isChecked() else None
-        self.log_box.appendPlainText(f"=== Studio 실행 시작: {self.graph.name} (sim={self.sim}) ===")
+        self._append_log(f"=== Studio 실행 시작: {self.graph.name} (sim={self.sim}) ===")
 
         def _worker() -> None:
             ex = WorkflowExecutor(

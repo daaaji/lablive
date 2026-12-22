@@ -1456,29 +1456,65 @@ class WorkflowExecutor:
         return True, "적용됨"
 
     def set_device_output(self, driver_name: str, on: bool) -> bool:
-        """실행 중인 장비의 출력을 수동으로 ON/OFF 토글한다."""
+        """실행 중인 장비의 출력을 수동으로 ON/OFF 토글한다.
+
+        - 전환 중 해당 장비의 백그라운드 폴링을 일시정지해 `:READ?` 경합을 막는다.
+        - `keithley2400`은 `safe_off()`가 레벨을 0으로 내리므로 다시 ON할 때
+          원래 설정값(`set_I_A` / `set_V`)을 먼저 복원한 뒤 `:OUTP ON`을 보낸다.
+        """
         with self._dev_lock:
             dev = self._active_devices.get(driver_name)
-            hold_nids = [nid for nid, (dname, _mode, _params, _m) in self._hold_nodes.items() if dname == driver_name]
-        if dev is None:
-            return False
-        if on:
-            dev.output(True)
+            hold_entries = [
+                (nid, mode, params, meta)
+                for nid, (dname, mode, params, meta) in self._hold_nodes.items()
+                if dname == driver_name
+            ]
+            if not hold_entries:
+                hold_entries = [
+                    (nid, mode, params, meta)
+                    for nid, (dname, mode, params, meta) in self._free_live_nodes.items()
+                    if dname == driver_name
+                ]
+            hold_nids = [e[0] for e in hold_entries]
+            if dev is None:
+                return False
+            self._paused_drivers.add(driver_name)
+            if not on:
+                self._output_state[driver_name] = False
+
+        try:
+            if on:
+                restored_msg = ""
+                if driver_name == "keithley2400" and hold_entries:
+                    _nid, mode, params, meta = hold_entries[0]
+                    if mode.name == "cc_hold" or "set_I_A" in meta:
+                        target_i = float(meta.get("set_I_A", params.get("current_a", 0.0)))
+                        dev.set_current(target_i)
+                        restored_msg = f" (복원 {target_i:g} A)"
+                    elif mode.name == "dc_bias_hold" or "set_V" in meta:
+                        target_v = float(meta.get("set_V", params.get("voltage_v", 0.0)))
+                        dev.set_voltage(target_v)
+                        restored_msg = f" (복원 {target_v:g} V)"
+                dev.output(True)
+                with self._dev_lock:
+                    self._output_state[driver_name] = True
+                self.log(f"  [토글 ON] {driver_name}{restored_msg}")
+                self._notify_output(driver_name, True)
+                for nid in hold_nids:
+                    self._set_status(nid, f"출력 ON (수동 토글){restored_msg}")
+                return True
+
+            dev.safe_off(reason="user_toggle_off")
             with self._dev_lock:
-                self._output_state[driver_name] = True
-            self.log(f"  [토글 ON] {driver_name}")
-            self._notify_output(driver_name, True)
+                self._output_state[driver_name] = False
+            self.log(f"  [토글 OFF] {driver_name}")
+            self._notify_output(driver_name, False)
             for nid in hold_nids:
-                self._set_status(nid, "출력 ON (수동 토글)")
-            return True
-        dev.safe_off(reason="user_toggle_off")
-        with self._dev_lock:
-            self._output_state[driver_name] = False
-        self.log(f"  [토글 OFF] {driver_name}")
-        self._notify_output(driver_name, False)
-        for nid in hold_nids:
-            self._set_status(nid, "출력 OFF (수동 토글)")
-        return False
+                self._set_status(nid, "출력 OFF (수동 토글)")
+            return False
+        finally:
+            with self._dev_lock:
+                self._paused_drivers.discard(driver_name)
 
     def execute(
         self,

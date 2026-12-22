@@ -212,6 +212,8 @@ class TestFlowAndStudio(unittest.TestCase):
             win.load_graph(preset_segment_sweep_flow())
             self.assertIn("inst_2400_seg", win._node_items)
             self.assertIn("plot_seg", win._plot_widgets)
+            self.assertTrue(win.log_path.is_file())
+            self.assertIn("로그 파일:", win.log_path.read_text(encoding="utf-8"))
             app.processEvents()
         finally:
             win.close()
@@ -577,7 +579,7 @@ class TestFlowAndStudio(unittest.TestCase):
             )
         )
         g.add_node(FlowNode(id="plot_v", kind="plot", title="V", x=200, y=0, config={"mode": "2d", "x_key": "elapsed_s", "y_key": "meas_V"}, inputs=["in"]))
-        g.add_edge("k2400", "meas_V", "plot_v", "in")
+        g.add_edge("k2400", "record", "plot_v", "in")
 
         seen: list[dict] = []
         out_events: list[tuple[str, bool]] = []
@@ -620,7 +622,7 @@ class TestFlowAndStudio(unittest.TestCase):
             self.assertTrue(_wait_for(lambda: any(r.get("meas_V") == 0.0 for r in seen)))
             seen.clear()
             ex.set_device_output("keithley2400", True)
-            self.assertTrue(_wait_for(lambda: any(r.get("meas_V", 0.0) > 0 for r in seen)))
+            self.assertTrue(_wait_for(lambda: any(r.get("meas_I_A", 0.0) > 0.19 and r.get("meas_V", 0.0) > 6.5 for r in seen)))
         finally:
             evt.set()
             th.join(timeout=5.0)
@@ -629,6 +631,53 @@ class TestFlowAndStudio(unittest.TestCase):
         _rid, _summary, status = result_box["res"]
         self.assertEqual(status, "aborted")
         self.assertEqual(out_events[-1], ("keithley2400", False))
+
+        # 3) dc_bias_hold OFF -> ON restores target voltage (2.0 V, NOT 0 V)
+        gv = FlowGraph("toggle_v_test")
+        gv.add_node(
+            FlowNode(
+                id="k2400v",
+                kind="instrument",
+                title="Keithley 2400",
+                x=0,
+                y=0,
+                step_order=1,
+                config={
+                    "driver": "keithley2400",
+                    "mode": "dc_bias_hold",
+                    "params": {"voltage_v": 2.0, "ilim_a": 0.01, "settle_s": 0.0},
+                },
+                outputs=["record", "set_V", "meas_V", "meas_I_A", "trip"],
+            )
+        )
+        gv.add_node(FlowNode(id="plot_dc", kind="plot", title="V", x=200, y=0, config={"mode": "2d", "x_key": "elapsed_s", "y_key": "meas_V"}, inputs=["in"]))
+        gv.add_edge("k2400v", "record", "plot_dc", "in")
+        seen_v: list[dict] = []
+        evt_v = threading.Event()
+        err_v: dict = {}
+        eng_v = FlowEngine(gv, plot_callback=lambda _nid, rec: seen_v.append(rec))
+        ex_v = WorkflowExecutor(gv, eng_v, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda _m: None)
+
+        def _run_v():
+            try:
+                ex_v.execute(sim=True, abort_event=evt_v, keep_alive_poll_s=0.02)
+            except BaseException as e:  # noqa: BLE001
+                err_v["err"] = e
+
+        th_v = threading.Thread(target=_run_v, daemon=True)
+        th_v.start()
+        try:
+            self.assertTrue(_wait_for(lambda: any(abs(r.get("meas_V", 0.0) - 2.0) < 0.05 for r in seen_v)))
+            seen_v.clear()
+            ex_v.set_device_output("keithley2400", False)
+            self.assertTrue(_wait_for(lambda: any(r.get("meas_V") == 0.0 for r in seen_v)))
+            seen_v.clear()
+            ex_v.set_device_output("keithley2400", True)
+            self.assertTrue(_wait_for(lambda: any(abs(r.get("meas_V", 0.0) - 2.0) < 0.05 for r in seen_v)))
+        finally:
+            evt_v.set()
+            th_v.join(timeout=5.0)
+        self.assertNotIn("err", err_v)
 
     def test_newport1936_power_wavelength_advanced_and_generic_hold(self):
         import threading
