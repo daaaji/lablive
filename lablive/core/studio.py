@@ -295,6 +295,7 @@ class FlowCanvas(QGraphicsView):
         self.studio = studio
         self.scene_obj = QGraphicsScene(self)
         self.scene_obj.setBackgroundBrush(QBrush(QColor("#ffffff")))
+        self.scene_obj.setSceneRect(-5000, -5000, 10000, 10000)
         self.setScene(self.scene_obj)
         self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
@@ -302,8 +303,16 @@ class FlowCanvas(QGraphicsView):
 
         self._drag_src_port: PortItem | None = None
         self._temp_line: QGraphicsPathItem | None = None
+        self._panning: bool = False
+        self._pan_last_pos: Any = None
 
     def mousePressEvent(self, event) -> None:
+        if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            self._panning = True
+            self._pan_last_pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
         item = self.itemAt(event.pos())
         if isinstance(item, PortItem) and item.is_output and event.button() == Qt.MouseButton.LeftButton:
             self._drag_src_port = item
@@ -314,6 +323,14 @@ class FlowCanvas(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
+        if self._panning and self._pan_last_pos is not None:
+            cur = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            delta = cur - self._pan_last_pos
+            self._pan_last_pos = cur
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            event.accept()
+            return
         if self._drag_src_port is not None and self._temp_line is not None:
             p1 = self._drag_src_port.scene_center()
             p2 = self.mapToScene(event.pos())
@@ -325,6 +342,12 @@ class FlowCanvas(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
+        if self._panning and event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            self._panning = False
+            self._pan_last_pos = None
+            self.unsetCursor()
+            event.accept()
+            return
         if self._drag_src_port is not None:
             item = self.itemAt(event.pos())
             if isinstance(item, PortItem) and not item.is_output and item.node_item is not self._drag_src_port.node_item:
@@ -799,9 +822,11 @@ class StudioWindow(QMainWindow):
         self._selected_node_id = None
         self._selected_group_id = None
         self.rebuild_scene()
+        self.canvas.centerOn(350, 260)
 
     def rebuild_scene(self) -> None:
         self.canvas.scene_obj.clear()
+        self.canvas.scene_obj.setSceneRect(-5000, -5000, 10000, 10000)
         self._group_items.clear()
         self._node_items.clear()
         self._edge_items.clear()

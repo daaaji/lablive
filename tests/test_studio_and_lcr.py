@@ -487,6 +487,30 @@ class TestFlowAndStudio(unittest.TestCase):
             self.assertEqual(g.nodes["plot_v"].config["y_key"], "meas_V")
             self.assertEqual(win._available_keys("plot_v"), ["meas_V", "elapsed_s", "step_elapsed_s"])
             app.processEvents()
+
+            # Right-click drag panning on FlowCanvas
+            from PySide6.QtCore import QEvent, QPointF, Qt
+            from PySide6.QtGui import QMouseEvent
+
+            win.resize(1200, 800)
+            app.processEvents()
+            h0 = win.canvas.horizontalScrollBar().value()
+            v0 = win.canvas.verticalScrollBar().value()
+            p_start = QPointF(200, 200)
+            p_end = QPointF(140, 250)  # delta = (-60, +50) -> scrollbars shift (+60, -50)
+            win.canvas.mousePressEvent(
+                QMouseEvent(QEvent.Type.MouseButtonPress, p_start, p_start, Qt.MouseButton.RightButton, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier)
+            )
+            self.assertTrue(win.canvas._panning)
+            win.canvas.mouseMoveEvent(
+                QMouseEvent(QEvent.Type.MouseMove, p_end, p_end, Qt.MouseButton.NoButton, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier)
+            )
+            win.canvas.mouseReleaseEvent(
+                QMouseEvent(QEvent.Type.MouseButtonRelease, p_end, p_end, Qt.MouseButton.RightButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+            )
+            self.assertFalse(win.canvas._panning)
+            self.assertEqual(win.canvas.horizontalScrollBar().value(), h0 + 60)
+            self.assertEqual(win.canvas.verticalScrollBar().value(), v0 - 50)
         finally:
             win.close()
             app.processEvents()
