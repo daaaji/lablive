@@ -993,6 +993,66 @@ class TestFlowAndStudio(unittest.TestCase):
         except ImportError:
             pass
 
+    def test_studio_plot_apply_independent_and_preserves_history(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+            from lablive.core.flow import FlowNode
+            from lablive.core.studio import StudioWindow
+        except ImportError as e:
+            self.skipTest(f"PySide6/pyqtgraph 없음: {e}")
+
+        app = QApplication.instance() or QApplication([])
+        win = StudioWindow(home=str(self.home), sim=True)
+        try:
+            g = FlowGraph("indep_plots")
+            g.add_node(
+                FlowNode(
+                    "k2400",
+                    "instrument",
+                    "Keithley 2400",
+                    0,
+                    0,
+                    config={"driver": "keithley2400", "mode": "cc_hold", "params": {}},
+                    outputs=["record", "meas_V", "meas_I_A"],
+                )
+            )
+            g.add_node(FlowNode("plot_a", "plot", "Plot A", 250, 0, config={"mode": "2d", "x_key": "elapsed_s", "y_key": "meas_V"}, inputs=["in"]))
+            g.add_node(FlowNode("plot_b", "plot", "Plot B", 250, 160, config={"mode": "2d", "x_key": "elapsed_s", "y_key": "meas_I_A"}, inputs=["in"]))
+            g.add_edge("k2400", "record", "plot_a", "in")
+            g.add_edge("k2400", "record", "plot_b", "in")
+            win.load_graph(g)
+
+            for i in range(3):
+                win.engine.push_source(
+                    "k2400",
+                    {
+                        "elapsed_s": float(i + 1),
+                        "node_elapsed_s": float(i) * 0.5,
+                        "meas_V": 6.0 + i * 0.1,
+                        "meas_I_A": 0.1 * (i + 1),
+                    },
+                )
+            win._flush_queues()
+
+            pb_ref = win._plot_widgets["plot_b"]
+            pb_x_before = list(pb_ref._x_data)
+            self.assertEqual(pb_x_before, [1.0, 2.0, 3.0])
+
+            # Change plot_a X-axis to node_elapsed_s and rebuild scene
+            g.nodes["plot_a"].config["x_key"] = "node_elapsed_s"
+            win.rebuild_scene()
+            app.processEvents()
+
+            # plot_b widget is reused and untouched
+            self.assertIs(win._plot_widgets["plot_b"], pb_ref)
+            self.assertEqual(win._plot_widgets["plot_b"]._x_data, pb_x_before)
+            # plot_a re-projected its existing records onto node_elapsed_s
+            self.assertEqual(win._plot_widgets["plot_a"]._x_data, [0.0, 0.5, 1.0])
+            self.assertEqual(len(win._plot_widgets["plot_a"]._y_data), 3)
+        finally:
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

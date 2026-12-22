@@ -1,6 +1,9 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-22
+- **Studio 플롯 독립 갱신 및 누적 데이터 보존**:
+  - `lablive/core/studio.py`: `PlotDisplayWidget`이 수신 원본 레코드(`_records`)를 보관하고 `apply_config()` 시 새 축/스케일로 즉시 재투영하도록 개선; `_rebuild_plot_widgets()`가 동일 `node.id`+`mode` 위젯을 재사용(모드 변경 시에도 레코드 승계)해 `플롯 적용`·노드 편집 시 다른 플롯 데이터가 초기화되지 않도록 수정 (`load_graph()`에서는 `_clear_all_plot_widgets()`로 초기화)
+  - `tests/test_studio_and_lcr.py`: `test_studio_plot_apply_independent_and_preserves_history` 추가 (총 32개 테스트 통과)
 - **Keithley 2400 토글 OFF→ON 레벨 복원 버그 수정 & Studio 세션 로그 파일 자동 저장**:
   - `lablive/core/flow.py`: `set_device_output()` 전환 중 해당 장비 폴링 일시정지(`_paused_drivers`)로 `:READ?` 경합 제거; `keithley2400` 토글 ON 시 `safe_off()`로 0이 된 `set_I_A`/`set_V`를 먼저 복원한 뒤 `:OUTP ON` 수행
   - `lablive/core/studio.py`: `<home>/logs/studio_YYYYMMDD_HHMMSS.log` 자동 기록 추가 (`_append_log()`)

@@ -385,6 +385,7 @@ class PlotDisplayWidget(QGroupBox):
         self.mode = str(node.config.get("mode") or "2d")
         self._x_data: list[float] = []
         self._y_data: list[float] = []
+        self._records: list[dict[str, Any]] = []
         self._last_record: dict[str, Any] = {}
 
         lay = QVBoxLayout(self)
@@ -420,6 +421,28 @@ class PlotDisplayWidget(QGroupBox):
             lay.addWidget(self.pw)
             self.apply_config()
 
+    def _rebuild_series_from_records(self) -> None:
+        self._x_data.clear()
+        self._y_data.clear()
+        if self.mode == "numeric":
+            return
+        xk = str(self.node.config.get("x_key") or "freq_Hz")
+        yk = str(self.node.config.get("y_key") or "Z")
+        if self.mode == "waveform":
+            for rec in reversed(self._records):
+                xv, yv = rec.get(xk), rec.get(yk)
+                if isinstance(xv, (list, np.ndarray)) and isinstance(yv, (list, np.ndarray)):
+                    self._x_data = [float(a) for a in xv]
+                    self._y_data = [float(b) for b in yv]
+                    return
+            return
+        for rec in self._records:
+            xv, yv = rec.get(xk), rec.get(yk)
+            if isinstance(xv, (int, float)) and isinstance(yv, (int, float)):
+                if math.isfinite(float(xv)) and math.isfinite(float(yv)):
+                    self._x_data.append(float(xv))
+                    self._y_data.append(float(yv))
+
     def apply_config(self) -> None:
         self.setTitle(self.node.title)
         if self.pw is not None:
@@ -428,11 +451,15 @@ class PlotDisplayWidget(QGroupBox):
             self.pw.setLabel("bottom", xk)
             self.pw.setLabel("left", yk)
             self.pw.setLogMode(x=bool(self.node.config.get("log_x", False)), y=bool(self.node.config.get("log_y", False)))
+            self._rebuild_series_from_records()
+            self.redraw()
+        else:
             self.redraw()
 
     def clear_data(self) -> None:
         self._x_data.clear()
         self._y_data.clear()
+        self._records.clear()
         self._last_record.clear()
         if self.curve is not None:
             self.curve.setData([], [])
@@ -440,7 +467,9 @@ class PlotDisplayWidget(QGroupBox):
             self.num_lbl.setText("대기 중...")
 
     def push_record(self, rec: dict[str, Any]) -> None:
-        self._last_record = dict(rec)
+        rec_copy = dict(rec)
+        self._records.append(rec_copy)
+        self._last_record = rec_copy
         if self.mode == "numeric":
             return
         xk = str(self.node.config.get("x_key") or "freq_Hz")
@@ -942,6 +971,7 @@ class StudioWindow(QMainWindow):
         self._observed_keys.clear()
         self._selected_node_id = None
         self._selected_group_id = None
+        self._clear_all_plot_widgets()
         self.rebuild_scene()
         self.canvas.centerOn(350, 260)
 
@@ -1045,17 +1075,44 @@ class StudioWindow(QMainWindow):
         self.canvas.scene_obj.addItem(ei)
         self._edge_items.append(ei)
 
-    def _rebuild_plot_widgets(self) -> None:
+    def _clear_all_plot_widgets(self) -> None:
         while self.plot_layout.count():
             child = self.plot_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
+            w = child.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
         self._plot_widgets.clear()
+
+    def _rebuild_plot_widgets(self) -> None:
+        # 레이아웃 항목만 분리하고, 동일 node.id+mode 위젯은 재사용해 누적 데이터를 보존한다.
+        while self.plot_layout.count():
+            self.plot_layout.takeAt(0)
+        old_widgets = dict(self._plot_widgets)
+        new_widgets: dict[str, PlotDisplayWidget] = {}
+        reused_ids: set[int] = set()
         for node in self.graph.nodes.values():
             if node.kind == "plot":
-                pw = PlotDisplayWidget(node)
-                self._plot_widgets[node.id] = pw
+                want_mode = str(node.config.get("mode") or "2d")
+                prev = old_widgets.get(node.id)
+                if prev is not None and prev.mode == want_mode:
+                    prev.node = node
+                    prev.apply_config()
+                    pw = prev
+                    reused_ids.add(id(prev))
+                else:
+                    pw = PlotDisplayWidget(node)
+                    if prev is not None:
+                        pw._records = [dict(r) for r in prev._records]
+                        pw._last_record = dict(prev._last_record)
+                        pw.apply_config()
+                new_widgets[node.id] = pw
                 self.plot_layout.addWidget(pw)
+        for old_w in old_widgets.values():
+            if id(old_w) not in reused_ids:
+                old_w.setParent(None)
+                old_w.deleteLater()
+        self._plot_widgets = new_widgets
         self.plot_layout.addStretch(1)
 
     def _on_group_moved(self, group_id: str, dx: float, dy: float) -> None:
