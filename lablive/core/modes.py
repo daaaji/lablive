@@ -193,6 +193,7 @@ class ModeParam:
     choices: list[Any] | None = None
     unit: str | None = None
     label: str = ""
+    advanced: bool = False
 
 
 @dataclass
@@ -257,6 +258,10 @@ class InstrumentMode:
     def run(self, ctx: ModeContext) -> dict[str, Any]:
         raise NotImplementedError
 
+    def poll_once(self, ctx: ModeContext, meta: dict[str, Any], is_on: bool = True) -> dict[str, Any] | None:
+        """수동 유지(keep_alive_poll_s) 모드에서 주기적으로 1회 폴링하여 스트림에 내보낸다."""
+        return None
+
 
 # ---- Keithley 2400 내장 모드 ----
 class K2400DcBiasHoldMode(InstrumentMode):
@@ -303,6 +308,23 @@ class K2400DcBiasHoldMode(InstrumentMode):
         ctx.log(f"  [2400 DC Bias Hold] V_set={v:g} V, V_meas={mv:.3f} V, I={mi:.3e} A, trip={trip}")
         return {"mode": self.name, "hold": True, **rec}
 
+    def poll_once(self, ctx: ModeContext, meta: dict[str, Any], is_on: bool = True) -> dict[str, Any] | None:
+        smu = ctx.driver
+        if smu is None:
+            return None
+        base_set = {"set_V": meta["set_V"]} if "set_V" in meta else {}
+        if is_on:
+            mv, mi = smu.read()
+            trip = smu.tripped()
+            rec = {**base_set, "meas_V": mv, "meas_I_A": mi, "trip": int(trip), "out_on": 1}
+            ctx.emit(rec)
+            ctx.set_status(f"ON {mv:.3f} V / {mi*1e3:.2f} mA" + (" [TRIP]" if trip else ""))
+            return rec
+        rec = {**base_set, "meas_V": 0.0, "meas_I_A": 0.0, "trip": 0, "out_on": 0}
+        ctx.emit(rec)
+        ctx.set_status("OFF (수동 토글)")
+        return rec
+
 
 class K2400CcHoldMode(InstrumentMode):
     driver = "keithley2400"
@@ -344,6 +366,23 @@ class K2400CcHoldMode(InstrumentMode):
         ctx.emit(rec)
         ctx.set_status(f"HOLD ON {mi*1e3:.2f} mA ({mv:.3f} V)" + (" [TRIP]" if trip else ""))
         return {"mode": self.name, "hold": True, **rec}
+
+    def poll_once(self, ctx: ModeContext, meta: dict[str, Any], is_on: bool = True) -> dict[str, Any] | None:
+        smu = ctx.driver
+        if smu is None:
+            return None
+        base_set = {"set_I_A": meta["set_I_A"]} if "set_I_A" in meta else {}
+        if is_on:
+            mv, mi = smu.read()
+            trip = smu.tripped()
+            rec = {**base_set, "meas_V": mv, "meas_I_A": mi, "trip": int(trip), "out_on": 1}
+            ctx.emit(rec)
+            ctx.set_status(f"ON {mv:.3f} V / {mi*1e3:.2f} mA" + (" [TRIP]" if trip else ""))
+            return rec
+        rec = {**base_set, "meas_V": 0.0, "meas_I_A": 0.0, "trip": 0, "out_on": 0}
+        ctx.emit(rec)
+        ctx.set_status("OFF (수동 토글)")
+        return rec
 
 
 class K2400VoltageSegmentSweepMode(InstrumentMode):
@@ -629,6 +668,61 @@ class Hioki3532SpotMode(InstrumentMode):
         return {"mode": self.name, "points": len(rows), "rows": rows}
 
 
+class Hioki3532SpotHoldMode(InstrumentMode):
+    driver = "hioki3532"
+    name = "spot_monitor_hold"
+    label = "Spot Monitor (Hold)"
+    description = "고정 주파수 임피던스 설정 후 수동 유지(실시간 연속 감시)"
+    hold = True
+    params = [
+        ModeParam("freq_hz", float, 1000.0, "측정 주파수 (Hz)", unit="Hz", label="f"),
+        ModeParam("level_mode", str, "V", "신호 모드 (V/CV/CC)", choices=["V", "CV", "CC"], label="신호모드"),
+        ModeParam("level_v", float, 0.5, "신호 전압 (V)", unit="V", label="V_ac"),
+        ModeParam("items", str, "Z,PHASE,CP,D", "측정 항목", label="항목"),
+        ModeParam("level_i", float, 0.01, "CC 모드 전류 (A)", unit="A", label="I_ac", advanced=True),
+        ModeParam("speed", str, "NORMAL", "속도", choices=["FAST", "NORMAL", "SLOW", "SLOW2"], label="속도", advanced=True),
+    ]
+    outputs = ["freq_Hz", "Z", "phase_deg", "Cp", "D"]
+
+    def safety_checks(self, params, driver_name):
+        f = float(params.get("freq_hz", 1000.0))
+        return validate_3532_level(
+            [f],
+            params.get("level_mode", "V"),
+            float(params.get("level_v", 0.5)),
+            float(params.get("level_i", 0.01)),
+            driver_name,
+        )
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        lcr = ctx.driver
+        f = float(ctx.params["freq_hz"])
+        mode_u = str(ctx.params.get("level_mode", "V")).strip().upper()
+        lv = float(ctx.params["level_v"])
+        li = float(ctx.params.get("level_i", 0.01))
+        speed = str(ctx.params.get("speed", "NORMAL")).upper()
+        items = [x.strip() for x in str(ctx.params["items"]).split(",") if x.strip()]
+        validate_3532_level([f], mode_u, lv, li, self.driver)
+        lcr.configure(level_mode=mode_u, level_v=lv, level_i=li, speed=speed, trigger="EXT", items=items)
+        lcr.set_frequency(f)
+        meas = lcr.measure_once()
+        rec = {"freq_Hz": f, **meas}
+        ctx.emit(rec)
+        ctx.set_status(f"HOLD {f:g} Hz | Z={rec.get('Z', float('nan')):.3g}")
+        return {"mode": self.name, "hold": True, **rec}
+
+    def poll_once(self, ctx: ModeContext, meta: dict[str, Any], is_on: bool = True) -> dict[str, Any] | None:
+        lcr = ctx.driver
+        if lcr is None:
+            return None
+        f = float(meta.get("freq_Hz", ctx.params.get("freq_hz", 1000.0)))
+        meas = lcr.measure_once()
+        rec = {"freq_Hz": f, **meas}
+        ctx.emit(rec)
+        ctx.set_status(f"ON {f:g} Hz | Z={rec.get('Z', float('nan')):.3g}")
+        return rec
+
+
 class Hioki3532CheckMode(InstrumentMode):
     driver = "hioki3532"
     name = "lcr_check"
@@ -652,35 +746,154 @@ class Hioki3532CheckMode(InstrumentMode):
 
 
 # ---- 기타 장비 내장 모드 ----
+def _n1936_params(include_samples: bool) -> list[ModeParam]:
+    basic = [
+        ModeParam("units", str, "W", "측정 단위 (W=광파워, A=광전류)", choices=["W", "A", "W/cm2", "dBm"], label="단위"),
+        ModeParam("lambda_nm", int, 275, "검출기 교정 파장 (nm)", unit="nm", label="파장"),
+    ]
+    if include_samples:
+        basic.extend(
+            [
+                ModeParam("samples", int, 10, "측정 횟수", label="횟수"),
+                ModeParam("interval_s", float, 0.05, "측정 간격 (s)", unit="s", label="간격"),
+            ]
+        )
+    adv = [
+        ModeParam("meas_mode", int, 0, "0=DC연속, 1=P-P, 2=DC단발, 3=펄스연속, 6=RMS", choices=[0, 1, 2, 3, 4, 6], label="측정모드", advanced=True),
+        ModeParam("range_mode", str, "auto_hw", "레인지 모드", choices=["auto_hw", "auto_sw", "manual"], label="레인지모드", advanced=True),
+        ModeParam("range_idx", int, 5, "수동/초기 레인지 (0~7)", choices=[0, 1, 2, 3, 4, 5, 6, 7], label="레인지(0~7)", advanced=True),
+        ModeParam("filter_mode", int, 2, "0=없음, 1=아날로그, 2=디지털, 3=둘다", choices=[0, 1, 2, 3], label="필터모드", advanced=True),
+        ModeParam("analog_filter", int, 0, "아날로그 필터 단계 (0~5)", choices=[0, 1, 2, 3, 4, 5], label="아날로그필터", advanced=True),
+        ModeParam("digital_filter", int, 500, "디지털 이동평균 (1~10000점, 500=50ms)", label="디지털필터", advanced=True),
+        ModeParam("restore_state", bool, False, "완료 시 이전 1936-R 설정 복원", label="종료시원복", advanced=True),
+    ]
+    return basic + adv
+
+
+def _n1936_build_rec(val: float, units: str, lambda_nm: int, range_idx: int) -> dict[str, Any]:
+    u = str(units or "W").strip()
+    power_w = val if u == "W" else math.nan
+    i_pd_a = val if u == "A" else math.nan
+    return {
+        "reading": val,
+        "power_W": power_w,
+        "I_pd_A": i_pd_a,
+        "lambda_nm": int(lambda_nm),
+        "range_idx": int(range_idx),
+    }
+
+
+def _n1936_parse_range(raw: Any, fallback: int) -> int:
+    m = re.search(r"\d+", str(raw or ""))
+    return int(m.group()) if m else int(fallback)
+
+
 class Newport1936ReadMode(InstrumentMode):
     driver = "newport1936"
     name = "continuous_read"
-    label = "Photocurrent Read"
-    description = "1936-R 광전류 지정 횟수 판독"
+    label = "Optical Power / Current Read"
+    description = "1936-R 광파워(W)/광전류(A) 지정 횟수 판독 (기존 lablive 전체 설정 지원)"
     hold = False
-    params = [
-        ModeParam("samples", int, 10, "측정 횟수", label="횟수"),
-        ModeParam("interval_s", float, 0.05, "간격 (s)", unit="s", label="간격"),
-    ]
-    outputs = ["t_s", "I_pd_A"]
+    params = _n1936_params(include_samples=True)
+    outputs = ["t_s", "reading", "power_W", "I_pd_A", "lambda_nm", "range_idx"]
 
     def run(self, ctx: ModeContext) -> dict[str, Any]:
         pm = ctx.driver
+        units = str(ctx.params.get("units", "W"))
+        lam = int(ctx.params.get("lambda_nm", 275))
         n = max(1, int(ctx.params["samples"]))
         dt = max(0.0, float(ctx.params["interval_s"]))
-        t0 = time.monotonic()
-        rows = []
-        for idx in range(1, n + 1):
-            ctx.check_abort()
-            val = pm.read_A()
-            rec = {"t_s": time.monotonic() - t0, "I_pd_A": val}
-            rows.append(rec)
-            ctx.emit(rec)
-            ctx.set_status(f"읽는 중 {idx}/{n} ({val:.3e} A)")
-            if idx < n and dt > 0:
-                ctx.wait(min(0.01, dt) if ctx.sim else dt)
-        ctx.set_status(f"완료 ({len(rows)}점)")
-        return {"mode": self.name, "points": len(rows), "rows": rows}
+        meas_mode = int(ctx.params.get("meas_mode", 0))
+        range_mode = str(ctx.params.get("range_mode", "auto_hw"))
+        range_idx = int(ctx.params.get("range_idx", 5))
+        filter_mode = int(ctx.params.get("filter_mode", 2))
+        analog_filter = int(ctx.params.get("analog_filter", 0))
+        digital_filter = int(ctx.params.get("digital_filter", 500))
+        restore = bool(ctx.params.get("restore_state", False))
+
+        saved = pm.save_state() if restore else None
+        try:
+            cfg = pm.configure(
+                units=units,
+                lambda_nm=lam,
+                meas_mode=meas_mode,
+                range_mode=range_mode,
+                range_idx=range_idx,
+                filter_mode=filter_mode,
+                analog_filter=analog_filter,
+                digital_filter=digital_filter,
+            )
+            r_cur = _n1936_parse_range(cfg.get("range"), range_idx)
+            t0 = time.monotonic()
+            rows = []
+            for idx in range(1, n + 1):
+                ctx.check_abort()
+                val = pm.read_value()
+                rec = {"t_s": time.monotonic() - t0, **_n1936_build_rec(val, units, lam, r_cur)}
+                rows.append(rec)
+                ctx.emit(rec)
+                ctx.set_status(f"읽는 중 {idx}/{n} ({val:.3e} {units}, {lam} nm)")
+                if idx < n and dt > 0:
+                    ctx.wait(min(0.01, dt) if ctx.sim else dt)
+            ctx.set_status(f"완료 ({len(rows)}점, {units})")
+            return {"mode": self.name, "points": len(rows), "units": units, "lambda_nm": lam, "rows": rows}
+        finally:
+            if saved is not None:
+                try:
+                    pm.restore_state(saved)
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+class Newport1936LiveMonitorMode(InstrumentMode):
+    driver = "newport1936"
+    name = "live_monitor"
+    label = "Live Monitor (Hold)"
+    description = "1936-R 광파워/광전류 설정 후 수동 유지(실시간 연속 감시)"
+    hold = True
+    params = _n1936_params(include_samples=False)
+    outputs = ["reading", "power_W", "I_pd_A", "lambda_nm", "range_idx"]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        pm = ctx.driver
+        units = str(ctx.params.get("units", "W"))
+        lam = int(ctx.params.get("lambda_nm", 275))
+        meas_mode = int(ctx.params.get("meas_mode", 0))
+        range_mode = str(ctx.params.get("range_mode", "auto_hw"))
+        range_idx = int(ctx.params.get("range_idx", 5))
+        filter_mode = int(ctx.params.get("filter_mode", 2))
+        analog_filter = int(ctx.params.get("analog_filter", 0))
+        digital_filter = int(ctx.params.get("digital_filter", 500))
+
+        cfg = pm.configure(
+            units=units,
+            lambda_nm=lam,
+            meas_mode=meas_mode,
+            range_mode=range_mode,
+            range_idx=range_idx,
+            filter_mode=filter_mode,
+            analog_filter=analog_filter,
+            digital_filter=digital_filter,
+        )
+        r_cur = _n1936_parse_range(cfg.get("range"), range_idx)
+        val = pm.read_value()
+        rec = _n1936_build_rec(val, units, lam, r_cur)
+        ctx.emit(rec)
+        ctx.set_status(f"HOLD {val:.3e} {units} ({lam} nm)")
+        return {"mode": self.name, "hold": True, "units": units, **rec}
+
+    def poll_once(self, ctx: ModeContext, meta: dict[str, Any], is_on: bool = True) -> dict[str, Any] | None:
+        pm = ctx.driver
+        if pm is None:
+            return None
+        units = str(meta.get("units", ctx.params.get("units", "W")))
+        lam = int(meta.get("lambda_nm", ctx.params.get("lambda_nm", 275)))
+        r_cur = int(meta.get("range_idx", ctx.params.get("range_idx", 5)))
+        val = pm.read_value()
+        rec = _n1936_build_rec(val, units, lam, r_cur)
+        ctx.emit(rec)
+        ctx.set_status(f"ON {val:.3e} {units} ({lam} nm)")
+        return rec
 
 
 class Agilent81110PulseHoldMode(InstrumentMode):
@@ -734,6 +947,43 @@ class Dso6104CaptureMode(InstrumentMode):
         return {"mode": self.name, "points": len(v)}
 
 
+class Dso6104MonitorHoldMode(InstrumentMode):
+    driver = "agilent_dso6104a"
+    name = "scope_monitor_hold"
+    label = "Live Scope Monitor (Hold)"
+    description = "DSO6104A 파형 연속 캡처 (수동 유지)"
+    hold = True
+    params = [
+        ModeParam("channel", int, 1, "채널 번호", choices=[1, 2, 3, 4], label="CH"),
+        ModeParam("points", int, 1000, "포인트 수", label="점수", advanced=True),
+    ]
+    outputs = ["t_ns", "V"]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        sc = ctx.driver
+        ch = int(ctx.params["channel"])
+        pts = max(100, int(ctx.params.get("points", 1000)))
+        t, v = sc.acquire_waveform(channel=ch, points=pts, fmt="WORD")
+        t_ns = [x * 1e9 for x in t]
+        rec = {"t_ns": t_ns, "V": v}
+        ctx.emit(rec)
+        ctx.set_status(f"HOLD CH{ch} ({len(v)}점)")
+        return {"mode": self.name, "hold": True, "channel": ch, "points": len(v)}
+
+    def poll_once(self, ctx: ModeContext, meta: dict[str, Any], is_on: bool = True) -> dict[str, Any] | None:
+        sc = ctx.driver
+        if sc is None:
+            return None
+        ch = int(meta.get("channel", ctx.params.get("channel", 1)))
+        pts = max(100, int(meta.get("points", ctx.params.get("points", 1000))))
+        t, v = sc.acquire_waveform(channel=ch, points=pts, fmt="WORD")
+        t_ns = [x * 1e9 for x in t]
+        rec = {"t_ns": t_ns, "V": v}
+        ctx.emit(rec)
+        ctx.set_status(f"ON CH{ch} ({len(v)}점)")
+        return rec
+
+
 class ControlWaitMode(InstrumentMode):
     driver = "control"
     name = "wait_delay"
@@ -781,6 +1031,7 @@ class CustomYamlMode(InstrumentMode):
                     p.choices,
                     p.unit,
                     p.label,
+                    p.advanced,
                 )
                 for p in base_mode.params
             ]
@@ -847,10 +1098,13 @@ _BUILTIN_MODES: tuple[type[InstrumentMode], ...] = (
     K2400StatusCheckMode,
     Hioki3532CfSweepMode,
     Hioki3532SpotMode,
+    Hioki3532SpotHoldMode,
     Hioki3532CheckMode,
     Newport1936ReadMode,
+    Newport1936LiveMonitorMode,
     Agilent81110PulseHoldMode,
     Dso6104CaptureMode,
+    Dso6104MonitorHoldMode,
     ControlWaitMode,
 )
 

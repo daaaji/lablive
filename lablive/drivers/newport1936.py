@@ -6,8 +6,21 @@ import re
 import statistics
 import time
 
+from typing import Any
+
 from ..core.bus import Priority
 from ..core.driver import BaseDriver
+
+UNIT_CODES: dict[str, int] = {
+    "A": 0,
+    "V": 1,
+    "W": 2,
+    "W/cm2": 3,
+    "J": 4,
+    "J/cm2": 5,
+    "dBm": 6,
+}
+_UNIT_LOOKUP = {k.lower(): (k, v) for k, v in UNIT_CODES.items()}
 
 FS = [2.5e-9 * 10**k for k in range(8)]
 OVER = 1e30
@@ -66,6 +79,58 @@ class Driver(BaseDriver):
         for c in ["PM:DS:ENable 0", "PM:MODE 0", "PM:UNITs 0"] + lam + filt:
             self.raw_write(c, pause=0.03)
         return self.raw_query("PM:DIGITALFILTER?")
+
+    def configure(
+        self,
+        units: str = "W",
+        lambda_nm: int = 275,
+        meas_mode: int = 0,
+        range_mode: str = "auto_hw",
+        range_idx: int = 5,
+        filter_mode: int = 2,
+        analog_filter: int = 0,
+        digital_filter: int = 500,
+    ) -> dict[str, Any]:
+        """단위(W/A/W/cm2/dBm 등)·파장·측정모드·레인지·아날로그/디지털 필터 통합 설정.
+
+        1936-R 주의: PM:FILTer가 PM:DIGITALFILTER를 100으로 되돌리므로
+        반드시 FILTer → ANALOGFILTER → DIGITALFILTER 순서로 기록한다.
+        """
+        key = str(units or "W").strip().lower()
+        if key not in _UNIT_LOOKUP:
+            raise ValueError(f"지원하지 않는 1936-R 단위: {units!r} (지원: {list(UNIT_CODES)})")
+        norm_unit, code = _UNIT_LOOKUP[key]
+        lam = max(1, int(lambda_nm))
+        df = max(1, min(10000, int(digital_filter)))
+        cmds = [
+            "PM:DS:ENable 0",
+            f"PM:MODE {int(meas_mode)}",
+            f"PM:UNITs {code}",
+            f"PM:Lambda {lam}",
+            f"PM:FILTer {int(filter_mode)}",
+            f"PM:ANALOGFILTER {int(analog_filter)}",
+            f"PM:DIGITALFILTER {df}",
+        ]
+        for c in cmds:
+            self.raw_write(c, pause=0.03)
+        if str(range_mode) == "auto_hw":
+            self.raw_write("PM:AUTO 1", pause=0.05)
+            self.range = None
+        else:
+            r = max(0, min(7, int(range_idx)))
+            self.raw_write("PM:AUTO 0", pause=0.03)
+            self.raw_write(f"PM:RANge {r}", pause=0.15)
+            self.range = r
+        return {
+            "units": norm_unit,
+            "lambda_nm": lam,
+            "digital_filter": self.raw_query("PM:DIGITALFILTER?"),
+            "range": self.raw_query("PM:RANge?"),
+        }
+
+    def read_value(self, priority: Priority = Priority.CONTROL) -> float:
+        """현재 설정된 단위(W, A, W/cm2, dBm 등) 기준 측정값 반환. 과범위는 NaN."""
+        return self.read_A(priority=priority)
 
     def set_range(self, r: int) -> str:
         r = max(0, min(7, int(r)))

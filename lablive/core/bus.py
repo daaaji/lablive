@@ -752,6 +752,13 @@ class SimBusTransport(BaseBusTransport):
         if c == "ERRSTR?":
             return "0,No Error"
         if c == "PM:P?":
+            unit = str(pm.get("PM:UNITs?", "0")).strip()
+            if unit == "2":
+                return f"{1.357e-3:.6E}"
+            if unit == "3":
+                return f"{1.357e-3:.6E}"
+            if unit == "6":
+                return f"{1.33:.6E}"
             return f"{1.33e-4:.6E}"
         if c in pm:
             return pm[c]

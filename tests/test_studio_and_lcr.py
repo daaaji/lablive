@@ -626,6 +626,156 @@ class TestFlowAndStudio(unittest.TestCase):
         self.assertEqual(status, "aborted")
         self.assertEqual(out_events[-1], ("keithley2400", False))
 
+    def test_newport1936_power_wavelength_advanced_and_generic_hold(self):
+        import threading
+        import time
+
+        from lablive.core.flow import FlowNode
+
+        dreg = DriverRegistry().load_all()
+        mreg = ModeRegistry().load_all()
+        store = LabStore(self.home / "lablive.db")
+        limits = LimitsStore(self.home / "limits.json", defaults=dreg.limits_defaults())
+
+        # 1) continuous_read with W units + wavelength + advanced filter
+        g_pm = FlowGraph("pm_power_test")
+        g_pm.add_node(
+            FlowNode(
+                id="pm",
+                kind="instrument",
+                title="Newport 1936-R",
+                x=0,
+                y=0,
+                step_order=1,
+                config={
+                    "driver": "newport1936",
+                    "mode": "continuous_read",
+                    "params": {
+                        "units": "W",
+                        "lambda_nm": 450,
+                        "samples": 3,
+                        "interval_s": 0.01,
+                        "filter_mode": 2,
+                        "digital_filter": 250,
+                    },
+                },
+                outputs=["record", "t_s", "reading", "power_W", "I_pd_A", "lambda_nm", "range_idx"],
+            )
+        )
+        g_pm.add_node(FlowNode(id="sink", kind="sink", title="Sink", x=220, y=0, inputs=["in"]))
+        g_pm.add_edge("pm", "record", "sink", "in")
+        eng_pm = FlowEngine(g_pm)
+        ex_pm = WorkflowExecutor(g_pm, eng_pm, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda _m: None)
+        _rid, _sum, status = ex_pm.execute(sim=True)
+        self.assertEqual(status, "completed")
+        rows_w = eng_pm.sink_buffers["sink"]
+        self.assertEqual(len(rows_w), 3)
+        self.assertAlmostEqual(rows_w[0]["power_W"], 1.357e-3, places=6)
+        self.assertEqual(rows_w[0]["lambda_nm"], 450)
+
+        # 2) continuous_read with A units
+        g_pm.nodes["pm"].config["params"]["units"] = "A"
+        eng_pm.clear_buffers()
+        _rid, _sum, status = ex_pm.execute(sim=True)
+        self.assertEqual(status, "completed")
+        self.assertAlmostEqual(eng_pm.sink_buffers["sink"][0]["I_pd_A"], 1.33e-4, places=6)
+
+        # 3) Generic keep_alive_poll_s works for newport1936 (live_monitor) + hioki3532 (spot_monitor_hold)
+        g_hold = FlowGraph("multi_hold")
+        g_hold.add_node(
+            FlowNode(
+                id="pm_h",
+                kind="instrument",
+                title="Newport 1936-R",
+                x=0,
+                y=0,
+                step_order=1,
+                config={"driver": "newport1936", "mode": "live_monitor", "params": {"units": "W", "lambda_nm": 450}},
+                outputs=["record", "reading", "power_W", "I_pd_A", "lambda_nm", "range_idx"],
+            )
+        )
+        g_hold.add_node(
+            FlowNode(
+                id="lcr_h",
+                kind="instrument",
+                title="Hioki 3532-50",
+                x=0,
+                y=150,
+                step_order=2,
+                config={"driver": "hioki3532", "mode": "spot_monitor_hold", "params": {"freq_hz": 2000.0, "level_mode": "CV", "level_v": 0.5}},
+                outputs=["record", "freq_Hz", "Z", "phase_deg", "Cp", "D"],
+            )
+        )
+        g_hold.add_node(FlowNode(id="p_pm", kind="plot", title="P", x=220, y=0, config={"mode": "2d", "x_key": "elapsed_s", "y_key": "power_W"}, inputs=["in"]))
+        g_hold.add_node(FlowNode(id="p_z", kind="plot", title="Z", x=220, y=150, config={"mode": "2d", "x_key": "elapsed_s", "y_key": "Z"}, inputs=["in"]))
+        g_hold.add_edge("pm_h", "power_W", "p_pm", "in")
+        g_hold.add_edge("lcr_h", "Z", "p_z", "in")
+
+        seen: dict[str, list[dict]] = {}
+        evt = threading.Event()
+        err_box: dict = {}
+        eng_h = FlowEngine(g_hold, plot_callback=lambda nid, rec: seen.setdefault(nid, []).append(rec))
+        ex_h = WorkflowExecutor(g_hold, eng_h, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda _m: None)
+
+        def _run():
+            try:
+                ex_h.execute(sim=True, abort_event=evt, keep_alive_poll_s=0.02)
+            except BaseException as e:  # noqa: BLE001
+                err_box["err"] = e
+
+        th = threading.Thread(target=_run, daemon=True)
+        th.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if len(seen.get("p_pm", [])) >= 3 and len(seen.get("p_z", [])) >= 3:
+                    break
+                time.sleep(0.01)
+        finally:
+            evt.set()
+            th.join(timeout=5.0)
+        self.assertNotIn("err", err_box)
+        self.assertGreaterEqual(len(seen.get("p_pm", [])), 3)
+        self.assertGreaterEqual(len(seen.get("p_z", [])), 3)
+
+    def test_studio_inspector_collapsible_advanced_section(self):
+        try:
+            from PySide6.QtWidgets import QApplication, QPushButton
+            from lablive.core.flow import FlowNode
+            from lablive.core.studio import StudioWindow
+        except ImportError as e:
+            self.skipTest(f"PySide6/pyqtgraph 없음: {e}")
+
+        app = QApplication.instance() or QApplication([])
+        win = StudioWindow(home=str(self.home), sim=True)
+        try:
+            g = FlowGraph("adv_test")
+            g.add_node(
+                FlowNode(
+                    "pm",
+                    "instrument",
+                    "Newport 1936-R",
+                    40,
+                    40,
+                    config={"driver": "newport1936", "mode": "live_monitor", "params": {"units": "W", "lambda_nm": 275}},
+                    outputs=["record", "reading", "power_W", "I_pd_A", "lambda_nm", "range_idx"],
+                )
+            )
+            win.load_graph(g)
+            win._on_node_selected("pm")
+            app.processEvents()
+            adv_btns = [b for b in win.insp_box.findChildren(QPushButton) if "고급 설정" in b.text()]
+            self.assertEqual(len(adv_btns), 1)
+            btn = adv_btns[0]
+            self.assertFalse(btn.isChecked())
+            self.assertIn("▶", btn.text())
+            btn.setChecked(True)
+            app.processEvents()
+            self.assertIn("▼", btn.text())
+        finally:
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

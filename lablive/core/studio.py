@@ -683,8 +683,16 @@ class StudioWindow(QMainWindow):
         d_lay.addWidget(self.lib_tabs, stretch=3)
 
         self.insp_box = QGroupBox("노드 / 그룹 속성")
-        self.insp_layout = QVBoxLayout(self.insp_box)
+        insp_outer = QVBoxLayout(self.insp_box)
+        insp_outer.setContentsMargins(2, 2, 2, 2)
+        insp_scroll = QScrollArea()
+        insp_scroll.setWidgetResizable(True)
+        insp_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        insp_inner = QWidget()
+        self.insp_layout = QVBoxLayout(insp_inner)
         self.insp_layout.addWidget(QLabel("노드나 그룹을 선택하면 속성이 표시됩니다."))
+        insp_scroll.setWidget(insp_inner)
+        insp_outer.addWidget(insp_scroll)
         d_lay.addWidget(self.insp_box, stretch=2)
 
         self.root_split.addWidget(self.drawer)
@@ -1081,11 +1089,12 @@ class StudioWindow(QMainWindow):
                 grp_cb.setCurrentIndex(g_idx)
             fl.addRow("소속 그룹:", grp_cb)
 
-            # 구조화된 파라미터 폼
+            # 구조화된 파라미터 폼 (기본 / 고급 설정 접기·펼치기)
             param_widgets: dict[str, Any] = {}
             cur_mode = self.mode_reg.get(drv, mcb.currentData() or cur_mode_name)
             cur_params = dict(node.config.get("params") or {})
-            for p in cur_mode.params:
+
+            def _add_param_row(target_fl: QFormLayout, p: Any) -> None:
                 val = cur_params.get(p.name, p.default)
                 label = f"{p.label or p.name}" + (f" ({p.unit})" if p.unit else "") + ":"
                 if p.type is bool:
@@ -1097,8 +1106,35 @@ class StudioWindow(QMainWindow):
                     w.setCurrentText(str(val))
                 else:
                     w = QLineEdit("" if val is None else str(val))
+                if p.help:
+                    w.setToolTip(p.help)
                 param_widgets[p.name] = (w, p)
-                fl.addRow(label, w)
+                target_fl.addRow(label, w)
+
+            basic_params = [p for p in cur_mode.params if not getattr(p, "advanced", False)]
+            adv_params = [p for p in cur_mode.params if getattr(p, "advanced", False)]
+            for p in basic_params:
+                _add_param_row(fl, p)
+
+            if adv_params:
+                adv_btn = QPushButton(f"▶ 고급 설정 ({len(adv_params)}개)")
+                adv_btn.setCheckable(True)
+                adv_btn.setChecked(False)
+                adv_btn.setStyleSheet("text-align:left;padding:3px 6px;")
+                adv_box = QWidget()
+                adv_fl = QFormLayout(adv_box)
+                adv_fl.setContentsMargins(6, 4, 2, 4)
+                for p in adv_params:
+                    _add_param_row(adv_fl, p)
+                adv_box.setVisible(False)
+
+                def _toggle_adv(checked: bool, _btn=adv_btn, _box=adv_box, _n=len(adv_params)) -> None:
+                    _box.setVisible(checked)
+                    _btn.setText(f"{'▼' if checked else '▶'} 고급 설정 ({_n}개)")
+
+                adv_btn.toggled.connect(_toggle_adv)
+                fl.addRow(adv_btn)
+                fl.addRow(adv_box)
 
             def _apply_inst() -> None:
                 node.title = title_ed.text().strip() or node.title

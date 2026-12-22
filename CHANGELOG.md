@@ -1,6 +1,12 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-22
+- **Newport 1936-R 전체 설정(광파워 `W`/파장/레인지/필터 · 접이식 고급 설정) & 전 장비 수동 유지(Hold) 폴링 일반화**:
+  - `lablive/drivers/newport1936.py` & `core/bus.py`: `UNIT_CODES`(`A`/`V`/`W`/`W/cm2`/`J`/`J/cm2`/`dBm`), `configure()`(`FILTer`→`ANALOGFILTER`→`DIGITALFILTER` 안전 순서 준수), `read_value()` 추가 및 시뮬레이터 단위별 `PM:P?` 응답 지원
+  - `lablive/core/modes.py`: `ModeParam.advanced`, `InstrumentMode.poll_once()` 도입; `Newport1936` `continuous_read` 확장(기본: `units`/`lambda_nm`, 고급: `meas_mode`/`range_mode`/`range_idx`/`filter_mode`/`analog_filter`/`digital_filter`/`restore_state`) 및 `live_monitor`(Hold), `Hioki3532` `spot_monitor_hold`(Hold), `DSO6104A` `scope_monitor_hold`(Hold) 추가
+  - `lablive/core/flow.py`: `WorkflowExecutor`의 `keep_alive_poll_s` 루프를 특정 장비 하드코딩에서 `mode.poll_once()` 범용 호출로 전환
+  - `lablive/core/studio.py`: 인스펙터 스크롤 영역 적용 및 `▶ 고급 설정 (N개)` 접기/펼치기 섹션 추가
+  - `tests/test_studio_and_lcr.py`: 1936-R 광파워(`W`)/전류(`A`)/파장/고급 필터, 1936-R·3532-50 범용 `keep_alive_poll_s`, 접이식 고급 설정 UI 테스트 추가 (총 30개 테스트 통과)
 - **Studio 장비 출력 ON/OFF 토글 스위치 · 수동 유지 폴링 · 2400 전력 기본 상한 상향**:
   - `lablive/drivers/keithley2400.yaml`: `power_W` 기본 상한을 `warn: 1.5 / hard: 5.0` → `warn: 21.0 / hard: 22.0`으로 상향 (실장비 정격 기준, 기존 `limits.json`은 `lablive limits set`으로 별도 갱신)
   - `lablive/core/flow.py`: `OUTPUT_CAPABLE_DRIVERS`, `WorkflowExecutor.set_device_output()`, `output_callback`, `keep_alive_poll_s` 추가 (Hold 노드 실행 후 중단 전까지 실시간 모니터링 및 수동 출력 ON/OFF 토글 지원)
