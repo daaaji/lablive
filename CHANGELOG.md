@@ -1,6 +1,11 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-22
+- **Hioki 3532-50 C-f 스윕 옵션 확장 (`step_hz`, `freq_segments`, `level_mode`, `dc_bias_v`)**:
+  - `lablive/core/modes.py`: `_SEG_STEP_RE` 과학적 표기법(`1e3->5e3:2e3` 등) 지원, `build_freq_sweep()`(구간별 step → 선형 `step_hz` → `points`/`log_scale` 우선순위 + 42 Hz~5 MHz 검증), `validate_3532_level()`(9518-01 매뉴얼 p.70–72 기준 `V`/`CV`/`CC` 대역별 상한 검증) 추가 및 `Hioki3532CfSweepMode` 반영
+  - `lablive/recipes/cf_sweep.py`: `step_hz`, `freq_segments`, `level_mode`(`V`/`CV`/`CC`), `level_i` 추가 및 선택적 고정 DC 바이어스(`optional_roles={"smu": "source_meter"}`, `dc_bias_v`, `dc_ilim_a`, `dc_settle_s`, 완료/오류 시 `smu.safe_off()`, 결과/스트림 `dc_bias_V` 포함)
+  - `lablive/core/flow.py`: `default_cf_flow()`, `preset_bias_cf_flow()` 기본 파라미터에 신규 옵션 노출
+  - `tests/test_studio_and_lcr.py`: `build_freq_sweep`, >1 MHz `CV`/`CC` 상한 거부, `cf_sweep` `step_hz`+`CV`+`dc_bias_v`, `freq_segments`+`CC` 시뮬레이터 테스트 추가 (총 25개 테스트 통과)
 - **Studio 개편: ComfyUI 스타일 장비 중심 노드 · 접이식 라이브러리 · 그룹 순서/Hold 모드**:
   - `lablive/config.py`: `modes_dir()`, `presets_dir()` 추가
   - `lablive/core/modes.py`: 장비별 동작 모드 레지스트리(`keithley2400` `dc_bias_hold`/`cc_hold`/`voltage_segment_sweep`/`iv_sweep`/`status_check`, `hioki3532` `cf_sweep`/`spot_measure`/`lcr_check`, `newport1936`, `agilent81110a`, `agilent_dso6104a`, `control` `wait_delay`), `parse_voltage_segments()`, `<home>/modes/*.yaml`·`*.py` 커스텀 모드 확장

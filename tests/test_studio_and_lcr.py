@@ -23,7 +23,8 @@ from lablive.core.flow import (
     preset_bias_cf_flow,
     preset_segment_sweep_flow,
 )
-from lablive.core.modes import ModeRegistry, parse_voltage_segments, save_custom_yaml_mode
+from lablive.core.modes import ModeRegistry, build_freq_sweep, parse_voltage_segments, save_custom_yaml_mode, validate_3532_level
+from lablive.core.recipe import RecipeRegistry, RecipeRunner
 from lablive.core.safety import LimitsStore
 from lablive.core.store import LabStore
 from lablive.drivers.hioki3532 import decode_items, encode_items, parse_measure_response
@@ -281,6 +282,131 @@ class TestFlowAndStudio(unittest.TestCase):
         self.assertGreaterEqual(len(eng_seg.sink_buffers["sink_origin"]), 10)
         self.assertIn("seg_idx", eng_seg.sink_buffers["sink_origin"][0])
         self.assertIn("set_V", eng_seg.sink_buffers["sink_origin"][0])
+
+    def test_build_freq_sweep_and_level_limits(self):
+        # 1) step_hz ascending (endpoint included even if not exact multiple)
+        asc = build_freq_sweep(100.0, 550.0, step_hz=200.0)
+        self.assertEqual(asc, [100.0, 300.0, 500.0, 550.0])
+
+        # 2) step_hz descending
+        desc = build_freq_sweep(500.0, 100.0, step_hz=200.0)
+        self.assertEqual(desc, [500.0, 300.0, 100.0])
+
+        # 3) freq_segments with multiple steps + scientific notation
+        seg = build_freq_sweep(100.0, 1e6, freq_segments="50->100:25, 100->500:200")
+        self.assertEqual(seg, [50.0, 75.0, 100.0, 300.0, 500.0])
+        sci = build_freq_sweep(100.0, 1e6, freq_segments="1e3->5e3:2e3")
+        self.assertEqual(sci, [1000.0, 3000.0, 5000.0])
+
+        # 4) Out-of-range rejection (< 42 Hz or > 5 MHz)
+        with self.assertRaises(ValueError):
+            build_freq_sweep(10.0, 100.0, step_hz=30.0)
+        with self.assertRaises(ValueError):
+            build_freq_sweep(100.0, 6e6, freq_segments="100->6e6/5")
+
+        # 5) Hioki 3532-50 >1 MHz level limits (CV/V <= 1.0 V, CC <= 20 mA)
+        with self.assertRaises(ValueError):
+            validate_3532_level([1e3, 2e6], "CV", 2.0, 0.01, "hioki3532")
+        with self.assertRaises(ValueError):
+            validate_3532_level([1e3, 2e6], "CC", 0.5, 0.05, "hioki3532")
+        checks_cv = validate_3532_level([1e3, 5e5], "CV", 2.0, 0.01, "hioki3532")
+        self.assertEqual(checks_cv[0].param, "voltage_V")
+        checks_cc = validate_3532_level([1e3, 2e6], "CC", 0.5, 0.015, "hioki3532")
+        self.assertEqual(checks_cc[0].param, "current_A")
+
+    def test_cf_sweep_recipe_with_step_cv_and_dc_bias_sim(self):
+        dreg = DriverRegistry().load_all()
+        rreg = RecipeRegistry().load_all()
+        store = LabStore(self.home / "lablive.db")
+        limits = LimitsStore(self.home / "limits.json", defaults=dreg.limits_defaults())
+        runner = RecipeRunner(dreg, store, limits, self.home / "bench.yaml", log=lambda m: None)
+        recipe = rreg.create("cf_sweep")
+        rid, summary, status = runner.execute(
+            recipe,
+            {
+                "f_start": 100.0,
+                "f_stop": 500.0,
+                "step_hz": 200.0,
+                "level_mode": "CV",
+                "level_v": 0.5,
+                "dc_bias_v": "2.0",
+                "dc_settle_s": 0.01,
+                "settle_s": 0.0,
+            },
+            sim=True,
+        )
+        self.assertEqual(status, "completed")
+        self.assertEqual(summary["points"], 3)
+        self.assertEqual(summary["level_mode"], "CV")
+        self.assertAlmostEqual(summary["dc_bias_v"], 2.0)
+        self.assertIn("dc_bias_V", summary["items"])
+        series = store.get_series(rid)
+        self.assertEqual(len(series), 1)
+        self.assertIn("dc_bias_V", series[0]["columns"])
+        self.assertEqual(len(series[0]["rows"]), 3)
+        # Verify SMU was safely turned off after sweep by checking via new BusManager? Wait: sim state is per BusManager;
+        # verify recipe source invokes safe_off and test with spy via ModeRegistry + direct recipe run below.
+        from lablive.core.bus import BusManager as _BM
+        from lablive.core.bench import resolve_devices as _rd
+        from lablive.core.recipe import RunContext as _RC
+
+        bm = _BM()
+        try:
+            devs = _rd(
+                required_roles=recipe.required_roles,
+                optional_roles=recipe.optional_roles,
+                registry=dreg,
+                bus_manager=bm,
+                bench_path=self.home / "bench.yaml",
+                sim=True,
+            )
+            params = recipe.resolve_params(
+                {
+                    "f_start": 100.0,
+                    "f_stop": 300.0,
+                    "step_hz": 100.0,
+                    "level_mode": "CV",
+                    "level_v": 0.5,
+                    "dc_bias_v": "2.0",
+                    "dc_settle_s": 0.0,
+                    "settle_s": 0.0,
+                }
+            )
+            ctx = _RC(run_id="direct_dc_check", recipe=recipe, devices=devs, params=params, store=store, registry=dreg, sim=True, log=lambda m: None)
+            store.create_run("direct_dc_check", "cf_sweep", "", "", params, {}, [])
+            recipe.run(ctx)
+            self.assertFalse(devs["smu"].output_is_on())
+        finally:
+            bm.close_all()
+
+    def test_cf_sweep_mode_freq_segments_and_cc_sim(self):
+        dreg = DriverRegistry().load_all()
+        mreg = ModeRegistry().load_all()
+        store = LabStore(self.home / "lablive.db")
+        limits = LimitsStore(self.home / "limits.json", defaults=dreg.limits_defaults())
+        # Verify Studio presets expose the new cf_sweep params
+        g_cf = default_cf_flow()
+        self.assertIn("step_hz", g_cf.nodes["src_cf"].config["params"])
+        self.assertIn("freq_segments", g_cf.nodes["src_cf"].config["params"])
+        self.assertIn("level_mode", g_cf.nodes["src_cf"].config["params"])
+        self.assertIn("level_i", g_cf.nodes["src_cf"].config["params"])
+
+        gb = preset_bias_cf_flow()
+        gb.nodes["inst_3532"].config["params"].update(
+            {
+                "freq_segments": "50->100:25, 100->500:200",
+                "level_mode": "CC",
+                "level_i": 0.005,
+                "settle_s": 0.0,
+            }
+        )
+        eng = FlowEngine(gb)
+        ex = WorkflowExecutor(gb, eng, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda m: None)
+        rid, summary, status = ex.execute(sim=True)
+        self.assertEqual(status, "completed")
+        self.assertEqual(len(eng.sink_buffers["sink_origin"]), 5)
+        freqs = [r["freq_Hz"] for r in eng.sink_buffers["sink_origin"]]
+        self.assertEqual(freqs, [50.0, 75.0, 100.0, 300.0, 500.0])
 
 
 if __name__ == "__main__":

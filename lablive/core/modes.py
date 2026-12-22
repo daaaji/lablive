@@ -43,7 +43,9 @@ DRIVER_ROLES: dict[str, str | None] = {
     "control": None,
 }
 
-_SEG_STEP_RE = re.compile(r"^\s*([-+]?\d+(?:\.\d*)?)\s*(?:->|~|:to:)\s*([-+]?\d+(?:\.\d*)?)\s*(?::\s*([-+]?\d+(?:\.\d*)?)|/\s*(\d+))?\s*$")
+_SEG_STEP_RE = re.compile(
+    r"^\s*([-+]?\d+(?:\.\d*)?(?:[Ee][-+]?\d+)?)\s*(?:->|~|:to:)\s*([-+]?\d+(?:\.\d*)?(?:[Ee][-+]?\d+)?)\s*(?::\s*([-+]?\d+(?:\.\d*)?(?:[Ee][-+]?\d+)?)|/\s*(\d+))?\s*$"
+)
 
 
 def parse_voltage_segments(spec: str) -> list[tuple[int, float]]:
@@ -88,6 +90,98 @@ def parse_voltage_segments(spec: str) -> list[tuple[int, float]]:
             val = float(part)
             out.append((seg_idx, val))
     return out
+
+
+def build_freq_sweep(
+    f_start: float,
+    f_stop: float,
+    points: int = 25,
+    log_scale: bool = True,
+    step_hz: float = 0.0,
+    freq_segments: str = "",
+) -> list[float]:
+    """Hioki 3532-50 주파수 스윕 리스트 생성 (42 Hz ~ 5 MHz).
+
+    우선순위:
+      1) freq_segments 비어있지 않으면 구간별 파싱 (예: "50->100:10, 100->1000:100, 1e3->1e5:5e3")
+      2) step_hz > 0이면 선형 간격으로 생성 (상승/하강 모두 지원, 끝점 포함)
+      3) 그 외에는 points + log_scale 기반 생성
+    """
+    seg_str = str(freq_segments or "").strip()
+    step = float(step_hz or 0.0)
+    f0 = float(f_start)
+    f1 = float(f_stop)
+
+    if seg_str:
+        freqs = [float(f) for _, f in parse_voltage_segments(seg_str)]
+    elif step > 0.0:
+        if f0 == f1:
+            freqs = [f0]
+        else:
+            sign = 1.0 if f1 > f0 else -1.0
+            tol = 1e-9 * max(1.0, abs(f1))
+            freqs = []
+            k = 0
+            while True:
+                f = f0 + k * sign * step
+                if sign > 0 and f > f1 + tol:
+                    break
+                if sign < 0 and f < f1 - tol:
+                    break
+                freqs.append(round(f, 9))
+                k += 1
+            if not freqs or abs(freqs[-1] - f1) > tol:
+                freqs.append(f1)
+    else:
+        n = max(1, int(points))
+        if n == 1 or f0 == f1:
+            freqs = [f0]
+        elif log_scale:
+            if f0 <= 0.0 or f1 <= 0.0:
+                raise ValueError(f"로그 스윕 주파수는 양수여야 함 (입력: {f0} ~ {f1})")
+            a, b = math.log10(f0), math.log10(f1)
+            freqs = [10.0 ** (a + (b - a) * i / (n - 1)) for i in range(n)]
+        else:
+            freqs = [f0 + (f1 - f0) * i / (n - 1) for i in range(n)]
+
+    if not freqs:
+        raise ValueError("생성된 주파수 스윕 포인트가 없습니다")
+    for f in freqs:
+        if not (42.0 <= f <= 5.0e6):
+            raise ValueError(f"Hioki 3532-50 주파수 범위는 42 Hz ~ 5 MHz (입력: {f:g} Hz)")
+    return freqs
+
+
+def validate_3532_level(
+    freqs: list[float],
+    level_mode: str,
+    level_v: float,
+    level_i: float,
+    driver_name: str,
+) -> list[SafetyCheck]:
+    """Hioki 3532-50 매뉴얼(p.70–72) 기준 AC 신호 레벨 범위 검증 및 SafetyCheck 생성."""
+    mode_u = str(level_mode or "V").strip().upper()
+    if mode_u not in ("V", "CV", "CC"):
+        raise ValueError(f"level_mode는 V/CV/CC 중 하나여야 함: {level_mode!r}")
+    f_max = max(freqs)
+    if mode_u in ("V", "CV"):
+        lv = float(level_v)
+        vmax = 1.0 if f_max > 1.0e6 else 5.0
+        if not (0.010 <= lv <= vmax):
+            raise ValueError(
+                f"3532-50 {mode_u} 모드 신호 전압은 0.010~{vmax:.3f} V 범위여야 함 "
+                f"(요청 {lv:g} V @ max {f_max:g} Hz)"
+            )
+        return [SafetyCheck(driver_name, "voltage_V", abs(lv), label=f"3532-50 AC {mode_u} 레벨")]
+
+    li = float(level_i)
+    imax = 0.020 if f_max > 1.0e6 else 0.09999
+    if not (1e-5 <= li <= imax):
+        raise ValueError(
+            f"3532-50 CC 모드 신호 전류는 0.01~{imax * 1e3:.2f} mA 범위여야 함 "
+            f"(요청 {li * 1e3:g} mA @ max {f_max:g} Hz)"
+        )
+    return [SafetyCheck(driver_name, "current_A", abs(li), label="3532-50 AC CC 레벨")]
 
 
 @dataclass
@@ -423,7 +517,11 @@ class Hioki3532CfSweepMode(InstrumentMode):
         ModeParam("f_stop", float, 1e6, "끝 주파수 (Hz)", unit="Hz", label="f_stop"),
         ModeParam("points", int, 25, "포인트 수", label="점수"),
         ModeParam("log_scale", bool, True, "로그 간격", label="Log"),
+        ModeParam("step_hz", float, 0.0, "선형 주파수 간격 (Hz, >0이면 points 대신 사용)", unit="Hz", label="step"),
+        ModeParam("freq_segments", str, "", "구간별 주파수 step (예: 50->100:10, 100->1000:100)", label="구간"),
+        ModeParam("level_mode", str, "V", "신호 모드 (V=개방전압, CV=정전압, CC=정전류)", choices=["V", "CV", "CC"], label="신호모드"),
         ModeParam("level_v", float, 0.5, "신호 전압 (V)", unit="V", label="V_ac"),
+        ModeParam("level_i", float, 0.01, "CC 모드 테스트 전류 (A)", unit="A", label="I_ac"),
         ModeParam("speed", str, "NORMAL", "속도", choices=["FAST", "NORMAL", "SLOW", "SLOW2"], label="속도"),
         ModeParam("items", str, "Z,PHASE,CP,D,RS,X", "측정 항목", label="항목"),
         ModeParam("settle_s", float, 0.05, "안정화 대기 (s)", unit="s", label="대기"),
@@ -431,11 +529,21 @@ class Hioki3532CfSweepMode(InstrumentMode):
     outputs = ["freq_Hz", "Z", "phase_deg", "Cp", "Cs", "D", "Q", "Rs", "Rp", "X", "B", "G", "Y"]
 
     def safety_checks(self, params, driver_name):
-        fmax = max(abs(float(params["f_start"])), abs(float(params["f_stop"])))
-        lv = abs(float(params["level_v"]))
-        if fmax > 1.0e6 and lv > 1.0:
-            raise ValueError(f"3532-50은 1 MHz 초과 대역에서 최대 1.0 V까지만 허용 ({lv} V @ {fmax:g} Hz)")
-        return [SafetyCheck(driver_name, "voltage_V", lv, label="3532-50 AC 레벨")]
+        freqs = build_freq_sweep(
+            params["f_start"],
+            params["f_stop"],
+            params.get("points", 25),
+            params.get("log_scale", True),
+            params.get("step_hz", 0.0),
+            params.get("freq_segments", ""),
+        )
+        return validate_3532_level(
+            freqs,
+            params.get("level_mode", "V"),
+            float(params.get("level_v", 0.5)),
+            float(params.get("level_i", 0.01)),
+            driver_name,
+        )
 
     def run(self, ctx: ModeContext) -> dict[str, Any]:
         from ..drivers.hioki3532 import ITEM_FIELD
@@ -445,20 +553,26 @@ class Hioki3532CfSweepMode(InstrumentMode):
         f1 = float(ctx.params["f_stop"])
         n = max(1, int(ctx.params["points"]))
         log_s = bool(ctx.params["log_scale"])
+        step_hz = float(ctx.params.get("step_hz", 0.0))
+        freq_segments = str(ctx.params.get("freq_segments", ""))
+        level_mode = str(ctx.params.get("level_mode", "V")).strip().upper()
         lv = float(ctx.params["level_v"])
+        li = float(ctx.params.get("level_i", 0.01))
         speed = str(ctx.params["speed"]).upper()
         settle = max(0.0, float(ctx.params["settle_s"]))
         item_list = [x.strip() for x in str(ctx.params["items"]).split(",") if x.strip()]
 
-        if n == 1 or f0 == f1:
-            freqs = [f0]
-        elif log_s:
-            a, b = math.log10(f0), math.log10(f1)
-            freqs = [10.0 ** (a + (b - a) * i / (n - 1)) for i in range(n)]
-        else:
-            freqs = [f0 + (f1 - f0) * i / (n - 1) for i in range(n)]
+        freqs = build_freq_sweep(f0, f1, n, log_s, step_hz, freq_segments)
+        validate_3532_level(freqs, level_mode, lv, li, self.driver)
 
-        ordered = lcr.configure(level_mode="V", level_v=lv, speed=speed, trigger="EXT", items=item_list)
+        ordered = lcr.configure(
+            level_mode=level_mode,
+            level_v=lv,
+            level_i=li,
+            speed=speed,
+            trigger="EXT",
+            items=item_list,
+        )
         errs = lcr.errors()
         if errs:
             raise RuntimeError("3532-50 설정 오류: " + "; ".join(errs))

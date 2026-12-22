@@ -410,7 +410,7 @@ with LedSession(pm, k, 0.1, prof["compliance_V"], i_max=prof["i_max_A"], profile
 - **실장비 반영**: GPIB NPLC 0.1 실측(59.4 Hz) 결과를 반영해 `led-gui`의 `k_rate` 입력 상한을 `20` → `60 Hz`로 상향했습니다.
 
 ### 3단계 프로토타입 (Hioki 3532-50 · 노드형 실시간 감시 `lablive studio`)
-- **Hioki 3532-50 LCR HiTESTER 드라이버 & 레시피 (`drivers/hioki3532.*`, `recipes/lcr_check.py`, `recipes/cf_sweep.py`)**: 첨부된 **9518-01 GP-IB 매뉴얼** 기준 구현 (`MR0`/`MR1` 비트맵, `*WAI` 동기화, `*TRG;:MEAS?` vs `:MEAS?`, 오버플로우→`NaN`, `*ESR?` 오류 확인, 1 MHz 초과 시 최대 1.0 V 제한).
+- **Hioki 3532-50 LCR HiTESTER 드라이버 & 레시피 (`drivers/hioki3532.*`, `recipes/lcr_check.py`, `recipes/cf_sweep.py`)**: 첨부된 **9518-01 GP-IB 매뉴얼** 기준 구현 (`MR0`/`MR1` 비트맵, `*WAI` 동기화, `*TRG;:MEAS?` vs `:MEAS?`, 오버플로우→`NaN`, `*ESR?` 오류 확인, 1 MHz 초과 시 최대 1.0 V / 20 mA 제한). `cf_sweep`은 선형 `step_hz`, 구간별 `freq_segments`(예: `50->100:10, 100->1000:100, 1e3->1e5:5e3`), AC 신호 모드 `level_mode`(`V`/`CV`/`CC`, `level_i`), 선택적 고정 DC 바이어스(`dc_bias_v`, `dc_ilim_a`, `dc_settle_s` — 9268+2400용, 완료 시 자동 `safe_off()`)를 지원합니다.
 - **실시간 스트림 & 동적 출력 포트 (`core/driver.py`, `core/recipe.py`)**: `DriverSpec.outputs`, `Recipe.output_ports`, `ctx.emit(topic, row_or_frame)` 추가 (`smu_iv`, `tdr`, `lcr_check`, `cf_sweep` 연동).
 - **데이터플로우 노드 엔진 (`core/flow.py`, `core/modes.py`)**:
   - **장비 중심 노드 & 동작 모드**: 노드 = 장비(`Keithley 2400`, `Hioki 3532-50`, `Newport 1936-R`, `Agilent 81110A`, `DSO6104A`, `제어/대기`), 각 장비별 모드 드롭다운(`DC Bias (Hold)`, `Voltage Segment Sweep`, `I-V Sweep`, `C-f Sweep`, `Spot Measure` 등) + `<home>/modes/*.yaml` · `*.py` 커스텀 모드 추가.
@@ -422,6 +422,7 @@ with LedSession(pm, k, 0.1, prof["compliance_V"], i_max=prof["i_max_A"], profile
 lablive studio --sim                                # PySide6/pyqtgraph 노드형 실시간 감시 스튜디오
 lablive run lcr_check --sim                         # Hioki 3532-50 읽기 전용 연결·상태 점검
 lablive run cf_sweep --sim -P points=25             # Hioki 3532-50 C-f 스윕 (42 Hz ~ 5 MHz)
+lablive run cf_sweep --sim -P f_start=100 -P f_stop=500 -P step_hz=100 -P level_mode=CV -P level_v=0.5 -P dc_bias_v=2.0  # step·CV·고정 DC 바이어스
 lablive gui --sim                                   # 범용 플랫폼 GUI 런처 실행
 lablive bench scan --sim --save                     # 전체 버스(GPIB/USB/RS-232) 스캔 및 bench.yaml 저장
 lablive drivers                                     # 로드된 드라이버 목록 (내장 + 사용자)
