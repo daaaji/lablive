@@ -478,7 +478,17 @@ class TestFlowAndStudio(unittest.TestCase):
         win = StudioWindow(home=str(self.home), sim=True)
         try:
             g = FlowGraph("studio_port_filter")
-            g.add_node(FlowNode("k2400", "instrument", "Keithley 2400", 40, 40, outputs=["record", "set_I_A", "meas_V", "meas_I_A", "trip"]))
+            g.add_node(
+                FlowNode(
+                    "k2400",
+                    "instrument",
+                    "Keithley 2400",
+                    40,
+                    40,
+                    config={"driver": "keithley2400", "mode": "cc_hold", "params": {}},
+                    outputs=["record", "set_I_A", "meas_V", "meas_I_A", "trip"],
+                )
+            )
             g.add_node(FlowNode("plot_v", "plot", "Vsrc", 340, 40, config={"mode": "2d", "x_key": "freq_Hz", "y_key": "Z"}, inputs=["in"]))
             win.load_graph(g)
             win._on_node_selected("plot_v")
@@ -511,9 +521,110 @@ class TestFlowAndStudio(unittest.TestCase):
             self.assertFalse(win.canvas._panning)
             self.assertEqual(win.canvas.horizontalScrollBar().value(), h0 + 60)
             self.assertEqual(win.canvas.verticalScrollBar().value(), v0 - 50)
+
+            # Output toggle UI & keep-alive checkbox smoke test
+            self.assertIn("keithley2400", win._toolbar_toggles)
+            self.assertTrue(hasattr(win, "chk_keep_alive"))
+            win._sync_toggle_ui("keithley2400", True)
+            self.assertTrue(win._toolbar_toggles["keithley2400"].isChecked())
+            self.assertIn("ON", win._toolbar_toggles["keithley2400"].text())
+            win._sync_toggle_ui("keithley2400", False)
+            self.assertFalse(win._toolbar_toggles["keithley2400"].isChecked())
+            self.assertIn("OFF", win._toolbar_toggles["keithley2400"].text())
         finally:
             win.close()
             app.processEvents()
+
+    def test_k2400_power_limit_and_live_output_toggle(self):
+        import threading
+        import time
+
+        from lablive.core.flow import FlowNode
+        from lablive.core.safety import SafetyCheck, SafetyGate
+
+        dreg = DriverRegistry().load_all()
+        mreg = ModeRegistry().load_all()
+        store = LabStore(self.home / "lablive.db")
+        limits = LimitsStore(self.home / "limits.json", defaults=dreg.limits_defaults())
+
+        # 1) Default power_W limits: warn=21.0, hard=22.0 (12 V * 0.2 A = 2.4 W passes with zero warnings)
+        pwr_lim = limits.data["drivers"]["keithley2400"]["power_W"]
+        self.assertEqual(pwr_lim["warn"], 21.0)
+        self.assertEqual(pwr_lim["hard"], 22.0)
+        rep = SafetyGate.evaluate([SafetyCheck("keithley2400", "power_W", 12.0 * 0.2, "12V 200mA")], limits.data)
+        self.assertTrue(rep.ok)
+
+        # 2) Keep-alive polling + live ON/OFF output toggle on cc_hold
+        g = FlowGraph("toggle_test")
+        g.add_node(
+            FlowNode(
+                id="k2400",
+                kind="instrument",
+                title="Keithley 2400",
+                x=0,
+                y=0,
+                step_order=1,
+                config={
+                    "driver": "keithley2400",
+                    "mode": "cc_hold",
+                    "params": {"current_a": 0.2, "compliance_v": 12.0, "settle_s": 0.0},
+                },
+                outputs=["record", "set_I_A", "meas_V", "meas_I_A", "trip"],
+            )
+        )
+        g.add_node(FlowNode(id="plot_v", kind="plot", title="V", x=200, y=0, config={"mode": "2d", "x_key": "elapsed_s", "y_key": "meas_V"}, inputs=["in"]))
+        g.add_edge("k2400", "meas_V", "plot_v", "in")
+
+        seen: list[dict] = []
+        out_events: list[tuple[str, bool]] = []
+        evt = threading.Event()
+        result_box: dict = {}
+
+        eng = FlowEngine(g, plot_callback=lambda _nid, rec: seen.append(rec))
+        ex = WorkflowExecutor(
+            g,
+            eng,
+            dreg,
+            mreg,
+            store,
+            limits,
+            self.home / "bench.yaml",
+            log=lambda _m: None,
+            output_callback=lambda drv, on: out_events.append((drv, on)),
+        )
+
+        def _wait_for(pred, timeout=3.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if pred():
+                    return True
+                time.sleep(0.01)
+            return False
+
+        def _run():
+            try:
+                result_box["res"] = ex.execute(sim=True, abort_event=evt, keep_alive_poll_s=0.02)
+            except BaseException as e:  # noqa: BLE001
+                result_box["err"] = e
+
+        th = threading.Thread(target=_run, daemon=True)
+        th.start()
+        try:
+            self.assertTrue(_wait_for(lambda: any(r.get("meas_V", 0.0) > 0 for r in seen)))
+            seen.clear()
+            ex.set_device_output("keithley2400", False)
+            self.assertTrue(_wait_for(lambda: any(r.get("meas_V") == 0.0 for r in seen)))
+            seen.clear()
+            ex.set_device_output("keithley2400", True)
+            self.assertTrue(_wait_for(lambda: any(r.get("meas_V", 0.0) > 0 for r in seen)))
+        finally:
+            evt.set()
+            th.join(timeout=5.0)
+
+        self.assertNotIn("err", result_box)
+        _rid, _summary, status = result_box["res"]
+        self.assertEqual(status, "aborted")
+        self.assertEqual(out_events[-1], ("keithley2400", False))
 
 
 if __name__ == "__main__":

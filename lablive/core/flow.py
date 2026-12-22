@@ -1092,6 +1092,9 @@ class PresetLibrary:
         return graph.save_json(Path(presets_dir) / f"{safe}.json")
 
 
+OUTPUT_CAPABLE_DRIVERS: set[str] = {"keithley2400", "agilent81110a"}
+
+
 class WorkflowExecutor:
     """그룹 순서/반복 + step_order 병렬 배치 + Hold 출력 유지 + 종료 시 일괄 safe_off()."""
 
@@ -1106,6 +1109,7 @@ class WorkflowExecutor:
         bench_path: str | os.PathLike[str],
         log: Callable[[str], None] = print,
         status_callback: Callable[[str, str], None] | None = None,
+        output_callback: Callable[[str, bool], None] | None = None,
     ):
         self.graph = graph
         self.engine = engine
@@ -1116,10 +1120,44 @@ class WorkflowExecutor:
         self.bench_path = bench_path
         self.log = log
         self.status_callback = status_callback
+        self.output_callback = output_callback
+        self._dev_lock = threading.Lock()
+        self._active_devices: dict[str, Any] = {}
+        self._output_state: dict[str, bool] = {}
+        self._hold_nodes: dict[str, tuple[str, dict[str, Any]]] = {}
 
     def _set_status(self, node_id: str, text: str) -> None:
         if self.status_callback is not None:
             self.status_callback(node_id, text)
+
+    def _notify_output(self, driver_name: str, is_on: bool) -> None:
+        if self.output_callback is not None:
+            self.output_callback(driver_name, is_on)
+
+    def set_device_output(self, driver_name: str, on: bool) -> bool:
+        """실행 중인 장비의 출력을 수동으로 ON/OFF 토글한다."""
+        with self._dev_lock:
+            dev = self._active_devices.get(driver_name)
+            hold_nids = [nid for nid, (dname, _m) in self._hold_nodes.items() if dname == driver_name]
+        if dev is None:
+            return False
+        if on:
+            dev.output(True)
+            with self._dev_lock:
+                self._output_state[driver_name] = True
+            self.log(f"  [토글 ON] {driver_name}")
+            self._notify_output(driver_name, True)
+            for nid in hold_nids:
+                self._set_status(nid, "출력 ON (수동 토글)")
+            return True
+        dev.safe_off(reason="user_toggle_off")
+        with self._dev_lock:
+            self._output_state[driver_name] = False
+        self.log(f"  [토글 OFF] {driver_name}")
+        self._notify_output(driver_name, False)
+        for nid in hold_nids:
+            self._set_status(nid, "출력 OFF (수동 토글)")
+        return False
 
     def execute(
         self,
@@ -1128,6 +1166,7 @@ class WorkflowExecutor:
         abort_event: threading.Event | None = None,
         operator: str = "",
         recipe_registry: Any = None,
+        keep_alive_poll_s: float | None = None,
     ) -> tuple[str, dict[str, Any], str]:
         from .bench import resolve_devices
         from .bus import BusManager
@@ -1190,6 +1229,10 @@ class WorkflowExecutor:
                 mode="auto",
                 sim=sim,
             )
+            with self._dev_lock:
+                self._active_devices = dict(devices)
+                self._output_state = {k: False for k in devices}
+                self._hold_nodes.clear()
             inst_meta = {
                 k: {"driver": d.spec.name, "model": d.spec.model, "address": d.address}
                 for k, d in devices.items()
@@ -1241,6 +1284,10 @@ class WorkflowExecutor:
                                     summary["nodes_run"] += 1
                                     if res.get("hold"):
                                         summary["hold_active"].append(n.id)
+                                        with self._dev_lock:
+                                            self._output_state[drv_name] = True
+                                            self._hold_nodes[n.id] = (drv_name, dict(res))
+                                        self._notify_output(drv_name, True)
                                     # 결과가 rows를 포함하면 DB에 기록
                                     if isinstance(res.get("rows"), list) and res["rows"]:
                                         r0 = res["rows"][0]
@@ -1292,6 +1339,37 @@ class WorkflowExecutor:
                                 raise RuntimeError("실행 중단 요청됨")
                             evt.wait(timeout=min(0.05, end - time.monotonic()))
 
+            if keep_alive_poll_s is not None and keep_alive_poll_s > 0 and self._hold_nodes and not evt.is_set():
+                poll_dt = max(0.01, float(keep_alive_poll_s))
+                self.log("[수동 유지] 중단(■) 전까지 실시간 모니터링 및 출력 토글 활성")
+                while not evt.is_set():
+                    if evt.wait(timeout=poll_dt):
+                        break
+                    with self._dev_lock:
+                        hold_items = list(self._hold_nodes.items())
+                    for nid, (drv_name, meta) in hold_items:
+                        if evt.is_set():
+                            break
+                        with self._dev_lock:
+                            dev = self._active_devices.get(drv_name)
+                            is_on = self._output_state.get(drv_name, False)
+                        if drv_name == "keithley2400" and dev is not None:
+                            base_set = {}
+                            if "set_V" in meta:
+                                base_set["set_V"] = meta["set_V"]
+                            if "set_I_A" in meta:
+                                base_set["set_I_A"] = meta["set_I_A"]
+                            if is_on:
+                                mv, mi = dev.read()
+                                trip = dev.tripped()
+                                rec = {**base_set, "meas_V": mv, "meas_I_A": mi, "trip": int(trip), "out_on": 1}
+                                self.engine.push_source(nid, rec)
+                                self._set_status(nid, f"ON {mv:.3f} V / {mi*1e3:.2f} mA" + (" [TRIP]" if trip else ""))
+                            else:
+                                rec = {**base_set, "meas_V": 0.0, "meas_I_A": 0.0, "trip": 0, "out_on": 0}
+                                self.engine.push_source(nid, rec)
+                                self._set_status(nid, "OFF (수동 토글)")
+
             status = "aborted" if evt.is_set() else "completed"
             return run_id, summary, status
         except Exception as e:
@@ -1308,6 +1386,12 @@ class WorkflowExecutor:
                         self.log(f"!! [{alias}] safe_off() 확인 실패 !!")
                 except Exception as e:  # noqa: BLE001
                     self.log(f"!! [{alias}] safe_off() 오류: {e} !!")
+            with self._dev_lock:
+                self._active_devices.clear()
+                self._output_state.clear()
+                self._hold_nodes.clear()
+            for alias in devices:
+                self._notify_output(alias, False)
             for nid in summary.get("hold_active", []):
                 self._set_status(nid, "OFF (safe_off)")
             for d in devices.values():

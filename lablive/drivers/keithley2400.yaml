@@ -25,8 +25,8 @@ limits_defaults:
     hard: 21.0
     unit: V
   power_W:
-    warn: 1.5
-    hard: 5.0
+    warn: 21.0
+    hard: 22.0
     unit: W
 commands:
   idn: "*IDN?"

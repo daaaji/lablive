@@ -1,6 +1,11 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-22
+- **Studio 장비 출력 ON/OFF 토글 스위치 · 수동 유지 폴링 · 2400 전력 기본 상한 상향**:
+  - `lablive/drivers/keithley2400.yaml`: `power_W` 기본 상한을 `warn: 1.5 / hard: 5.0` → `warn: 21.0 / hard: 22.0`으로 상향 (실장비 정격 기준, 기존 `limits.json`은 `lablive limits set`으로 별도 갱신)
+  - `lablive/core/flow.py`: `OUTPUT_CAPABLE_DRIVERS`, `WorkflowExecutor.set_device_output()`, `output_callback`, `keep_alive_poll_s` 추가 (Hold 노드 실행 후 중단 전까지 실시간 모니터링 및 수동 출력 ON/OFF 토글 지원)
+  - `lablive/core/studio.py`: 상단 툴바·인스펙터 동기화 출력 토글 스위치(`keithley2400`, `agilent81110a`), `수동 유지` 체크박스, 경고 기준 초과 시 숙지 확인 팝업(`QMessageBox`) 및 우클릭/중간 버튼 드래그 패닝 추가
+  - `tests/test_studio_and_lcr.py`: `power_W` 기본 상한, `keep_alive_poll_s` + 실시간 ON/OFF 토글, 토글 UI·패닝 스모크 테스트 추가 (총 28개 테스트 통과)
 - **Studio 경과 시간(`elapsed_s`, `step_elapsed_s`) 자동 주입 및 연결 포트 기준 축 필터링**:
   - `lablive/core/flow.py`: `FlowGraph.incoming()`, `available_input_keys()` 추가(스칼라 포트는 연결된 포트만, `record`는 상류 출력·Math 출력 포함 + `elapsed_s`/`step_elapsed_s`), `FlowEngine.start_run_clock()`/`mark_node_start()` 및 목적지별 그룹 팬아웃(스칼라 포트 연결 시 해당 키 + 경과 시간만 전달, 다중 스칼라 연결은 단일 레코드로 병합), `WorkflowExecutor` 연동
   - `lablive/core/studio.py`: 플롯 노드 인스펙터 `X축`/`Y축` 드롭다운을 실제 연결된 입력 키(+ `elapsed_s`, `step_elapsed_s`)로 필터링, 스칼라 포트 연결 시 `x_key=elapsed_s`/`y_key=<연결포트>` 자동 지정, 연결 해제 시 인스펙터 즉시 갱신

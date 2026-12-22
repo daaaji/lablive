@@ -65,6 +65,7 @@ from .flow import (
     FlowGraph,
     FlowGroup,
     FlowNode,
+    OUTPUT_CAPABLE_DRIVERS,
     PresetLibrary,
     WorkflowExecutor,
 )
@@ -546,8 +547,15 @@ class StudioWindow(QMainWindow):
         self._observed_keys: set[str] = set()
         self._plot_queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._status_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._output_queue: queue.Queue[tuple[str, bool]] = queue.Queue()
+        self._warn_queue: queue.Queue[str] = queue.Queue()
         self._log_queue: queue.Queue[str] = queue.Queue()
         self._abort_event: threading.Event | None = None
+        self._active_executor: WorkflowExecutor | None = None
+        self._driver_output_state: dict[str, bool] = {}
+        self._toolbar_toggles: dict[str, QPushButton] = {}
+        self._insp_toggle_btn: QPushButton | None = None
+        self._insp_toggle_drv: str | None = None
         self._running = False
         self._moving_group = False
 
@@ -584,6 +592,17 @@ class StudioWindow(QMainWindow):
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop_run)
         tb.addWidget(self.btn_stop)
+
+        self.chk_keep_alive = QCheckBox("수동 유지")
+        self.chk_keep_alive.setToolTip("Hold 노드 실행 후 중단(■) 전까지 출력 유지 및 실시간 모니터링/토글 허용")
+        tb.addWidget(self.chk_keep_alive)
+
+        tb.addSeparator()
+        self._toggle_wrap = QWidget()
+        self._toggle_lay = QHBoxLayout(self._toggle_wrap)
+        self._toggle_lay.setContentsMargins(2, 0, 2, 0)
+        self._toggle_lay.setSpacing(4)
+        tb.addWidget(self._toggle_wrap)
 
         tb.addSeparator()
         b_save = QPushButton("그래프 저장")
@@ -848,7 +867,68 @@ class StudioWindow(QMainWindow):
         for edge in list(self.graph.edges):
             self._add_edge_item(edge)
 
+        self._rebuild_output_toggles()
         self._rebuild_plot_widgets()
+
+    def _toggle_btn_style(self, is_on: bool) -> str:
+        if is_on:
+            return "background-color:#16a34a;color:#ffffff;font-weight:bold;border:1px solid #15803d;padding:3px 10px;"
+        return "background-color:#ffffff;color:#111111;border:1px solid #111111;padding:3px 10px;"
+
+    def _rebuild_output_toggles(self) -> None:
+        while self._toggle_lay.count():
+            ch = self._toggle_lay.takeAt(0)
+            if ch.widget():
+                ch.widget().deleteLater()
+        self._toolbar_toggles.clear()
+        seen: list[str] = []
+        for n in self.graph.nodes.values():
+            if n.kind == "instrument":
+                drv = str(n.config.get("driver") or "")
+                if drv in OUTPUT_CAPABLE_DRIVERS and drv not in seen:
+                    seen.append(drv)
+        for drv in seen:
+            is_on = bool(self._driver_output_state.get(drv, False))
+            btn = QPushButton(f"{DRIVER_LABELS.get(drv, drv)} 출력: {'ON' if is_on else 'OFF'}")
+            btn.setCheckable(True)
+            btn.setChecked(is_on)
+            btn.setEnabled(self._running)
+            btn.setStyleSheet(self._toggle_btn_style(is_on))
+            btn.toggled.connect(lambda checked, d=drv: self.toggle_driver_output(d, checked))
+            self._toggle_lay.addWidget(btn)
+            self._toolbar_toggles[drv] = btn
+
+    def _sync_toggle_ui(self, driver_name: str, is_on: bool) -> None:
+        lbl = f"{DRIVER_LABELS.get(driver_name, driver_name)} 출력: {'ON' if is_on else 'OFF'}"
+        style = self._toggle_btn_style(is_on)
+        tb_btn = self._toolbar_toggles.get(driver_name)
+        if tb_btn is not None:
+            tb_btn.blockSignals(True)
+            tb_btn.setChecked(is_on)
+            tb_btn.setText(lbl)
+            tb_btn.setStyleSheet(style)
+            tb_btn.blockSignals(False)
+        if self._insp_toggle_btn is not None and self._insp_toggle_drv == driver_name:
+            self._insp_toggle_btn.blockSignals(True)
+            self._insp_toggle_btn.setChecked(is_on)
+            self._insp_toggle_btn.setText(f"출력: {'ON' if is_on else 'OFF'}")
+            self._insp_toggle_btn.setStyleSheet(style)
+            self._insp_toggle_btn.blockSignals(False)
+
+    def toggle_driver_output(self, driver_name: str, turn_on: bool) -> None:
+        ex = self._active_executor
+        if ex is None:
+            self._sync_toggle_ui(driver_name, False)
+            return
+
+        def _do() -> None:
+            try:
+                ex.set_device_output(driver_name, turn_on)
+            except Exception as e:  # noqa: BLE001
+                self._log_queue.put(f"[토글 오류:{driver_name}] {e}")
+                self._output_queue.put((driver_name, not turn_on))
+
+        threading.Thread(target=_do, daemon=True).start()
 
     def _add_edge_item(self, edge: FlowEdge) -> None:
         src_ni = self._node_items.get(edge.src_node)
@@ -918,6 +998,8 @@ class StudioWindow(QMainWindow):
         return base + ["elapsed_s", "step_elapsed_s"]
 
     def _clear_inspector(self) -> None:
+        self._insp_toggle_btn = None
+        self._insp_toggle_drv = None
         while self.insp_layout.count():
             ch = self.insp_layout.takeAt(0)
             if ch.widget():
@@ -1045,6 +1127,18 @@ class StudioWindow(QMainWindow):
             b_apply = QPushButton("노드 설정 적용")
             b_apply.clicked.connect(_apply_inst)
             fl.addRow(b_apply)
+
+            if node.kind == "instrument" and drv in OUTPUT_CAPABLE_DRIVERS:
+                is_on = bool(self._driver_output_state.get(drv, False))
+                tbtn = QPushButton(f"출력: {'ON' if is_on else 'OFF'}")
+                tbtn.setCheckable(True)
+                tbtn.setChecked(is_on)
+                tbtn.setEnabled(self._running)
+                tbtn.setStyleSheet(self._toggle_btn_style(is_on))
+                tbtn.toggled.connect(lambda checked, d=drv: self.toggle_driver_output(d, checked))
+                self._insp_toggle_btn = tbtn
+                self._insp_toggle_drv = drv
+                fl.addRow("출력 토글:", tbtn)
 
         elif node.kind == "math":
             expr_ed = QPlainTextEdit(str(node.config.get("expr") or "y = x"))
@@ -1237,16 +1331,45 @@ class StudioWindow(QMainWindow):
 
         while True:
             try:
+                drv_name, is_on = self._output_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._driver_output_state[drv_name] = is_on
+            self._sync_toggle_ui(drv_name, is_on)
+
+        while True:
+            try:
                 line = self._log_queue.get_nowait()
             except queue.Empty:
                 break
             if line == "__RUN_DONE__":
                 self._running = False
                 self._abort_event = None
+                self._active_executor = None
                 self.btn_run.setEnabled(True)
                 self.btn_stop.setEnabled(False)
+                for drv_k, btn in self._toolbar_toggles.items():
+                    self._driver_output_state[drv_k] = False
+                    self._sync_toggle_ui(drv_k, False)
+                    btn.setEnabled(False)
+                if self._insp_toggle_btn is not None:
+                    self._insp_toggle_btn.setEnabled(False)
             else:
                 self.log_box.appendPlainText(line)
+
+        while True:
+            try:
+                wmsg = self._warn_queue.get_nowait()
+            except queue.Empty:
+                break
+            ans = QMessageBox.question(
+                self,
+                "경고 기준 초과 — 숙지 확인",
+                wmsg + "\n\n내용을 숙지했으며 실행을 계속하시겠습니까?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self.start_run(ack_warnings=True)
 
     def start_run(self, ack_warnings: bool = False) -> None:
         if self._running:
@@ -1260,6 +1383,13 @@ class StudioWindow(QMainWindow):
         self._running = True
         self.btn_run.setEnabled(False)
         self.btn_stop.setEnabled(True)
+        for drv_k, btn in self._toolbar_toggles.items():
+            self._driver_output_state[drv_k] = False
+            self._sync_toggle_ui(drv_k, False)
+            btn.setEnabled(True)
+        if self._insp_toggle_btn is not None:
+            self._insp_toggle_btn.setEnabled(True)
+        keep_alive_s = 0.2 if self.chk_keep_alive.isChecked() else None
         self.log_box.appendPlainText(f"=== Studio 실행 시작: {self.graph.name} (sim={self.sim}) ===")
 
         def _worker() -> None:
@@ -1273,22 +1403,27 @@ class StudioWindow(QMainWindow):
                 bench_path=self.bench_path,
                 log=lambda m: self._log_queue.put(str(m)),
                 status_callback=lambda nid, txt: self._status_queue.put((nid, txt)),
+                output_callback=lambda drv, on: self._output_queue.put((drv, on)),
             )
+            self._active_executor = ex
             try:
                 rid, summary, status = ex.execute(
                     sim=self.sim,
                     ack_warnings=ack_warnings,
                     abort_event=self._abort_event,
                     recipe_registry=self.rec_reg,
+                    keep_alive_poll_s=keep_alive_s,
                 )
                 self._log_queue.put(f"[{status.upper()}] {rid} -> {summary}")
             except HardLimitError as e:
                 self._log_queue.put(f"[BLOCKED] {e}")
             except WarningAckRequiredError as e:
                 self._log_queue.put(f"[경고 확인 필요] {e}")
+                self._warn_queue.put(str(e))
             except Exception as e:  # noqa: BLE001
                 self._log_queue.put(f"[FAILED] {type(e).__name__}: {e}")
             finally:
+                self._active_executor = None
                 self._log_queue.put("__RUN_DONE__")
 
         threading.Thread(target=_worker, daemon=True).start()
