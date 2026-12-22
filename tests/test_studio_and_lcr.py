@@ -408,6 +408,89 @@ class TestFlowAndStudio(unittest.TestCase):
         freqs = [r["freq_Hz"] for r in eng.sink_buffers["sink_origin"]]
         self.assertEqual(freqs, [50.0, 75.0, 100.0, 300.0, 500.0])
 
+    def test_elapsed_timing_and_port_scoped_fan_out(self):
+        import time
+
+        from lablive.core.flow import FlowNode
+
+        g = FlowGraph("timing_and_ports")
+        g.add_node(FlowNode("k2400", "instrument", "Keithley 2400", 0, 0, outputs=["record", "set_I_A", "meas_V", "meas_I_A", "trip"]))
+        g.add_node(FlowNode("plot_v", "plot", "Vsrc", 200, 0, config={"mode": "2d", "x_key": "elapsed_s", "y_key": "meas_V"}, inputs=["in"]))
+        g.add_node(FlowNode("plot_i", "plot", "Isrc", 200, 100, config={"mode": "2d", "x_key": "elapsed_s", "y_key": "meas_I_A"}, inputs=["in"]))
+        g.add_node(FlowNode("plot_dual", "plot", "Dual", 200, 200, config={"mode": "2d", "x_key": "freq_Hz", "y_key": "Cp"}, inputs=["in"]))
+        g.add_node(FlowNode("lcr", "instrument", "Hioki 3532-50", 0, 200, outputs=["record", "freq_Hz", "Z", "Cp", "D"]))
+        g.add_node(FlowNode("math_z", "math", "Math", 120, 300, config={"expr": "ReZ = Z"}, inputs=["in"], outputs=["record", "ReZ"]))
+        g.add_node(FlowNode("plot_m", "plot", "AfterMath", 280, 300, config={"mode": "2d", "x_key": "freq_Hz", "y_key": "ReZ"}, inputs=["in"]))
+
+        g.add_edge("k2400", "meas_V", "plot_v", "in")
+        g.add_edge("k2400", "meas_I_A", "plot_i", "in")
+        g.add_edge("lcr", "freq_Hz", "plot_dual", "in")
+        g.add_edge("lcr", "Cp", "plot_dual", "in")
+        g.add_edge("lcr", "record", "math_z", "in")
+        g.add_edge("math_z", "record", "plot_m", "in")
+
+        self.assertEqual(g.available_input_keys("plot_v"), ["meas_V", "elapsed_s", "step_elapsed_s"])
+        self.assertEqual(g.available_input_keys("plot_i"), ["meas_I_A", "elapsed_s", "step_elapsed_s"])
+        self.assertEqual(g.available_input_keys("plot_dual"), ["freq_Hz", "Cp", "elapsed_s", "step_elapsed_s"])
+        self.assertEqual(
+            g.available_input_keys("plot_m"),
+            ["freq_Hz", "Z", "Cp", "D", "ReZ", "elapsed_s", "step_elapsed_s"],
+        )
+
+        received: dict[str, list[dict]] = {}
+        eng = FlowEngine(g, plot_callback=lambda nid, d: received.setdefault(nid, []).append(d))
+        eng.start_run_clock()
+        time.sleep(0.02)
+        eng.mark_node_start("k2400")
+        eng.push_source("k2400", {"set_I_A": 0.2, "meas_V": 6.2, "meas_I_A": 0.2, "trip": 0})
+        time.sleep(0.02)
+        eng.mark_node_start("k2400")
+        eng.push_source("k2400", {"set_I_A": 0.2, "meas_V": 6.3, "meas_I_A": 0.2, "trip": 0})
+
+        pv_first, pv_second = received["plot_v"][0], received["plot_v"][1]
+        self.assertEqual(pv_first["meas_V"], 6.2)
+        self.assertIn("elapsed_s", pv_first)
+        self.assertIn("step_elapsed_s", pv_first)
+        self.assertNotIn("meas_I_A", pv_first)
+        self.assertNotIn("trip", pv_first)
+        # mark_node_start resets step_elapsed_s while elapsed_s keeps increasing
+        self.assertGreater(pv_second["elapsed_s"], pv_first["elapsed_s"])
+        self.assertLess(pv_second["step_elapsed_s"], pv_first["elapsed_s"])
+
+        # Dual scalar wiring delivers both keys in a single record
+        eng.push_source("lcr", {"freq_Hz": 1000.0, "Z": 500.0, "Cp": 4.7e-9, "D": 0.02})
+        self.assertEqual(len(received["plot_dual"]), 1)
+        pd_rec = received["plot_dual"][0]
+        self.assertEqual(pd_rec["freq_Hz"], 1000.0)
+        self.assertEqual(pd_rec["Cp"], 4.7e-9)
+        self.assertNotIn("Z", pd_rec)
+        self.assertNotIn("D", pd_rec)
+
+    def test_studio_connect_ports_filters_axis_keys(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+            from lablive.core.flow import FlowNode
+            from lablive.core.studio import StudioWindow
+        except ImportError as e:
+            self.skipTest(f"PySide6/pyqtgraph 없음: {e}")
+
+        app = QApplication.instance() or QApplication([])
+        win = StudioWindow(home=str(self.home), sim=True)
+        try:
+            g = FlowGraph("studio_port_filter")
+            g.add_node(FlowNode("k2400", "instrument", "Keithley 2400", 40, 40, outputs=["record", "set_I_A", "meas_V", "meas_I_A", "trip"]))
+            g.add_node(FlowNode("plot_v", "plot", "Vsrc", 340, 40, config={"mode": "2d", "x_key": "freq_Hz", "y_key": "Z"}, inputs=["in"]))
+            win.load_graph(g)
+            win._on_node_selected("plot_v")
+            win.connect_ports("k2400", "meas_V", "plot_v", "in")
+            self.assertEqual(g.nodes["plot_v"].config["x_key"], "elapsed_s")
+            self.assertEqual(g.nodes["plot_v"].config["y_key"], "meas_V")
+            self.assertEqual(win._available_keys("plot_v"), ["meas_V", "elapsed_s", "step_elapsed_s"])
+            app.processEvents()
+        finally:
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

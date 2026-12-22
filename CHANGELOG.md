@@ -1,6 +1,10 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-22
+- **Studio 경과 시간(`elapsed_s`, `step_elapsed_s`) 자동 주입 및 연결 포트 기준 축 필터링**:
+  - `lablive/core/flow.py`: `FlowGraph.incoming()`, `available_input_keys()` 추가(스칼라 포트는 연결된 포트만, `record`는 상류 출력·Math 출력 포함 + `elapsed_s`/`step_elapsed_s`), `FlowEngine.start_run_clock()`/`mark_node_start()` 및 목적지별 그룹 팬아웃(스칼라 포트 연결 시 해당 키 + 경과 시간만 전달, 다중 스칼라 연결은 단일 레코드로 병합), `WorkflowExecutor` 연동
+  - `lablive/core/studio.py`: 플롯 노드 인스펙터 `X축`/`Y축` 드롭다운을 실제 연결된 입력 키(+ `elapsed_s`, `step_elapsed_s`)로 필터링, 스칼라 포트 연결 시 `x_key=elapsed_s`/`y_key=<연결포트>` 자동 지정, 연결 해제 시 인스펙터 즉시 갱신
+  - `tests/test_studio_and_lcr.py`: 경과 시간 리셋, 스칼라/다중/Math 포트 필터링, `StudioWindow.connect_ports` 축 자동 지정·필터링 테스트 추가 (총 27개 테스트 통과)
 - **Hioki 3532-50 C-f 스윕 옵션 확장 (`step_hz`, `freq_segments`, `level_mode`, `dc_bias_v`)**:
   - `lablive/core/modes.py`: `_SEG_STEP_RE` 과학적 표기법(`1e3->5e3:2e3` 등) 지원, `build_freq_sweep()`(구간별 step → 선형 `step_hz` → `points`/`log_scale` 우선순위 + 42 Hz~5 MHz 검증), `validate_3532_level()`(9518-01 매뉴얼 p.70–72 기준 `V`/`CV`/`CC` 대역별 상한 검증) 추가 및 `Hioki3532CfSweepMode` 반영
   - `lablive/recipes/cf_sweep.py`: `step_hz`, `freq_segments`, `level_mode`(`V`/`CV`/`CC`), `level_i` 추가 및 선택적 고정 DC 바이어스(`optional_roles={"smu": "source_meter"}`, `dc_bias_v`, `dc_ilim_a`, `dc_settle_s`, 완료/오류 시 `smu.safe_off()`, 결과/스트림 `dc_bias_V` 포함)

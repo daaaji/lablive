@@ -269,6 +269,44 @@ class FlowGraph:
     def outgoing(self, node_id: str) -> list[FlowEdge]:
         return [e for e in self.edges if e.src_node == node_id]
 
+    def incoming(self, node_id: str) -> list[FlowEdge]:
+        return [e for e in self.edges if e.dst_node == node_id]
+
+    def available_input_keys(self, node_id: str, _visited: set[str] | None = None) -> list[str]:
+        """노드로 실제로 연결된 입력 포트에서 받을 수 있는 키 목록 반환 (+ elapsed_s, step_elapsed_s)."""
+        visited = set() if _visited is None else _visited
+        if node_id in visited:
+            return []
+        visited.add(node_id)
+
+        edges = self.incoming(node_id)
+        if not edges:
+            return []
+
+        keys: list[str] = []
+
+        def _add(k: str) -> None:
+            if k and k != "record" and k not in keys:
+                keys.append(k)
+
+        for edge in edges:
+            if edge.src_port != "record":
+                _add(edge.src_port)
+            else:
+                src = self.nodes.get(edge.src_node)
+                if src is not None:
+                    if src.kind == "math":
+                        for uk in self.available_input_keys(src.id, visited):
+                            if uk not in ("elapsed_s", "step_elapsed_s"):
+                                _add(uk)
+                    for o in src.outputs:
+                        _add(o)
+
+        for tk in ("elapsed_s", "step_elapsed_s"):
+            if tk not in keys:
+                keys.append(tk)
+        return keys
+
     def execution_plan(self) -> list[tuple[FlowGroup | None, list[list[FlowNode]]]]:
         """실행 가능한(muted=False) 그룹별 step_order 병렬 배치 계획 반환."""
         runnable_kinds = {"instrument", "control", "source"}
@@ -348,31 +386,62 @@ class FlowEngine:
         self.error_callback = error_callback
         self.sink_buffers: dict[str, list[dict[str, Any]]] = {}
         self._ma_windows: dict[tuple[str, str], deque[float]] = {}
+        self._run_t0: float | None = None
+        self._node_t0: dict[str, float] = {}
+
+    def start_run_clock(self) -> None:
+        self._run_t0 = time.monotonic()
+        self._node_t0.clear()
+
+    def mark_node_start(self, node_id: str) -> None:
+        self._node_t0[node_id] = time.monotonic()
 
     def clear_buffers(self) -> None:
         self.sink_buffers.clear()
         self._ma_windows.clear()
+        self._run_t0 = None
+        self._node_t0.clear()
 
     def push_source(self, source_node_id: str, payload: dict[str, Any]) -> None:
         if source_node_id not in self.graph.nodes:
             return
-        self._fan_out(source_node_id, dict(payload), depth=0)
+        now = time.monotonic()
+        if self._run_t0 is None:
+            self._run_t0 = now
+        if source_node_id not in self._node_t0:
+            self._node_t0[source_node_id] = now
+        data = dict(payload)
+        data.setdefault("elapsed_s", round(now - self._run_t0, 6))
+        data.setdefault("step_elapsed_s", round(now - self._node_t0[source_node_id], 6))
+        self._fan_out(source_node_id, data, depth=0)
 
     def _fan_out(self, node_id: str, data: dict[str, Any], depth: int) -> None:
         if depth > 16:
             return
+        by_dst: dict[str, list[FlowEdge]] = {}
         for edge in self.graph.outgoing(node_id):
-            dst = self.graph.nodes.get(edge.dst_node)
+            by_dst.setdefault(edge.dst_node, []).append(edge)
+
+        for dst_id, edges_to_dst in by_dst.items():
+            dst = self.graph.nodes.get(dst_id)
             if dst is None:
                 continue
-            if edge.src_port == "record":
+            if any(e.src_port == "record" for e in edges_to_dst):
                 forwarded = dict(data)
             else:
-                if edge.src_port not in data:
+                ports: list[str] = []
+                for e in edges_to_dst:
+                    if e.src_port in data and e.src_port not in ports:
+                        ports.append(e.src_port)
+                if not ports:
                     continue
-                forwarded = dict(data)
-                forwarded["_port_value"] = data[edge.src_port]
-                forwarded["_port_name"] = edge.src_port
+                forwarded = {p: data[p] for p in ports}
+                for tk in ("elapsed_s", "step_elapsed_s", "_conditions"):
+                    if tk in data:
+                        forwarded[tk] = data[tk]
+                if len(ports) == 1:
+                    forwarded["_port_value"] = data[ports[0]]
+                    forwarded["_port_name"] = ports[0]
             self._process_node(dst, forwarded, depth + 1)
 
     def _process_node(self, node: FlowNode, data: dict[str, Any], depth: int) -> None:
@@ -1136,6 +1205,7 @@ class WorkflowExecutor:
             run_created = True
 
             # 3) 그룹 순서 × 반복 → step_order 배치(같은 번호 병렬)
+            self.engine.start_run_clock()
             for grp, batches in plan:
                 repeats = grp.repeat if grp is not None else 1
                 g_title = grp.title if grp is not None else "기본"
@@ -1150,6 +1220,7 @@ class WorkflowExecutor:
 
                         def _run_node(n: FlowNode) -> None:
                             try:
+                                self.engine.mark_node_start(n.id)
                                 if n.kind in ("instrument", "control"):
                                     drv_name = str(n.config.get("driver") or "control")
                                     mode_name = str(n.config.get("mode") or "")

@@ -877,13 +877,20 @@ class StudioWindow(QMainWindow):
         self._selected_group_id = None
         self._rebuild_inspector(node_id)
 
-    def _available_keys(self) -> list[str]:
+    def _available_keys(self, node_id: str | None = None) -> list[str]:
+        if node_id is not None:
+            connected = self.graph.available_input_keys(node_id)
+            if connected:
+                return connected
         keys = set(self._observed_keys)
         for n in self.graph.nodes.values():
             for o in n.outputs:
                 if o != "record":
                     keys.add(o)
-        return sorted(keys) or ["freq_Hz", "Z", "Cp", "set_V", "meas_V", "meas_I_A", "P_W"]
+        base = sorted(k for k in keys if k not in ("elapsed_s", "step_elapsed_s"))
+        if not base:
+            base = ["freq_Hz", "Z", "Cp", "set_V", "meas_V", "meas_I_A", "P_W"]
+        return base + ["elapsed_s", "step_elapsed_s"]
 
     def _clear_inspector(self) -> None:
         while self.insp_layout.count():
@@ -1045,7 +1052,7 @@ class StudioWindow(QMainWindow):
             fl.addRow(b_apply)
 
         elif node.kind == "plot":
-            keys = self._available_keys()
+            keys = self._available_keys(node.id)
             mcb = QComboBox()
             mcb.addItems(["2d", "waveform", "numeric"])
             mcb.setCurrentText(str(node.config.get("mode") or "2d"))
@@ -1146,6 +1153,17 @@ class StudioWindow(QMainWindow):
     def connect_ports(self, src_id: str, src_port: str, dst_id: str, dst_port: str) -> None:
         edge = self.graph.add_edge(src_id, src_port, dst_id, dst_port)
         self._add_edge_item(edge)
+        dst = self.graph.nodes.get(dst_id)
+        if dst is not None and dst.kind == "plot":
+            conn_keys = self.graph.available_input_keys(dst_id)
+            if src_port != "record":
+                if str(dst.config.get("y_key") or "") not in conn_keys:
+                    dst.config["y_key"] = src_port
+                if str(dst.config.get("x_key") or "") not in conn_keys:
+                    dst.config["x_key"] = "elapsed_s"
+            self._rebuild_plot_widgets()
+            if self._selected_node_id == dst_id:
+                self._rebuild_inspector(dst_id)
 
     def delete_selected(self) -> None:
         for item in list(self.canvas.scene_obj.selectedItems()):
@@ -1156,6 +1174,8 @@ class StudioWindow(QMainWindow):
             elif isinstance(item, GroupItem):
                 self.graph.remove_group(item.group.id)
         self.rebuild_scene()
+        if self._selected_node_id and self._selected_node_id in self.graph.nodes:
+            self._rebuild_inspector(self._selected_node_id)
 
     # ---- 실행 / 스트리밍 ----
     def _on_plot_data(self, node_id: str, rec: dict[str, Any]) -> None:
