@@ -1,6 +1,15 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-22
+- **범용 계측 플랫폼 3단계 프로토타입(Hioki 3532-50 GPIB + 노드형 `lablive studio`) 추가**:
+  - `pyproject.toml`: 선택 의존성 그룹 `studio = ["PySide6-Essentials>=6.7", "pyqtgraph>=0.13"]` 추가
+  - `lablive/core/driver.py` & `lablive/core/recipe.py`: `impedance_analyzer` 역할, `DriverSpec.outputs`, `Recipe.output_ports`, `ctx.emit()` / `emit_callback` 추가 (`smu_iv`, `tdr` 연동)
+  - `lablive/drivers/hioki3532.yaml` & `hioki3532.py`: 9518-01 GP-IB 매뉴얼 기준 Hioki 3532-50 드라이버 구현 (`MR0`/`MR1` 비트맵, 오버플로우→`NaN`, `*ESR?`, `*WAI`, `:DISP:MONI?`, `safe_off`)
+  - `lablive/core/bus.py` & `lablive/core/bench.py`: `SimBusTransport._h3532` (`R_s + (R_p || C_p)` 모델) 및 `SIM_DEVICES` `GPIB0::1::INSTR` 추가
+  - `lablive/recipes/lcr_check.py` & `cf_sweep.py`: 읽기 전용 연결 점검 및 C-f 주파수 스윕(42 Hz ~ 5 MHz, 1 MHz 초과 1.0 V 제한)
+  - `lablive/core/flow.py`: 순수 Python 데이터플로우 엔진(`FlowGraph`, `FlowEngine`, 안전 AST 수식 `eval_math_expr`/`eval_math_block`, Origin CSV/XLSX Sink, `default_cf_flow`/`default_iv_flow` 프리셋)
+  - `lablive/core/studio.py` & `lablive/cli/platform.py`: `lablive studio [--sim]` PySide6 + pyqtgraph 노드 에디터 + 30 ms 쓰로틀링 실시간 플롯 + 비상 OFF(`ESTOP`)
+  - `tests/test_studio_and_lcr.py`: 3532-50, `lcr_check`, `cf_sweep`, `FlowGraph`/`eval_math_expr`, `StudioWindow` 스모크 테스트 추가 (총 20개 테스트 통과)
 - **범용 계측 플랫폼 2단계(워크플로우 루프 · 벤치 레시피 · GUI 런처) 추가**:
   - `lablive/core/store.py`: 기존 `runs` 테이블 자동 마이그레이션(`parent_run_id`, `step_index`, `conditions_json`), `list_child_runs()`, `resolve_run_id("latest"|"-1"|...)` 추가
   - `lablive/core/export.py`: 부모 회차 내보내기 시 자식 회차 자동 포함(`include_children`), 조건 태그 기반 짧은 시트명(`dark_300K_iv` 등, 31자 제한 준수)

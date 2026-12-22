@@ -467,7 +467,7 @@ class Driver(BaseDriver):
 
         vals = iter([295.0, 299.2, 299.9, 300.0, 300.0])
         res = ctx.wait_until(
-            read_fn=lambda: next(vals),
+            read_fn=lambda: next(vals, 300.0),
             predicate=lambda v: abs(v - 300.0) <= 0.5,
             stable_for_s=0.05,
             timeout_s=2.0,

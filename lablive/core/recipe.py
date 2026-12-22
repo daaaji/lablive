@@ -70,6 +70,7 @@ class RunContext:
     summary: dict[str, Any] = field(default_factory=dict)
     abort_event: threading.Event = field(default_factory=threading.Event)
     prompt_callback: Callable[[str], bool] | None = None
+    emit_callback: Callable[[str, dict[str, Any]], None] | None = None
     conditions: dict[str, Any] = field(default_factory=dict)
     operator: str = ""
     note: str = ""
@@ -90,6 +91,14 @@ class RunContext:
         meta: dict[str, Any] | None = None,
     ) -> int:
         return self.store.add_waveform(self.run_id, name, x, y, x_label=x_label, y_label=y_label, meta=meta)
+
+    def emit(self, topic: str, data: dict[str, Any]) -> None:
+        """실시간 시각화/노드 파이프라인(Studio)으로 Row 또는 Frame 데이터를 전달."""
+        if self.emit_callback is not None:
+            payload = dict(data)
+            if self.conditions:
+                payload.setdefault("_conditions", dict(self.conditions))
+            self.emit_callback(topic, payload)
 
     def check_abort(self) -> None:
         if self.abort_event.is_set():
@@ -250,6 +259,7 @@ class RunContext:
             log=self.log,
             abort_event=self.abort_event,
             prompt_callback=self.prompt_callback,
+            emit_callback=self.emit_callback,
             conditions=merged_cond,
             operator=self.operator,
             note=self.note,
@@ -287,6 +297,7 @@ class Recipe:
     required_roles: dict[str, str] = {}
     optional_roles: dict[str, str] = {}
     params: list[Param] = []
+    output_ports: list[str] = []
 
     def resolve_params(self, raw_params: dict[str, Any] | None = None) -> dict[str, Any]:
         raw = raw_params or {}
@@ -357,6 +368,7 @@ class RecipeRegistry:
                     "required_roles": dict(getattr(cls, "required_roles", {})),
                     "optional_roles": dict(getattr(cls, "optional_roles", {})),
                     "params": list(getattr(cls, "params", [])),
+                    "output_ports": list(getattr(cls, "output_ports", [])),
                     "path": path,
                     "is_user": is_user,
                 }
@@ -401,6 +413,7 @@ class RecipeRunner:
         recipe_registry: RecipeRegistry | None = None,
         abort_event: threading.Event | None = None,
         prompt_callback: Callable[[str], bool] | None = None,
+        emit_callback: Callable[[str, dict[str, Any]], None] | None = None,
         conditions: dict[str, Any] | None = None,
         parent_run_id: str | None = None,
         step_index: int | None = None,
@@ -501,6 +514,7 @@ class RecipeRunner:
                 log=self.log,
                 abort_event=evt,
                 prompt_callback=prompt_callback,
+                emit_callback=emit_callback,
                 conditions=dict(conditions or {}),
                 operator=operator,
                 note=note,

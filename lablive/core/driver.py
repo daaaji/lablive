@@ -20,7 +20,7 @@ import yaml
 
 from .bus import BaseBusTransport, BusManager, Priority, SerialBusTransport, SimBusTransport, VisaBusTransport
 
-ROLES = ("source_meter", "optical_detector", "pulse_generator", "oscilloscope")
+ROLES = ("source_meter", "optical_detector", "pulse_generator", "oscilloscope", "impedance_analyzer")
 
 
 @dataclass
@@ -33,6 +33,7 @@ class DriverSpec:
     defaults: dict[str, Any] = field(default_factory=dict)
     commands: dict[str, str] = field(default_factory=dict)
     limits_defaults: dict[str, dict[str, Any]] = field(default_factory=dict)
+    outputs: list[str] = field(default_factory=list)
     hook_class: str = "Driver"
     source_path: str = ""
     hook_cls: type[BaseDriver] | None = None
@@ -188,6 +189,7 @@ class DriverRegistry:
             defaults=dict(raw.get("defaults") or {}),
             commands={str(k): str(v) for k, v in (raw.get("commands") or {}).items()},
             limits_defaults=dict(raw.get("limits_defaults") or {}),
+            outputs=[str(o) for o in (raw.get("outputs") or [])],
             hook_class=hook_name,
             source_path=str(yaml_path),
             hook_cls=hook_cls or BaseDriver,

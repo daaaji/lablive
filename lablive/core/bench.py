@@ -39,6 +39,13 @@ SIM_DEVICES = [
         "transport": "usb",
         "idn": "AGILENT TECHNOLOGIES,DSO6104A,MY44001915,06.16.0001",
     },
+    {
+        "alias": "lcr",
+        "driver": "hioki3532",
+        "address": "GPIB0::1::INSTR",
+        "transport": "gpib",
+        "idn": "HIOKI,3532,50,V01.01",
+    },
 ]
 
 

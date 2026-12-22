@@ -409,7 +409,16 @@ with LedSession(pm, k, 0.1, prof["compliance_V"], i_max=prof["i_max_A"], profile
 - **플랫폼 GUI 런처 (`lablive gui [--sim]`)**: 벤치 / 레시피 실행(파라미터 폼 자동 생성, 2단계 안전 배너·확인 체크, 실행/중단, 실시간 로그) / 데이터 탐색(부모→자식 회차 체크박스 트리, 미리보기, 선택 내보내기) / 상한·감사 로그(관리자 PIN·수정 모달) 4개 탭 + 상단 비상 OFF(`ESTOP`) 버튼.
 - **실장비 반영**: GPIB NPLC 0.1 실측(59.4 Hz) 결과를 반영해 `led-gui`의 `k_rate` 입력 상한을 `20` → `60 Hz`로 상향했습니다.
 
+### 3단계 프로토타입 (Hioki 3532-50 · 노드형 실시간 감시 `lablive studio`)
+- **Hioki 3532-50 LCR HiTESTER 드라이버 & 레시피 (`drivers/hioki3532.*`, `recipes/lcr_check.py`, `recipes/cf_sweep.py`)**: 첨부된 **9518-01 GP-IB 매뉴얼** 기준 구현 (`MR0`/`MR1` 비트맵, `*WAI` 동기화, `*TRG;:MEAS?` vs `:MEAS?`, 오버플로우→`NaN`, `*ESR?` 오류 확인, 1 MHz 초과 시 최대 1.0 V 제한).
+- **실시간 스트림 & 동적 출력 포트 (`core/driver.py`, `core/recipe.py`)**: `DriverSpec.outputs`, `Recipe.output_ports`, `ctx.emit(topic, row_or_frame)` 추가 (`smu_iv`, `tdr`, `lcr_check`, `cf_sweep` 연동).
+- **데이터플로우 노드 엔진 (`core/flow.py`)**: `Source → Math(안전 AST 수식·이동평균) → Plot(2D/Waveform/Numeric) → Sink(Origin용 CSV/XLSX)` 그래프 실행 및 JSON 저장/열기.
+- **PySide6 + pyqtgraph 워크벤치 (`lablive studio [--sim]`)**: 선택 의존성(`pip install PySide6-Essentials pyqtgraph`). 노드 드래그·베지어 와이어 연결·축 드롭다운 선택·Log 스케일·30 ms 쓰로틀링 고속 실시간 감시·Origin 내보내기·상단 `ESTOP`.
+
 ```powershell
+lablive studio --sim                                # PySide6/pyqtgraph 노드형 실시간 감시 스튜디오
+lablive run lcr_check --sim                         # Hioki 3532-50 읽기 전용 연결·상태 점검
+lablive run cf_sweep --sim -P points=25             # Hioki 3532-50 C-f 스윕 (42 Hz ~ 5 MHz)
 lablive gui --sim                                   # 범용 플랫폼 GUI 런처 실행
 lablive bench scan --sim --save                     # 전체 버스(GPIB/USB/RS-232) 스캔 및 bench.yaml 저장
 lablive drivers                                     # 로드된 드라이버 목록 (내장 + 사용자)

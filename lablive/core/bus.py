@@ -528,6 +528,19 @@ class SimBusTransport(BaseBusTransport):
             "trig_slope": "POS",
             "chan_imp": {1: "ONEM", 2: "ONEM"},
             "dual_dig": False,
+            "h_freq": 1000.0,
+            "h_lev_mode": "V",
+            "h_lev_v": 1.0,
+            "h_lev_cv": 1.0,
+            "h_lev_cc": 0.01,
+            "h_rang_auto": "ON",
+            "h_speed": "NORMAL",
+            "h_avg": "OFF",
+            "h_trig": "INT",
+            "h_trig_delay": 0.0,
+            "h_mr0": 5,
+            "h_mr1": 0,
+            "h_head": False,
         }
 
     def clear(self, priority: Priority = Priority.CONTROL) -> None:
@@ -660,6 +673,8 @@ class SimBusTransport(BaseBusTransport):
             return self._a81110(cmd)
         if self.kind == "agilent_dso6104a":
             return self._dso6104(cmd)
+        if self.kind == "hioki3532":
+            return self._h3532(cmd)
         if cmd == "*IDN?":
             return f"SIM,{self.kind.upper()},0000,1.0"
         return ""
@@ -893,3 +908,163 @@ class SimBusTransport(BaseBusTransport):
         elif c.endswith(":PROT?"):
             return "0"
         return ""
+
+    def _h3532(self, c: str) -> str:
+        st = self._state
+        # 복합 명령 (;*WAI, *TRG;:MEAS? 등) 처리
+        if c == "*IDN?":
+            return "HIOKI,3532,50,V01.01"
+        if c == "*ESR?" or c == ":ESR0?" or c == ":ESR1?":
+            return "0"
+        if c == "*WAI":
+            return ""
+        if ";" in c:
+            out = ""
+            for part in [p.strip() for p in c.split(";") if p.strip()]:
+                if part == "*TRG":
+                    continue
+                res = self._h3532(part)
+                if res:
+                    out = res
+            return out
+        up = c.upper()
+        if up.startswith(":HEAD "):
+            st["h_head"] = up.endswith("ON")
+            return ""
+        if up == ":HEAD?":
+            return "ON" if st["h_head"] else "OFF"
+        if up.startswith(":FREQ "):
+            m = _NUM_RE.search(c[6:])
+            if m:
+                st["h_freq"] = max(42.0, min(5e6, float(m.group())))
+            return ""
+        if up == ":FREQ?" or up == ":FREQUENCY?":
+            val = f"{st['h_freq']:.3E}"
+            return f":FREQUENCY {val}" if st["h_head"] else val
+        if up.startswith(":LEV:VOLT "):
+            m = _NUM_RE.search(c[10:])
+            if m:
+                st["h_lev_v"] = float(m.group())
+            return ""
+        if up == ":LEV:VOLT?":
+            val = f"{st['h_lev_v']:.3f}"
+            return f":LEVEL:VOLTAGE {val}" if st["h_head"] else val
+        if up.startswith(":LEV:CVOLT "):
+            m = _NUM_RE.search(c[11:])
+            if m:
+                st["h_lev_cv"] = float(m.group())
+            return ""
+        if up == ":LEV:CVOLT?":
+            val = f"{st['h_lev_cv']:.3f}"
+            return f":LEVEL:CVOLTAGE {val}" if st["h_head"] else val
+        if up.startswith(":LEV:CCURR "):
+            m = _NUM_RE.search(c[11:])
+            if m:
+                st["h_lev_cc"] = float(m.group())
+            return ""
+        if up == ":LEV:CCURR?":
+            val = f"{st['h_lev_cc']:.3E}"
+            return f":LEVEL:CCURRENT {val}" if st["h_head"] else val
+        if up.startswith(":LEV "):
+            st["h_lev_mode"] = up.split(None, 1)[1].strip()
+            return ""
+        if up == ":LEV?":
+            val = str(st["h_lev_mode"])
+            return f":LEVEL {val}" if st["h_head"] else val
+        if up.startswith(":RANG:AUTO "):
+            st["h_rang_auto"] = up.split(None, 1)[1].strip()
+            return ""
+        if up == ":RANG:AUTO?":
+            val = str(st["h_rang_auto"])
+            return f":RANGE:AUTO {val}" if st["h_head"] else val
+        if up.startswith(":SPEE "):
+            st["h_speed"] = up.split(None, 1)[1].strip()
+            return ""
+        if up == ":SPEE?":
+            val = str(st["h_speed"])
+            return f":SPEED {val}" if st["h_head"] else val
+        if up.startswith(":AVER "):
+            st["h_avg"] = up.split(None, 1)[1].strip()
+            return ""
+        if up == ":AVER?":
+            val = str(st["h_avg"])
+            return f":AVERAGING {val}" if st["h_head"] else val
+        if up.startswith(":TRIG:DELA "):
+            m = _NUM_RE.search(c[11:])
+            if m:
+                st["h_trig_delay"] = float(m.group())
+            return ""
+        if up.startswith(":TRIG "):
+            st["h_trig"] = "EXTERNAL" if "EXT" in up else "INTERNAL"
+            return ""
+        if up == ":TRIG?":
+            val = str(st["h_trig"])
+            return f":TRIGGER {val}" if st["h_head"] else val
+        if up.startswith(":MEAS:ITEM "):
+            nums = [int(float(x)) for x in _NUM_RE.findall(c[11:])]
+            if len(nums) >= 2:
+                st["h_mr0"], st["h_mr1"] = nums[0], nums[1]
+            return ""
+        if up == ":MEAS:ITEM?":
+            val = f"{st['h_mr0']},{st['h_mr1']}"
+            return f":MEASURE:ITEM {val}" if st["h_head"] else val
+        if up == ":DISP:MONI?":
+            f = float(st["h_freq"])
+            z_mag = abs(self._h3532_z(f))
+            v = float(st["h_lev_v"])
+            i = v / max(1e-6, z_mag)
+            val = f"{v:.2f},{i:.2E}"
+            return f":DISPLAY:MONITOR {val}" if st["h_head"] else val
+        if up == ":MEAS?" or up == ":MEASURE?":
+            return self._h3532_measure()
+        return ""
+
+    def _h3532_z(self, freq_hz: float) -> complex:
+        # 합성 등가회로: R_s + (R_p || C_p)  (R_s=12 Ω, R_p=50 kΩ, C_p=4.7 nF)
+        rs, rp, cp = 12.0, 50e3, 4.7e-9
+        w = 2.0 * math.pi * max(1.0, freq_hz)
+        y_par = (1.0 / rp) + 1j * w * cp
+        return rs + 1.0 / y_par
+
+    def _h3532_measure(self) -> str:
+        st = self._state
+        f = float(st["h_freq"])
+        w = 2.0 * math.pi * max(1.0, f)
+        z = self._h3532_z(f)
+        y = 1.0 / z
+        z_mag = abs(z)
+        phase = math.degrees(math.atan2(z.imag, z.real))
+        rs = z.real
+        x = z.imag
+        g = y.real
+        b = y.imag
+        rp = (1.0 / g) if abs(g) > 1e-18 else 99999e99
+        cp = (b / w) if w > 0 else 0.0
+        cs = (-1.0 / (w * x)) if abs(x) > 1e-18 else 99999e99
+        ls = (x / w) if w > 0 else 0.0
+        lp = (-1.0 / (w * b)) if abs(b) > 1e-18 else 99999e99
+        d = abs(rs / x) if abs(x) > 1e-18 else 999999.0
+        q = abs(x / rs) if abs(rs) > 1e-18 else 9999.0
+        vals = {
+            "Z": (st["h_mr0"] & 1, f"{z_mag:.4E}"),
+            "Y": (st["h_mr0"] & 2, f"{abs(y):.4E}"),
+            "PHASE": (st["h_mr0"] & 4, f"{phase:.2f}"),
+            "CS": (st["h_mr0"] & 8, f"{cs:.4E}"),
+            "CP": (st["h_mr0"] & 16, f"{cp:.4E}"),
+            "D": (st["h_mr0"] & 32, f"{min(99999.0, d):.5f}"),
+            "LS": (st["h_mr0"] & 64, f"{ls:.4E}"),
+            "LP": (st["h_mr0"] & 128, f"{lp:.4E}"),
+            "Q": (st["h_mr1"] & 1, f"{min(999.0, q):.2f}"),
+            "RS": (st["h_mr1"] & 2, f"{rs:.4E}"),
+            "G": (st["h_mr1"] & 4, f"{g:.4E}"),
+            "RP": (st["h_mr1"] & 8, f"{rp:.4E}"),
+            "X": (st["h_mr1"] & 16, f"{x:.4E}"),
+            "B": (st["h_mr1"] & 32, f"{b:.4E}"),
+        }
+        order = ("Z", "Y", "PHASE", "CS", "CP", "D", "LS", "LP", "Q", "RS", "G", "RP", "X", "B")
+        parts = []
+        for k in order:
+            on, formatted = vals[k]
+            if on:
+                parts.append(f"{k} {formatted}" if st["h_head"] else formatted)
+        return ",".join(parts)

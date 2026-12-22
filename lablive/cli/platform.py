@@ -14,6 +14,7 @@
   lablive runs show <run_id|latest|-1>       특정 회차 상세 및 하위 단계 조회
   lablive export <run_ids...> -o <out>       체크 항목 다중 시트 .xlsx / CSV 폴더 / CSV ZIP 내보내기
   lablive gui [--sim]                        범용 플랫폼 GUI 런처 실행
+  lablive studio [--sim]                     PySide6/pyqtgraph 노드형 실시간 감시 스튜디오
   lablive estop [--sim]                      연결된 출력 장비 전체 비상 OFF (최우선 큐)
 """
 from __future__ import annotations
@@ -143,6 +144,10 @@ def build_parser() -> argparse.ArgumentParser:
     # gui
     p_gui = sub.add_parser("gui", help="범용 계측 플랫폼 GUI 런처 실행")
     p_gui.add_argument("--sim", action="store_true", help="시뮬레이터 모드")
+
+    # studio
+    p_st = sub.add_parser("studio", help="PySide6/pyqtgraph 노드형 실시간 감시 스튜디오")
+    p_st.add_argument("--sim", action="store_true", help="시뮬레이터 모드")
 
     # estop
     p_es = sub.add_parser("estop", help="출력 장비 전체 비상 OFF (EMERGENCY 우선순위)")
@@ -334,6 +339,16 @@ def main(argv=None):
         from ..core.gui_launcher import run_platform_gui
 
         run_platform_gui(home=a.home, sim=a.sim)
+        return 0
+
+    if a.cmd == "studio":
+        try:
+            from ..core.studio import run_studio
+        except ImportError as e:
+            print(f"lablive studio 실행에는 PySide6-Essentials와 pyqtgraph가 필요합니다: {e}")
+            print("설치 명령: pip install PySide6-Essentials pyqtgraph")
+            return 1
+        run_studio(home=a.home, sim=a.sim)
         return 0
 
     if a.cmd == "estop":

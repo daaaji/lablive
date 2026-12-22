@@ -1,0 +1,54 @@
+name: hioki3532
+model: Hioki 3532-50 LCR HiTESTER (9518-01 GP-IB)
+roles:
+  - impedance_analyzer
+match_idn:
+  - "HIOKI,3532"
+  - "3532-50"
+  - "3532,50"
+transports:
+  - gpib
+defaults:
+  timeout_s: 15.0
+  write_term: "\n"
+  read_term: "\n"
+  opc_sync: false
+outputs:
+  - freq_Hz
+  - Z
+  - phase_deg
+  - Cp
+  - Cs
+  - D
+  - Q
+  - Rs
+  - Rp
+  - X
+  - B
+  - G
+  - Y
+  - Ls
+  - Lp
+  - V_moni
+  - I_moni
+commands:
+  idn: "*IDN?"
+  header_off: ":HEAD OFF"
+  esr: "*ESR?"
+  esr0: ":ESR0?"
+  freq: ":FREQ?"
+  set_freq: ":FREQ {freq:.6g}"
+  meas: ":MEAS?"
+  trg_meas: "*TRG;:MEAS?"
+  monitor: ":DISP:MONI?"
+  corr_data: ":CORR:DATA?"
+limits_defaults:
+  voltage_V:
+    warn: 1.0
+    hard: 5.0
+    unit: V
+  current_A:
+    warn: 0.02
+    hard: 0.1
+    unit: A
+hook_class: Driver

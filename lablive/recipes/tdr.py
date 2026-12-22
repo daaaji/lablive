@@ -44,6 +44,7 @@ class TdrRecipe(Recipe):
     name = "tdr"
     description = "동축 케이블 TDR 점검 (왕복 지연 ns 및 특성 임피던스 Z0 추정)"
     required_roles = {"pulser": "pulse_generator", "scope": "oscilloscope"}
+    output_ports = ["t_ns", "V", "delay_ns", "z0"]
     params = [
         Param("cable", type=str, default="cable", help="검사 케이블 이름"),
         Param("reps", type=int, default=1, help="반복 측정 횟수"),
@@ -81,11 +82,14 @@ class TdrRecipe(Recipe):
         ok_delays = []
         ok_z0s = []
         for k in range(1, reps + 1):
+            ctx.check_abort()
             t, v = scope.acquire_waveform(channel=1, points=1000, fmt="WORD")
             res = analyze_tdr(t, v)
             t_ns = [x * 1e9 for x in t]
             wf_name = f"tdr_wave_{cable}_{k}"
             ctx.add_waveform(wf_name, t_ns, v, x_label="t_ns", y_label="V", meta={"cable": cable, "rep": k, **res})
+            ctx.emit("tdr_wave", {"t_ns": t_ns, "V": v, "cable": cable, "rep": k})
+            ctx.emit("tdr", {"cable": cable, "rep": k, **res})
             rows.append(
                 [
                     cable,

@@ -96,9 +96,18 @@ flowchart TD
 - [x] 단위·통합·GUI 스모크 테스트 **13 / 13 통과** + 기존 `led-*` 회귀 확인 완료
 - [ ] 사용자 실장비 점검 (아래 5절 또는 안내 목록 참고)
 
-### 3단계: 확장 및 배포 (예정)
-- [ ] **Hioki 3532-50** 드라이버(GPIB/RS-232) 및 `C-f` 스윕 레시피
+### 3단계 프로토타입: Hioki 3532-50 · 노드형 `lablive studio` — 구현 및 시뮬 검증 완료 (실장비 점검 대기)
+- [x] **실시간 시각화 UI 프레임워크 확정**: **PySide6(`PySide6-Essentials`) + `pyqtgraph`** (웹 UI 대비 직렬화 오버헤드 없음, 실시간 감시 전용 + 최종 후처리는 Origin)
+- [x] **노드 포트 전략 확정**: 역할 기반 공통 포트 + 장비별 확장 포트 동적 추가 + `record`(Cluster 묶음) 포트와 개별 포트 병행
+- [x] `lablive/drivers/hioki3532.yaml` & `hioki3532.py` (9518-01 GP-IB 매뉴얼 기준): `MR0`/`MR1` 비트맵, `:MEAS?` 비순차 명령 `*WAI` 동기화, `EXT` 모드 `*TRG;:MEAS?`, 오버플로우 센티넬→`NaN`, `*ESR?` 오류 판독, 1 MHz 초과 1.0 V 상한
+- [x] `lablive/recipes/lcr_check.py` (읽기 전용 연결 점검), `cf_sweep.py` (42 Hz ~ 5 MHz 주파수 스윕 + `ctx.emit`)
+- [x] `lablive/core/flow.py` (`FlowGraph`, `FlowEngine`, 안전 AST 수식/이동평균 연산기, Origin CSV/XLSX Sink, `default_cf_flow`/`default_iv_flow`)
+- [x] `lablive/core/studio.py` & `lablive studio [--sim]` (노드 드래그/와이어 연결, 축 드롭다운·Log 스케일, 30 ms 쓰로틀링 `pyqtgraph` 플롯, `ESTOP`)
+- [x] 단위·통합·LCR·Studio 스모크 테스트 **20 / 20 통과** + 기존 `led-*` 회귀 확인 완료
+- [ ] 사용자 실장비 점검 (Hioki 3532-50 GPIB 연결 후 `lablive bench scan`, `lablive run lcr_check`, `lablive run cf_sweep`, `lablive studio`)
+
+### 향후 과제
 - [ ] **VersaSTAT 3** SDK/DLL 전송 훅 드라이버 및 `C-f` / EIS 레시피
-- [ ] **Keithley 4200A-SCS** LAN(KXCI TCP 소켓 1225) 드라이버 및 `I-V` / `C-f`(CVU) 레시피 검토·구현
+- [ ] **Keithley 4200A-SCS** LAN(KXCI TCP 소켓 1225) 드라이버 및 `I-V` / `C-f`(CVU) 레시피
 - [ ] 온도 컨트롤러 / 광원 셔터 드라이버 연동 및 실측용 `IV → C-f → 광 IV → 광 C-f` 루프 레시피
 - [ ] 최신 코드 기준 Windows 설치 파일(`lablive_Setup_*.exe`) 재빌드

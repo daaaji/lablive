@@ -20,6 +20,7 @@ class SmuIvRecipe(Recipe):
     description = "Keithley 2400 등 SMU 정전류 I-V (검출기 연결 시 I-V-L) 스윕"
     required_roles = {"smu": "source_meter"}
     optional_roles = {"detector": "optical_detector"}
+    output_ports = ["set_I_A", "meas_V", "meas_I_A", "trip", "I_pd_A"]
     params = [
         Param("i_start", type=float, default=1e-4, help="시작 전류 (A)", unit="A"),
         Param("i_stop", type=float, default=1e-2, help="끝 전류 (A)", unit="A"),
@@ -77,18 +78,22 @@ class SmuIvRecipe(Recipe):
             smu.set_current(levels[0])
             smu.output(True)
             for idx, target_i in enumerate(levels, start=1):
+                ctx.check_abort()
                 smu.set_current(target_i)
                 if dwell_s > 0:
-                    time.sleep(dwell_s)
+                    ctx.wait(dwell_s)
                 v, i_meas = smu.read()
                 trip = smu.tripped()
                 row = [target_i, v, i_meas, int(trip)]
+                rec = {"set_I_A": target_i, "meas_V": v, "meas_I_A": i_meas, "trip": int(trip)}
                 extra = ""
                 if det is not None:
                     i_pd = det.read_A()
                     row.append(i_pd)
+                    rec["I_pd_A"] = i_pd
                     extra = f"  I_pd={i_pd:.3e} A"
                 rows.append(row)
+                ctx.emit("iv", rec)
                 ctx.log(
                     f"  [{idx:2d}/{len(levels)}] I_set={target_i*1e3:8.3f} mA  "
                     f"V={v:7.3f} V  I={i_meas*1e3:8.3f} mA{extra}" + ("  [TRIP]" if trip else "")
