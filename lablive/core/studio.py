@@ -520,6 +520,84 @@ class CustomModeDialog(QDialog):
                 self.base_cb.addItem(f"{m.label} ({m.name})", m.name)
 
 
+class PlanPreviewDialog(QDialog):
+    """실행 전 계획 미리보기: 계층 순서·동일 장비/공유 GPIB 경고 확인 + 순서 즉시 조정."""
+
+    def __init__(self, parent: QWidget, graph: FlowGraph, mode_reg: ModeRegistry):
+        super().__init__(parent)
+        self.setWindowTitle("실행 계획 미리보기")
+        self.resize(620, 520)
+        self.graph = graph
+        self.mode_reg = mode_reg
+        self.order_changed = False
+
+        lay = QVBoxLayout(self)
+        self.warn_lbl = QLabel("")
+        self.warn_lbl.setWordWrap(True)
+        self.warn_lbl.setStyleSheet("color:#b45309;background:#fef3c7;border:1px solid #f59e0b;padding:6px;")
+        lay.addWidget(self.warn_lbl)
+
+        self.plan_txt = QPlainTextEdit()
+        self.plan_txt.setReadOnly(True)
+        self.plan_txt.setFont(QFont("Consolas", 9))
+        lay.addWidget(self.plan_txt, stretch=2)
+
+        # 순서/우선순위 즉시 조정 영역
+        adj_box = QGroupBox("순서 즉시 조정 (변경 시 위 계획 실시간 갱신)")
+        adj_scroll = QScrollArea()
+        adj_scroll.setWidgetResizable(True)
+        adj_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        adj_inner = QWidget()
+        adj_fl = QFormLayout(adj_inner)
+        for g in sorted(graph.groups.values(), key=lambda x: (x.order, x.id)):
+            sp = QSpinBox()
+            sp.setRange(1, 99)
+            sp.setValue(int(g.order))
+            sp.valueChanged.connect(lambda v, _g=g: self._on_group_order(_g, v))
+            adj_fl.addRow(f"[그룹] {g.title} 순서:", sp)
+        for n in sorted(graph.nodes.values(), key=lambda x: (int(x.step_order), x.id)):
+            if n.kind in ("instrument", "control", "source"):
+                sp = QSpinBox()
+                sp.setRange(1, 99)
+                sp.setValue(int(n.step_order))
+                sp.valueChanged.connect(lambda v, _n=n: self._on_node_order(_n, v))
+                adj_fl.addRow(f"[노드] {n.title} (#):", sp)
+        adj_scroll.setWidget(adj_inner)
+        adj_outer = QVBoxLayout(adj_box)
+        adj_outer.addWidget(adj_scroll)
+        lay.addWidget(adj_box, stretch=1)
+
+        self.chk_skip = QCheckBox("노드 구성이 바뀌기 전까지 다시 보지 않기")
+        lay.addWidget(self.chk_skip)
+
+        btns = QDialogButtonBox()
+        btns.addButton("실행", QDialogButtonBox.ButtonRole.AcceptRole)
+        btns.addButton("취소", QDialogButtonBox.ButtonRole.RejectRole)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+        self.refresh()
+
+    def _on_group_order(self, grp: FlowGroup, val: int) -> None:
+        grp.order = int(val)
+        self.order_changed = True
+        self.refresh()
+
+    def _on_node_order(self, node: FlowNode, val: int) -> None:
+        node.step_order = int(val)
+        self.order_changed = True
+        self.refresh()
+
+    def refresh(self) -> None:
+        info = self.graph.describe_plan(self.mode_reg)
+        self.plan_txt.setPlainText("\n".join(info["lines"]) or "(실행할 노드 없음)")
+        if info["warnings"]:
+            self.warn_lbl.setVisible(True)
+            self.warn_lbl.setText("⚠ 주의:\n• " + "\n• ".join(info["warnings"]))
+        else:
+            self.warn_lbl.setVisible(False)
+
+
 class StudioWindow(QMainWindow):
     def __init__(self, home: str | None = None, sim: bool = False):
         super().__init__()
@@ -556,6 +634,7 @@ class StudioWindow(QMainWindow):
         self._toolbar_toggles: dict[str, QPushButton] = {}
         self._insp_toggle_btn: QPushButton | None = None
         self._insp_toggle_drv: str | None = None
+        self._skip_plan_hash: str | None = None
         self._running = False
         self._moving_group = False
 
@@ -1000,10 +1079,10 @@ class StudioWindow(QMainWindow):
             for o in n.outputs:
                 if o != "record":
                     keys.add(o)
-        base = sorted(k for k in keys if k not in ("elapsed_s", "step_elapsed_s"))
+        base = sorted(k for k in keys if k not in ("elapsed_s", "node_elapsed_s", "step_elapsed_s"))
         if not base:
             base = ["freq_Hz", "Z", "Cp", "set_V", "meas_V", "meas_I_A", "P_W"]
-        return base + ["elapsed_s", "step_elapsed_s"]
+        return base + ["elapsed_s", "node_elapsed_s", "step_elapsed_s"]
 
     def _clear_inspector(self) -> None:
         self._insp_toggle_btn = None
@@ -1024,9 +1103,33 @@ class StudioWindow(QMainWindow):
         ord_sp = QSpinBox()
         ord_sp.setRange(1, 99)
         ord_sp.setValue(grp.order)
+
+        parent_cb = QComboBox()
+        parent_cb.addItem("(최상위 그룹)", "")
+        blocked = {grp.id} | self.graph.group_descendants(grp.id)
+        for og in self.graph.groups.values():
+            if og.id not in blocked:
+                parent_cb.addItem(f"#{og.order} {og.title}", og.id)
+        p_idx = parent_cb.findData(grp.parent_group_id or "")
+        if p_idx >= 0:
+            parent_cb.setCurrentIndex(p_idx)
+
+        loop_cb = QComboBox()
+        loop_cb.addItems(["repeat", "while", "for"])
+        loop_cb.setCurrentText(str(grp.loop_mode or "repeat"))
+
         rep_sp = QSpinBox()
         rep_sp.setRange(1, 999)
         rep_sp.setValue(grp.repeat)
+        while_ed = QLineEdit(str(grp.while_expr or ""))
+        while_ed.setPlaceholderText("예: abs(meas_V - 6.2) > 0.05")
+        max_sp = QSpinBox()
+        max_sp.setRange(1, 9999)
+        max_sp.setValue(int(grp.max_iters or 50))
+        fvar_ed = QLineEdit(str(grp.for_var or ""))
+        fvar_ed.setPlaceholderText("예: voltage_v 또는 dc_bias_v")
+        fvals_ed = QLineEdit(str(grp.for_values or ""))
+        fvals_ed.setPlaceholderText("예: 0, 1, 2, 3 또는 0->3:1")
         settle_sp = QDoubleSpinBox()
         settle_sp.setRange(0.0, 3600.0)
         settle_sp.setValue(grp.settle_s)
@@ -1034,15 +1137,27 @@ class StudioWindow(QMainWindow):
         mute_chk.setChecked(grp.muted)
 
         fl.addRow("그룹 이름:", title_ed)
+        fl.addRow("상위 그룹:", parent_cb)
         fl.addRow("실행 순서:", ord_sp)
+        fl.addRow("루프 모드:", loop_cb)
         fl.addRow("반복 횟수:", rep_sp)
+        fl.addRow("While 조건:", while_ed)
+        fl.addRow("While 최대회수:", max_sp)
+        fl.addRow("For 변수명:", fvar_ed)
+        fl.addRow("For 값목록:", fvals_ed)
         fl.addRow("반복 간 대기(s):", settle_sp)
         fl.addRow(mute_chk)
 
         def _apply() -> None:
             grp.title = title_ed.text().strip() or grp.title
+            grp.parent_group_id = parent_cb.currentData() or None
             grp.order = int(ord_sp.value())
+            grp.loop_mode = loop_cb.currentText()
             grp.repeat = int(rep_sp.value())
+            grp.while_expr = while_ed.text().strip()
+            grp.max_iters = int(max_sp.value())
+            grp.for_var = fvar_ed.text().strip()
+            grp.for_values = fvals_ed.text().strip()
             grp.settle_s = float(settle_sp.value())
             grp.muted = mute_chk.isChecked()
             self.rebuild_scene()
@@ -1157,6 +1272,15 @@ class StudioWindow(QMainWindow):
                         else:
                             out_p[pname] = p.type(w.text()) if p.type is not str else w.text()
                     node.config["params"] = out_p
+                    if self._running and self._active_executor is not None:
+                        ex_live = self._active_executor
+
+                        def _live_update(_ex=ex_live, _nid=node.id, _p=dict(out_p)) -> None:
+                            ok, msg = _ex.update_node_params(_nid, _p)
+                            if not ok:
+                                self._log_queue.put(f"[실시간 적용 거부:{_nid}] {msg}")
+
+                        threading.Thread(target=_live_update, daemon=True).start()
                 self.rebuild_scene()
                 self._rebuild_inspector(node.id)
 
@@ -1407,9 +1531,19 @@ class StudioWindow(QMainWindow):
             if ans == QMessageBox.StandardButton.Yes:
                 self.start_run(ack_warnings=True)
 
-    def start_run(self, ack_warnings: bool = False) -> None:
+    def start_run(self, ack_warnings: bool = False, skip_preview: bool = False) -> None:
         if self._running:
             return
+        if not ack_warnings and not skip_preview:
+            cur_hash = self.graph.structure_hash()
+            if self._skip_plan_hash != cur_hash:
+                dlg = PlanPreviewDialog(self, self.graph, self.mode_reg)
+                if dlg.exec() != QDialog.DialogCode.Accepted:
+                    return
+                if dlg.order_changed:
+                    self.rebuild_scene()
+                if dlg.chk_skip.isChecked():
+                    self._skip_plan_hash = self.graph.structure_hash()
         for pw in self._plot_widgets.values():
             pw.clear_data()
         for ni in self._node_items.values():
@@ -1449,6 +1583,7 @@ class StudioWindow(QMainWindow):
                     abort_event=self._abort_event,
                     recipe_registry=self.rec_reg,
                     keep_alive_poll_s=keep_alive_s,
+                    hybrid_live=True,
                 )
                 self._log_queue.put(f"[{status.upper()}] {rid} -> {summary}")
             except HardLimitError as e:

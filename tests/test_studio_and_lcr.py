@@ -429,12 +429,12 @@ class TestFlowAndStudio(unittest.TestCase):
         g.add_edge("lcr", "record", "math_z", "in")
         g.add_edge("math_z", "record", "plot_m", "in")
 
-        self.assertEqual(g.available_input_keys("plot_v"), ["meas_V", "elapsed_s", "step_elapsed_s"])
-        self.assertEqual(g.available_input_keys("plot_i"), ["meas_I_A", "elapsed_s", "step_elapsed_s"])
-        self.assertEqual(g.available_input_keys("plot_dual"), ["freq_Hz", "Cp", "elapsed_s", "step_elapsed_s"])
+        self.assertEqual(g.available_input_keys("plot_v"), ["meas_V", "elapsed_s", "node_elapsed_s", "step_elapsed_s"])
+        self.assertEqual(g.available_input_keys("plot_i"), ["meas_I_A", "elapsed_s", "node_elapsed_s", "step_elapsed_s"])
+        self.assertEqual(g.available_input_keys("plot_dual"), ["freq_Hz", "Cp", "elapsed_s", "node_elapsed_s", "step_elapsed_s"])
         self.assertEqual(
             g.available_input_keys("plot_m"),
-            ["freq_Hz", "Z", "Cp", "D", "ReZ", "elapsed_s", "step_elapsed_s"],
+            ["freq_Hz", "Z", "Cp", "D", "ReZ", "elapsed_s", "node_elapsed_s", "step_elapsed_s"],
         )
 
         received: dict[str, list[dict]] = {}
@@ -450,7 +450,11 @@ class TestFlowAndStudio(unittest.TestCase):
         pv_first, pv_second = received["plot_v"][0], received["plot_v"][1]
         self.assertEqual(pv_first["meas_V"], 6.2)
         self.assertIn("elapsed_s", pv_first)
+        self.assertIn("joined_at_s", pv_first)
+        self.assertIn("node_elapsed_s", pv_first)
         self.assertIn("step_elapsed_s", pv_first)
+        self.assertAlmostEqual(pv_second["joined_at_s"], pv_first["joined_at_s"], places=6)
+        self.assertAlmostEqual(pv_second["node_elapsed_s"], pv_second["elapsed_s"] - pv_second["joined_at_s"], places=5)
         self.assertNotIn("meas_I_A", pv_first)
         self.assertNotIn("trip", pv_first)
         # mark_node_start resets step_elapsed_s while elapsed_s keeps increasing
@@ -495,7 +499,7 @@ class TestFlowAndStudio(unittest.TestCase):
             win.connect_ports("k2400", "meas_V", "plot_v", "in")
             self.assertEqual(g.nodes["plot_v"].config["x_key"], "elapsed_s")
             self.assertEqual(g.nodes["plot_v"].config["y_key"], "meas_V")
-            self.assertEqual(win._available_keys("plot_v"), ["meas_V", "elapsed_s", "step_elapsed_s"])
+            self.assertEqual(win._available_keys("plot_v"), ["meas_V", "elapsed_s", "node_elapsed_s", "step_elapsed_s"])
             app.processEvents()
 
             # Right-click drag panning on FlowCanvas
@@ -775,6 +779,170 @@ class TestFlowAndStudio(unittest.TestCase):
         finally:
             win.close()
             app.processEvents()
+
+    def test_nested_for_while_groups_and_hybrid_live_and_plan_preview(self):
+        import threading
+        import time
+
+        from lablive.core.flow import FlowGroup, FlowNode
+
+        dreg = DriverRegistry().load_all()
+        mreg = ModeRegistry().load_all()
+        store = LabStore(self.home / "lablive.db")
+        limits = LimitsStore(self.home / "limits.json", defaults=dreg.limits_defaults())
+
+        # 1) Nested For outer group (voltage_v = 1, 2) + Repeat inner group (2x)
+        g = FlowGraph("nested_for_test")
+        g.add_group(FlowGroup(id="outer", title="Bias Sweep", order=1, loop_mode="for", for_var="voltage_v", for_values="1, 2"))
+        g.add_group(FlowGroup(id="inner", title="Inner Check", parent_group_id="outer", order=1, loop_mode="repeat", repeat=2))
+        g.add_node(
+            FlowNode(
+                id="k2400",
+                kind="instrument",
+                title="Keithley 2400",
+                x=0,
+                y=0,
+                step_order=1,
+                group_id="inner",
+                config={"driver": "keithley2400", "mode": "dc_bias_hold", "params": {"voltage_v": 0.5, "ilim_a": 0.01, "settle_s": 0.0}},
+                outputs=["record", "set_V", "meas_V", "meas_I_A", "trip"],
+            )
+        )
+        g.add_node(FlowNode(id="sink", kind="sink", title="Sink", x=200, y=0, inputs=["in"]))
+        g.add_edge("k2400", "record", "sink", "in")
+
+        eng = FlowEngine(g)
+        ex = WorkflowExecutor(g, eng, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda _m: None)
+        _rid, _sum, status = ex.execute(sim=True)
+        self.assertEqual(status, "completed")
+        set_vs = [r["set_V"] for r in eng.sink_buffers["sink"]]
+        self.assertEqual(set_vs, [1.0, 1.0, 2.0, 2.0])
+
+        # 2) While loop respects max_iters and condition expression
+        gw = FlowGraph("while_test")
+        gw.add_group(FlowGroup(id="wg", title="While Test", order=1, loop_mode="while", while_expr="iter_idx <= 2", max_iters=5))
+        gw.add_node(
+            FlowNode(
+                id="ctrl",
+                kind="control",
+                title="Wait",
+                x=0,
+                y=0,
+                step_order=1,
+                group_id="wg",
+                config={"driver": "control", "mode": "wait_delay", "params": {"seconds": 0.01, "label": "w"}},
+                outputs=["record", "waited_s"],
+            )
+        )
+        gw.add_node(FlowNode(id="sink", kind="sink", title="Sink", x=100, y=0, inputs=["in"]))
+        gw.add_edge("ctrl", "record", "sink", "in")
+        eng_w = FlowEngine(gw)
+        ex_w = WorkflowExecutor(gw, eng_w, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda _m: None)
+        _rid, _sum, status = ex_w.execute(sim=True)
+        self.assertEqual(status, "completed")
+        self.assertEqual(len(eng_w.sink_buffers["sink"]), 2)
+
+        # 3) structure_hash ignores layout coords, changes on topology edits; describe_plan flags conflicts
+        gh = FlowGraph("hybrid_conflict")
+        gh.add_node(
+            FlowNode(
+                id="free_k",
+                kind="instrument",
+                title="Free 2400",
+                x=10,
+                y=10,
+                step_order=1,
+                config={"driver": "keithley2400", "mode": "dc_bias_hold", "params": {"voltage_v": 1.0, "ilim_a": 0.01, "settle_s": 0.0}},
+                outputs=["record", "set_V", "meas_V", "meas_I_A", "trip"],
+            )
+        )
+        gh.add_node(
+            FlowNode(
+                id="free_pm",
+                kind="instrument",
+                title="Free 1936",
+                x=10,
+                y=150,
+                step_order=1,
+                config={"driver": "newport1936", "mode": "live_monitor", "params": {"units": "W", "lambda_nm": 275}},
+                outputs=["record", "reading", "power_W", "I_pd_A", "lambda_nm", "range_idx"],
+            )
+        )
+        gh.add_group(FlowGroup(id="seq", title="C-f Seq", order=1, loop_mode="repeat", repeat=1))
+        gh.add_node(
+            FlowNode(
+                id="grp_lcr",
+                kind="instrument",
+                title="Group 3532",
+                x=300,
+                y=10,
+                step_order=1,
+                group_id="seq",
+                config={"driver": "hioki3532", "mode": "cf_sweep", "params": {"f_start": 100.0, "f_stop": 500.0, "step_hz": 200.0, "settle_s": 0.0}},
+                outputs=["record", "freq_Hz", "Z"],
+            )
+        )
+        h1 = gh.structure_hash()
+        gh.nodes["free_k"].x = 999.0
+        self.assertEqual(h1, gh.structure_hash())
+        gh.nodes["free_k"].step_order = 2
+        self.assertNotEqual(h1, gh.structure_hash())
+
+        plan_info = gh.describe_plan(mreg)
+        self.assertTrue(any("GPIB" in w for w in plan_info["warnings"]))
+
+        # 4) hybrid_live keeps free nodes alive after group finishes + update_node_params works live
+        gh.add_node(FlowNode(id="sink_k", kind="sink", title="SinkK", x=500, y=10, inputs=["in"]))
+        gh.add_node(FlowNode(id="sink_pm", kind="sink", title="SinkPM", x=500, y=150, inputs=["in"]))
+        gh.add_edge("free_k", "record", "sink_k", "in")
+        gh.add_edge("free_pm", "record", "sink_pm", "in")
+
+        eng_h = FlowEngine(gh)
+        ex_h = WorkflowExecutor(gh, eng_h, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda _m: None)
+        evt = threading.Event()
+        err_box: dict = {}
+
+        def _run_h():
+            try:
+                ex_h.execute(sim=True, abort_event=evt, keep_alive_poll_s=0.02, hybrid_live=True)
+            except BaseException as e:  # noqa: BLE001
+                err_box["err"] = e
+
+        th = threading.Thread(target=_run_h, daemon=True)
+        th.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if len(eng_h.sink_buffers.get("sink_pm", [])) >= 3 and len(eng_h.sink_buffers.get("sink_k", [])) >= 2:
+                    break
+                time.sleep(0.01)
+            ok, msg = ex_h.update_node_params("free_k", {"voltage_v": 3.0, "ilim_a": 0.01, "settle_s": 0.0})
+            self.assertTrue(ok, msg)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if any(r.get("set_V") == 3.0 for r in eng_h.sink_buffers.get("sink_k", [])):
+                    break
+                time.sleep(0.01)
+            self.assertTrue(any(r.get("set_V") == 3.0 for r in eng_h.sink_buffers.get("sink_k", [])))
+        finally:
+            evt.set()
+            th.join(timeout=5.0)
+        self.assertNotIn("err", err_box)
+
+        # 5) PlanPreviewDialog smoke test
+        try:
+            from PySide6.QtWidgets import QApplication
+            from lablive.core.studio import PlanPreviewDialog
+
+            app = QApplication.instance() or QApplication([])
+            dlg = PlanPreviewDialog(None, gh, mreg)
+            self.assertTrue(dlg.warn_lbl.isVisible() or bool(plan_info["warnings"]))
+            self.assertIn("GPIB", dlg.warn_lbl.text())
+            self.assertFalse(dlg.chk_skip.isChecked())
+            dlg.close()
+            app.processEvents()
+        except ImportError:
+            pass
 
 
 if __name__ == "__main__":

@@ -414,6 +414,9 @@ with LedSession(pm, k, 0.1, prof["compliance_V"], i_max=prof["i_max_A"], profile
 - **실시간 스트림 & 동적 출력 포트 (`core/driver.py`, `core/recipe.py`)**: `DriverSpec.outputs`, `Recipe.output_ports`, `ctx.emit(topic, row_or_frame)` 추가 (`smu_iv`, `tdr`, `lcr_check`, `cf_sweep` 연동).
 - **데이터플로우 노드 엔진 (`core/flow.py`, `core/modes.py`)**:
   - **장비 중심 노드 & 동작 모드**: 노드 = 장비(`Keithley 2400`, `Hioki 3532-50`, `Newport 1936-R`, `Agilent 81110A`, `DSO6104A`, `제어/대기`), 각 장비별 모드 드롭다운(`DC Bias (Hold)`, `Voltage Segment Sweep`, `I-V Sweep`, `C-f Sweep`, `Spot Measure` 등) + `<home>/modes/*.yaml` · `*.py` 커스텀 모드 추가.
+  - **하이브리드 실행 & 중첩 조건문 그룹**: 그룹 밖 자유 상시 노드(`Hold` 모드)는 중단 전까지 백그라운드에서 계속 실행·폴링되고, 그룹 안 노드는 중첩 가능한 `repeat` / `while`(안전 수식 + `max_iters`) / `for`(파라미터 스윕) 시퀀스로 동작합니다. 동일 장비 또는 공유 `GPIB0` 버스 스윕 중에는 충돌 방지를 위해 해당 자유 폴링이 자동 일시정지되며, 기준 `elapsed_s` + 노드별 `joined_at_s`/`node_elapsed_s` + `step_elapsed_s`가 자동 기록됩니다.
+  - **실행 계획 미리보기**: `▶ 실행` 시 계층 순서·충돌 경고를 보여주고 순서를 즉시 조정할 수 있으며, "노드 구성 변경 전까지 다시 보지 않기" 체크박스를 제공합니다.
+  - **실시간 파라미터 & 출력 토글**: 실행 중 라이브 노드의 파라미터(`V`, `I`, 파장, 주파수 등)를 `SafetyGate` 재검증 후 즉시 반영하고, 상단/인스펙터 토글 스위치로 출력을 ON/OFF할 수 있습니다.
   - **자유 그룹 & 실행 순서**: 그룹 박스 간 `order`·`repeat`·`settle_s`·`muted`, 그룹 내 `step_order`(같은 번호 병렬). `Hold` 모드는 다음 단계 동안 출력 유지 후 전체 종료/오류/중단/ESTOP 시 일괄 `safe_off()`.
   - **프리셋 라이브러리**: 내장 4종(`3532-50 C-f Sweep`, `2400 DC Bias (9268) + 3532-50 C-f`, `2400 Voltage Segment Sweep`, `SMU I-V + 전력 연산`) + `<home>/presets/*.json` 사용자 저장/불러오기.
 - **PySide6 + pyqtgraph 워크벤치 (`lablive studio [--sim]`)**: 선택 의존성(`pip install PySide6-Essentials pyqtgraph`). 흰 배경·검정 테두리 노드 카드 안에 모드/핵심 설정/실시간 상태 표시, 왼쪽 **접이식 라이브러리 패널**(`[프리셋]` / `[모드·노드]` 탭 + 속성 인스펙터), 30 ms 쓰로틀링 실시간 플롯, Origin용 CSV/XLSX 내보내기, 상단 `ESTOP`.

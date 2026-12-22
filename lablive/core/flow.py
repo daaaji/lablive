@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import hashlib
 import json
 import math
 import operator
@@ -32,6 +33,15 @@ _BIN_OPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
 _UNARY_OPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
     ast.UAdd: operator.pos,
     ast.USub: operator.neg,
+    ast.Not: operator.not_,
+}
+_CMP_OPS: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
 }
 _SAFE_FUNCS: dict[str, Callable[..., Any]] = {
     "sin": math.sin,
@@ -64,9 +74,26 @@ def eval_math_expr(expr: str, env: dict[str, Any]) -> float:
         if isinstance(node, ast.Expression):
             return _eval(node.body)
         if isinstance(node, ast.Constant):
-            if isinstance(node.value, (int, float)):
+            if isinstance(node.value, (int, float, bool)):
                 return float(node.value)
             raise ValueError(f"허용되지 않는 상수: {node.value!r}")
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                return 1.0 if all(bool(_eval(v)) for v in node.values) else 0.0
+            if isinstance(node.op, ast.Or):
+                return 1.0 if any(bool(_eval(v)) for v in node.values) else 0.0
+            raise ValueError(f"허용되지 않는 논리 연산: {type(node.op).__name__}")
+        if isinstance(node, ast.Compare):
+            left = _eval(node.left)
+            for op_node, comp_node in zip(node.ops, node.comparators):
+                fn = _CMP_OPS.get(type(op_node))
+                if fn is None:
+                    raise ValueError(f"허용되지 않는 비교 연산: {type(op_node).__name__}")
+                right = _eval(comp_node)
+                if not fn(left, right):
+                    return 0.0
+                left = right
+            return 1.0
         if isinstance(node, ast.Name):
             if node.id in env:
                 val = env[node.id]
@@ -174,6 +201,12 @@ class FlowGroup:
     repeat: int = 1
     settle_s: float = 0.0
     muted: bool = False
+    parent_group_id: str | None = None
+    loop_mode: str = "repeat"  # "repeat" | "while" | "for"
+    while_expr: str = ""
+    max_iters: int = 50
+    for_var: str = ""
+    for_values: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -187,6 +220,12 @@ class FlowGroup:
             "repeat": int(self.repeat),
             "settle_s": float(self.settle_s),
             "muted": bool(self.muted),
+            "parent_group_id": self.parent_group_id,
+            "loop_mode": str(self.loop_mode or "repeat"),
+            "while_expr": str(self.while_expr or ""),
+            "max_iters": int(self.max_iters),
+            "for_var": str(self.for_var or ""),
+            "for_values": str(self.for_values or ""),
         }
 
     @classmethod
@@ -202,6 +241,12 @@ class FlowGroup:
             repeat=max(1, int(d.get("repeat", 1))),
             settle_s=max(0.0, float(d.get("settle_s", 0.0))),
             muted=bool(d.get("muted", False)),
+            parent_group_id=str(d["parent_group_id"]) if d.get("parent_group_id") else None,
+            loop_mode=str(d.get("loop_mode") or "repeat"),
+            while_expr=str(d.get("while_expr") or ""),
+            max_iters=max(1, int(d.get("max_iters", 50))),
+            for_var=str(d.get("for_var") or ""),
+            for_values=str(d.get("for_values") or ""),
         )
 
 
@@ -254,6 +299,167 @@ class FlowGraph:
         for n in self.nodes.values():
             if n.group_id == group_id:
                 n.group_id = None
+        for g in self.groups.values():
+            if g.parent_group_id == group_id:
+                g.parent_group_id = None
+
+    def child_groups(self, parent_id: str | None) -> list[FlowGroup]:
+        if parent_id is None:
+            return sorted(
+                [g for g in self.groups.values() if not g.parent_group_id or g.parent_group_id not in self.groups],
+                key=lambda g: (g.order, g.id),
+            )
+        return sorted(
+            [g for g in self.groups.values() if g.parent_group_id == parent_id],
+            key=lambda g: (g.order, g.id),
+        )
+
+    def group_descendants(self, group_id: str) -> set[str]:
+        out: set[str] = set()
+        stack = [group_id]
+        while stack:
+            cur = stack.pop()
+            for g in self.groups.values():
+                if g.parent_group_id == cur and g.id not in out:
+                    out.add(g.id)
+                    stack.append(g.id)
+        return out
+
+    def structure_hash(self) -> str:
+        """노드·그룹 배치 좌표(x,y,w,h)를 제외한 토폴로지/실행 구조 해시."""
+        payload = {
+            "nodes": sorted(
+                [
+                    {
+                        "id": n.id,
+                        "kind": n.kind,
+                        "driver": n.config.get("driver"),
+                        "mode": n.config.get("mode"),
+                        "recipe": n.config.get("recipe"),
+                        "step_order": int(n.step_order),
+                        "group_id": n.group_id,
+                    }
+                    for n in self.nodes.values()
+                ],
+                key=lambda d: d["id"],
+            ),
+            "groups": sorted(
+                [
+                    {
+                        "id": g.id,
+                        "parent_group_id": g.parent_group_id,
+                        "order": int(g.order),
+                        "loop_mode": g.loop_mode,
+                        "repeat": int(g.repeat),
+                        "while_expr": g.while_expr,
+                        "max_iters": int(g.max_iters),
+                        "for_var": g.for_var,
+                        "for_values": g.for_values,
+                        "muted": bool(g.muted),
+                    }
+                    for g in self.groups.values()
+                ],
+                key=lambda d: d["id"],
+            ),
+            "edges": sorted(
+                [(e.src_node, e.src_port, e.dst_node, e.dst_port) for e in self.edges]
+            ),
+        }
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def describe_plan(self, mode_registry: Any = None) -> dict[str, Any]:
+        """사전 실행 계획 요약 + 동일 장비/공유 GPIB 버스 충돌 경고 생성."""
+        runnable_kinds = {"instrument", "control", "source"}
+        free_live: list[FlowNode] = []
+        free_oneshot: list[FlowNode] = []
+        free_live_drvs: set[str] = set()
+        group_drvs: set[str] = set()
+        group_sweep_drvs: set[str] = set()
+
+        def _is_hold(node: FlowNode) -> bool:
+            if node.kind != "instrument" or mode_registry is None:
+                return False
+            drv = str(node.config.get("driver") or "")
+            mname = str(node.config.get("mode") or "")
+            try:
+                return bool(mode_registry.get(drv, mname).hold)
+            except KeyError:
+                return False
+
+        for n in sorted(self.nodes.values(), key=lambda x: (int(x.step_order), x.id)):
+            if n.kind not in runnable_kinds:
+                continue
+            if not n.group_id or n.group_id not in self.groups:
+                if _is_hold(n):
+                    free_live.append(n)
+                    free_live_drvs.add(str(n.config.get("driver") or ""))
+                else:
+                    free_oneshot.append(n)
+
+        lines: list[str] = []
+        if free_live:
+            lines.append("[자유 상시 노드 — 중단(■) 전까지 유지]")
+            for n in free_live:
+                lines.append(f"  • [#{n.step_order}] {n.title} ({n.config.get('driver')}:{n.config.get('mode')})")
+        if free_oneshot:
+            lines.append("[자유 1회 노드 — 완료 후 대기]")
+            for n in free_oneshot:
+                tag = n.config.get("recipe") if n.kind == "source" else f"{n.config.get('driver')}:{n.config.get('mode')}"
+                lines.append(f"  • [#{n.step_order}] {n.title} ({tag})")
+
+        def _loop_label(g: FlowGroup) -> str:
+            if g.loop_mode == "for":
+                return f"For {g.for_var}=[{g.for_values}]"
+            if g.loop_mode == "while":
+                return f"While ({g.while_expr}) max={g.max_iters}"
+            return f"Repeat {g.repeat}x"
+
+        def _walk_group(g: FlowGroup, depth: int) -> None:
+            pad = "  " * depth
+            if g.muted:
+                lines.append(f"{pad}[MUTE] 그룹 #{g.order} {g.title}")
+                return
+            lines.append(f"{pad}그룹 #{g.order} {g.title} — {_loop_label(g)}")
+            members = [n for n in self.nodes.values() if n.group_id == g.id and n.kind in runnable_kinds]
+            by_step: dict[int, list[FlowNode]] = {}
+            for m in members:
+                by_step.setdefault(int(m.step_order), []).append(m)
+                if m.kind == "instrument":
+                    drv = str(m.config.get("driver") or "")
+                    group_drvs.add(drv)
+                    if not _is_hold(m):
+                        group_sweep_drvs.add(drv)
+            for step_k in sorted(by_step):
+                batch = by_step[step_k]
+                if len(batch) > 1:
+                    names = ", ".join(f"{b.title}" for b in batch)
+                    lines.append(f"{pad}  ├─ [#{step_k} 병렬] {names}")
+                else:
+                    b = batch[0]
+                    lines.append(f"{pad}  ├─ [#{step_k}] {b.title} ({b.config.get('mode') or b.config.get('recipe')})")
+            for child in self.child_groups(g.id):
+                _walk_group(child, depth + 1)
+
+        roots = self.child_groups(None)
+        if roots:
+            lines.append("[그룹 시퀀스]")
+            for r in roots:
+                _walk_group(r, 1)
+
+        warnings: list[str] = []
+        for drv in sorted(free_live_drvs & group_drvs):
+            warnings.append(f"동일 장비 공유({drv}): 그룹 시퀀스 실행 중 자유 폴링이 일시정지됩니다.")
+        if free_live_drvs & GPIB_SHARED_DRIVERS and group_sweep_drvs & GPIB_SHARED_DRIVERS:
+            overlap = sorted((free_live_drvs & GPIB_SHARED_DRIVERS) - group_drvs)
+            for drv in overlap:
+                warnings.append(f"공유 GPIB 버스({drv}): 스윕/시퀀스 중 같은 버스 자유 폴링이 일시정지됩니다.")
+        return {
+            "free_live": [n.id for n in free_live],
+            "free_oneshot": [n.id for n in free_oneshot],
+            "warnings": warnings,
+            "lines": lines,
+        }
 
     def add_edge(self, src_node: str, src_port: str, dst_node: str, dst_port: str) -> FlowEdge:
         if src_node not in self.nodes or dst_node not in self.nodes:
@@ -297,12 +503,12 @@ class FlowGraph:
                 if src is not None:
                     if src.kind == "math":
                         for uk in self.available_input_keys(src.id, visited):
-                            if uk not in ("elapsed_s", "step_elapsed_s"):
+                            if uk not in ("elapsed_s", "node_elapsed_s", "step_elapsed_s"):
                                 _add(uk)
                     for o in src.outputs:
                         _add(o)
 
-        for tk in ("elapsed_s", "step_elapsed_s"):
+        for tk in ("elapsed_s", "node_elapsed_s", "step_elapsed_s"):
             if tk not in keys:
                 keys.append(tk)
         return keys
@@ -388,19 +594,30 @@ class FlowEngine:
         self._ma_windows: dict[tuple[str, str], deque[float]] = {}
         self._run_t0: float | None = None
         self._node_t0: dict[str, float] = {}
+        self._node_join_elapsed: dict[str, float] = {}
+        self._latest_vars: dict[str, float] = {}
 
     def start_run_clock(self) -> None:
         self._run_t0 = time.monotonic()
         self._node_t0.clear()
+        self._node_join_elapsed.clear()
+        self._latest_vars.clear()
 
-    def mark_node_start(self, node_id: str) -> None:
-        self._node_t0[node_id] = time.monotonic()
+    def mark_node_start(self, node_id: str, reset_join: bool = False) -> None:
+        now = time.monotonic()
+        if self._run_t0 is None:
+            self._run_t0 = now
+        if reset_join or node_id not in self._node_join_elapsed:
+            self._node_join_elapsed[node_id] = round(max(0.0, now - self._run_t0), 6)
+        self._node_t0[node_id] = now
 
     def clear_buffers(self) -> None:
         self.sink_buffers.clear()
         self._ma_windows.clear()
         self._run_t0 = None
         self._node_t0.clear()
+        self._node_join_elapsed.clear()
+        self._latest_vars.clear()
 
     def push_source(self, source_node_id: str, payload: dict[str, Any]) -> None:
         if source_node_id not in self.graph.nodes:
@@ -408,11 +625,20 @@ class FlowEngine:
         now = time.monotonic()
         if self._run_t0 is None:
             self._run_t0 = now
+        elapsed = round(max(0.0, now - self._run_t0), 6)
+        if source_node_id not in self._node_join_elapsed:
+            self._node_join_elapsed[source_node_id] = elapsed
         if source_node_id not in self._node_t0:
             self._node_t0[source_node_id] = now
+        joined_at = self._node_join_elapsed[source_node_id]
         data = dict(payload)
-        data.setdefault("elapsed_s", round(now - self._run_t0, 6))
-        data.setdefault("step_elapsed_s", round(now - self._node_t0[source_node_id], 6))
+        data.setdefault("elapsed_s", elapsed)
+        data.setdefault("joined_at_s", joined_at)
+        data.setdefault("node_elapsed_s", round(max(0.0, elapsed - joined_at), 6))
+        data.setdefault("step_elapsed_s", round(max(0.0, now - self._node_t0[source_node_id]), 6))
+        for k, v in data.items():
+            if not k.startswith("_") and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                self._latest_vars[k] = float(v)
         self._fan_out(source_node_id, data, depth=0)
 
     def _fan_out(self, node_id: str, data: dict[str, Any], depth: int) -> None:
@@ -436,7 +662,7 @@ class FlowEngine:
                 if not ports:
                     continue
                 forwarded = {p: data[p] for p in ports}
-                for tk in ("elapsed_s", "step_elapsed_s", "_conditions"):
+                for tk in ("elapsed_s", "joined_at_s", "node_elapsed_s", "step_elapsed_s", "_conditions"):
                     if tk in data:
                         forwarded[tk] = data[tk]
                 if len(ports) == 1:
@@ -1093,10 +1319,47 @@ class PresetLibrary:
 
 
 OUTPUT_CAPABLE_DRIVERS: set[str] = {"keithley2400", "agilent81110a"}
+GPIB_SHARED_DRIVERS: set[str] = {"keithley2400", "hioki3532", "agilent81110a"}
+
+
+def _parse_for_values(spec: str) -> list[Any]:
+    s = str(spec or "").strip()
+    if not s:
+        return []
+    if "->" in s or "~" in s or ":to:" in s:
+        from .modes import parse_voltage_segments
+
+        return [v for _, v in parse_voltage_segments(s)]
+    out: list[Any] = []
+    for tok in s.split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        try:
+            out.append(float(t))
+        except ValueError:
+            out.append(t)
+    return out
+
+
+def _apply_loop_vars(raw_params: dict[str, Any], loop_vars: dict[str, Any]) -> dict[str, Any]:
+    if not loop_vars:
+        return dict(raw_params)
+    out = dict(raw_params)
+    for k, v in loop_vars.items():
+        if k in out:
+            out[k] = v
+    for k, v in list(out.items()):
+        if isinstance(v, str) and "{" in v and "}" in v:
+            try:
+                out[k] = v.format(**loop_vars)
+            except (KeyError, ValueError):
+                pass
+    return out
 
 
 class WorkflowExecutor:
-    """그룹 순서/반복 + step_order 병렬 배치 + Hold 출력 유지 + 종료 시 일괄 safe_off()."""
+    """하이브리드 실행(자유 상시 노드 + 중첩 조건/루프 그룹) + 버스 충돌 방어 + 실시간 파라미터 반영."""
 
     def __init__(
         self,
@@ -1125,6 +1388,8 @@ class WorkflowExecutor:
         self._active_devices: dict[str, Any] = {}
         self._output_state: dict[str, bool] = {}
         self._hold_nodes: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any]]] = {}
+        self._free_live_nodes: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any]]] = {}
+        self._paused_drivers: set[str] = set()
 
     def _set_status(self, node_id: str, text: str) -> None:
         if self.status_callback is not None:
@@ -1133,6 +1398,62 @@ class WorkflowExecutor:
     def _notify_output(self, driver_name: str, is_on: bool) -> None:
         if self.output_callback is not None:
             self.output_callback(driver_name, is_on)
+
+    def update_node_params(self, node_id: str, new_params: dict[str, Any]) -> tuple[bool, str]:
+        """실행 중인 Hold/라이브 노드의 파라미터를 중단 없이 즉시 반영한다."""
+        from .safety import SafetyGate
+
+        with self._dev_lock:
+            entry = self._hold_nodes.get(node_id) or self._free_live_nodes.get(node_id)
+            if entry is None:
+                return False, "실행 중인 라이브 노드가 아닙니다"
+            drv_name, mode, _old_params, meta = entry
+            dev = self._active_devices.get(drv_name)
+        if dev is None:
+            return False, f"연결된 장비 없음: {drv_name}"
+
+        params = mode.resolve_params(new_params)
+        checks = mode.safety_checks(params, drv_name)
+        report = SafetyGate.evaluate(checks, self.limits.data)
+        if report.hard_violations:
+            msg = "; ".join(v.message() for v in report.hard_violations)
+            return False, f"절대 상한 초과로 실시간 적용 거부: {msg}"
+
+        new_meta = dict(meta)
+        if drv_name == "keithley2400":
+            if mode.name == "dc_bias_hold" and "voltage_v" in params:
+                v = float(params["voltage_v"])
+                dev.set_voltage(v)
+                new_meta["set_V"] = v
+            elif mode.name == "cc_hold" and "current_a" in params:
+                i = float(params["current_a"])
+                dev.set_current(i)
+                new_meta["set_I_A"] = i
+        elif drv_name == "newport1936":
+            cfg = dev.configure(
+                units=str(params.get("units", "W")),
+                lambda_nm=int(params.get("lambda_nm", 275)),
+                meas_mode=int(params.get("meas_mode", 0)),
+                range_mode=str(params.get("range_mode", "auto_hw")),
+                range_idx=int(params.get("range_idx", 5)),
+                filter_mode=int(params.get("filter_mode", 2)),
+                analog_filter=int(params.get("analog_filter", 0)),
+                digital_filter=int(params.get("digital_filter", 500)),
+            )
+            new_meta["units"] = cfg.get("units", params.get("units", "W"))
+            new_meta["lambda_nm"] = int(params.get("lambda_nm", 275))
+        elif drv_name == "hioki3532" and "freq_hz" in params:
+            f = float(params["freq_hz"])
+            dev.set_frequency(f)
+            new_meta["freq_Hz"] = f
+
+        with self._dev_lock:
+            if node_id in self._hold_nodes:
+                self._hold_nodes[node_id] = (drv_name, mode, params, new_meta)
+            if node_id in self._free_live_nodes:
+                self._free_live_nodes[node_id] = (drv_name, mode, params, new_meta)
+        self.log(f"  [실시간 적용] {node_id} ({drv_name}:{mode.name}) -> {params}")
+        return True, "적용됨"
 
     def set_device_output(self, driver_name: str, on: bool) -> bool:
         """실행 중인 장비의 출력을 수동으로 ON/OFF 토글한다."""
@@ -1167,6 +1488,7 @@ class WorkflowExecutor:
         operator: str = "",
         recipe_registry: Any = None,
         keep_alive_poll_s: float | None = None,
+        hybrid_live: bool = False,
     ) -> tuple[str, dict[str, Any], str]:
         from .bench import resolve_devices
         from .bus import BusManager
@@ -1174,23 +1496,46 @@ class WorkflowExecutor:
         from .safety import HardLimitError, SafetyGate, WarningAckRequiredError
 
         evt = abort_event if abort_event is not None else threading.Event()
-        plan = self.graph.execution_plan()
-        if not plan:
+        runnable_kinds = {"instrument", "control", "source"}
+
+        # 1) 모든 활성 노드 수집 (중첩 그룹 포함 + 그룹 밖 자유 노드)
+        active_nodes: list[FlowNode] = []
+
+        def _collect_group_nodes(grp: FlowGroup) -> None:
+            if grp.muted:
+                return
+            for n in self.graph.nodes.values():
+                if n.group_id == grp.id and n.kind in runnable_kinds:
+                    active_nodes.append(n)
+            for child in self.graph.child_groups(grp.id):
+                _collect_group_nodes(child)
+
+        root_groups = self.graph.child_groups(None)
+        for rg in root_groups:
+            _collect_group_nodes(rg)
+
+        ungrouped_nodes = sorted(
+            [
+                n
+                for n in self.graph.nodes.values()
+                if (not n.group_id or n.group_id not in self.graph.groups) and n.kind in runnable_kinds
+            ],
+            key=lambda x: (int(x.step_order), x.id),
+        )
+        active_nodes.extend(ungrouped_nodes)
+
+        if not active_nodes:
             raise RuntimeError("실행할 활성 노드가 없습니다 (모든 그룹이 Mute되었거나 노드 없음).")
 
-        # 1) 모든 활성 노드의 사전 안전 검증
+        # 사전 안전 검증 (for 스윕 값이 있으면 각 값으로도 검증)
         all_checks = []
-        active_nodes: list[FlowNode] = []
-        for _grp, batches in plan:
-            for batch in batches:
-                for node in batch:
-                    active_nodes.append(node)
-                    if node.kind in ("instrument", "control"):
-                        drv = str(node.config.get("driver") or "control")
-                        mname = str(node.config.get("mode") or "")
-                        mode = self.mode_reg.get(drv, mname)
-                        params = mode.resolve_params(node.config.get("params"))
-                        all_checks.extend(mode.safety_checks(params, drv))
+        for node in active_nodes:
+            if node.kind in ("instrument", "control"):
+                drv = str(node.config.get("driver") or "control")
+                mname = str(node.config.get("mode") or "")
+                mode = self.mode_reg.get(drv, mname)
+                params = mode.resolve_params(node.config.get("params"))
+                all_checks.extend(mode.safety_checks(params, drv))
 
         report = SafetyGate.evaluate(all_checks, self.limits.data)
         if report.hard_violations:
@@ -1217,8 +1562,12 @@ class WorkflowExecutor:
         devices: dict[str, Any] = {}
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19] + "_studio"
         status = "failed"
-        summary: dict[str, Any] = {"workflow": self.graph.name, "nodes_run": 0, "hold_active": []}
+        summary: dict[str, Any] = {"workflow": self.graph.name, "nodes_run": 0, "hold_active": [], "free_live": []}
         run_created = False
+        poll_stop = threading.Event()
+        poll_thread: threading.Thread | None = None
+        summary_lock = threading.Lock()
+        store_lock = threading.Lock()
 
         try:
             devices = resolve_devices(
@@ -1233,6 +1582,8 @@ class WorkflowExecutor:
                 self._active_devices = dict(devices)
                 self._output_state = {k: False for k in devices}
                 self._hold_nodes.clear()
+                self._free_live_nodes.clear()
+                self._paused_drivers.clear()
             inst_meta = {
                 k: {"driver": d.spec.name, "model": d.spec.model, "address": d.address}
                 for k, d in devices.items()
@@ -1242,130 +1593,290 @@ class WorkflowExecutor:
                 recipe="studio_flow",
                 operator=operator,
                 note=self.graph.name,
-                params={"groups": len(plan)},
+                params={"groups": len(root_groups), "hybrid_live": bool(hybrid_live)},
                 instruments=inst_meta,
             )
             run_created = True
 
-            # 3) 그룹 순서 × 반복 → step_order 배치(같은 번호 병렬)
-            self.engine.start_run_clock()
-            for grp, batches in plan:
-                repeats = grp.repeat if grp is not None else 1
-                g_title = grp.title if grp is not None else "기본"
-                for rep in range(1, repeats + 1):
+            def _wait_interruptible(seconds: float) -> None:
+                dur = min(0.05, seconds) if sim else seconds
+                end = time.monotonic() + max(0.0, dur)
+                while time.monotonic() < end:
                     if evt.is_set():
                         raise RuntimeError("실행 중단 요청됨")
-                    self.log(f"\n=== 그룹 [{g_title}] ({rep}/{repeats}) ===")
-                    for batch in batches:
-                        if evt.is_set():
-                            raise RuntimeError("실행 중단 요청됨")
-                        errors: list[tuple[str, BaseException]] = []
+                    evt.wait(timeout=min(0.05, end - time.monotonic()))
 
-                        def _run_node(n: FlowNode) -> None:
-                            try:
-                                self.engine.mark_node_start(n.id)
-                                if n.kind in ("instrument", "control"):
-                                    drv_name = str(n.config.get("driver") or "control")
-                                    mode_name = str(n.config.get("mode") or "")
-                                    mode = self.mode_reg.get(drv_name, mode_name)
-                                    params = mode.resolve_params(n.config.get("params"))
-                                    dev_obj = None if drv_name == "control" else devices.get(drv_name)
-                                    mctx = ModeContext(
-                                        node_id=n.id,
-                                        driver=dev_obj,
-                                        params=params,
-                                        emit=lambda rec, nid=n.id: self.engine.push_source(nid, rec),
-                                        set_status=lambda txt, nid=n.id: self._set_status(nid, txt),
-                                        abort_event=evt,
-                                        log=self.log,
-                                        sim=sim,
-                                    )
-                                    res = mode.run(mctx)
-                                    summary["nodes_run"] += 1
-                                    if res.get("hold"):
-                                        summary["hold_active"].append(n.id)
-                                        with self._dev_lock:
-                                            self._output_state[drv_name] = True
-                                            self._hold_nodes[n.id] = (drv_name, mode, params, dict(res))
-                                        self._notify_output(drv_name, True)
-                                    # 결과가 rows를 포함하면 DB에 기록
-                                    if isinstance(res.get("rows"), list) and res["rows"]:
-                                        r0 = res["rows"][0]
-                                        cols = list(r0.keys())
-                                        trows = [[r.get(c, "") for c in cols] for r in res["rows"]]
-                                        self.store.add_series(run_id, f"{n.id}_{mode_name}", cols, trows)
-                                elif n.kind == "source" and recipe_registry is not None:
-                                    rec = recipe_registry.create(str(n.config.get("recipe") or ""))
-                                    from .recipe import RunContext
+            def _run_node(n: FlowNode, loop_vars: dict[str, Any] | None = None, is_free: bool = False) -> None:
+                self.engine.mark_node_start(n.id)
+                if n.kind in ("instrument", "control"):
+                    drv_name = str(n.config.get("driver") or "control")
+                    mode_name = str(n.config.get("mode") or "")
+                    mode = self.mode_reg.get(drv_name, mode_name)
+                    raw_p = _apply_loop_vars(dict(n.config.get("params") or {}), loop_vars or {})
+                    params = mode.resolve_params(raw_p)
+                    # for 루프 등으로 바뀐 파라미터에 대해 절대 상한 재확인
+                    if loop_vars:
+                        rep_lv = SafetyGate.evaluate(mode.safety_checks(params, drv_name), self.limits.data)
+                        if rep_lv.hard_violations:
+                            raise HardLimitError("; ".join(v.message() for v in rep_lv.hard_violations))
+                    dev_obj = None if drv_name == "control" else devices.get(drv_name)
+                    mctx = ModeContext(
+                        node_id=n.id,
+                        driver=dev_obj,
+                        params=params,
+                        emit=lambda rec, nid=n.id: self.engine.push_source(nid, rec),
+                        set_status=lambda txt, nid=n.id: self._set_status(nid, txt),
+                        abort_event=evt,
+                        log=self.log,
+                        sim=sim,
+                    )
+                    res = mode.run(mctx)
+                    with summary_lock:
+                        summary["nodes_run"] += 1
+                    if res.get("hold"):
+                        with summary_lock:
+                            if n.id not in summary["hold_active"]:
+                                summary["hold_active"].append(n.id)
+                            if is_free and n.id not in summary["free_live"]:
+                                summary["free_live"].append(n.id)
+                        with self._dev_lock:
+                            self._output_state[drv_name] = True
+                            self._hold_nodes[n.id] = (drv_name, mode, params, dict(res))
+                            if is_free:
+                                self._free_live_nodes[n.id] = (drv_name, mode, params, dict(res))
+                        self._notify_output(drv_name, True)
+                    if isinstance(res.get("rows"), list) and res["rows"]:
+                        r0 = res["rows"][0]
+                        cols = list(r0.keys())
+                        trows = [[r.get(c, "") for c in cols] for r in res["rows"]]
+                        with store_lock:
+                            self.store.add_series(run_id, f"{n.id}_{mode_name}", cols, trows)
+                elif n.kind == "source" and recipe_registry is not None:
+                    rec = recipe_registry.create(str(n.config.get("recipe") or ""))
+                    from .recipe import RunContext
 
-                                    rctx = RunContext(
-                                        run_id=run_id,
-                                        recipe=rec,
-                                        devices=devices,
-                                        params=rec.resolve_params(n.config.get("params")),
-                                        store=self.store,
-                                        registry=self.drv_reg,
-                                        sim=sim,
-                                        log=self.log,
-                                        abort_event=evt,
-                                        emit_callback=lambda _t, d, nid=n.id: self.engine.push_source(nid, d),
-                                    )
-                                    self._set_status(n.id, "실행 중...")
-                                    rec.run(rctx)
-                                    self._set_status(n.id, "완료")
-                                    summary["nodes_run"] += 1
-                            except BaseException as e:  # noqa: BLE001
-                                self._set_status(n.id, f"오류: {e}")
-                                errors.append((n.id, e))
+                    raw_p = _apply_loop_vars(dict(n.config.get("params") or {}), loop_vars or {})
+                    rctx = RunContext(
+                        run_id=run_id,
+                        recipe=rec,
+                        devices=devices,
+                        params=rec.resolve_params(raw_p),
+                        store=self.store,
+                        registry=self.drv_reg,
+                        sim=sim,
+                        log=self.log,
+                        abort_event=evt,
+                        emit_callback=lambda _t, d, nid=n.id: self.engine.push_source(nid, d),
+                    )
+                    self._set_status(n.id, "실행 중...")
+                    rec.run(rctx)
+                    self._set_status(n.id, "완료")
+                    with summary_lock:
+                        summary["nodes_run"] += 1
 
-                        if len(batch) == 1:
-                            _run_node(batch[0])
-                        else:
-                            threads = [threading.Thread(target=_run_node, args=(n,), daemon=True) for n in batch]
-                            for t in threads:
-                                t.start()
-                            for t in threads:
-                                t.join()
+            def _run_batch(batch: list[FlowNode], loop_vars: dict[str, Any] | None = None, is_free: bool = False) -> None:
+                if evt.is_set():
+                    raise RuntimeError("실행 중단 요청됨")
+                pause_set: set[str] = set()
+                if not is_free:
+                    for n in batch:
+                        if n.kind == "instrument":
+                            drv = str(n.config.get("driver") or "")
+                            if drv:
+                                pause_set.add(drv)
+                            if drv in GPIB_SHARED_DRIVERS:
+                                pause_set.update(GPIB_SHARED_DRIVERS)
+                if pause_set:
+                    with self._dev_lock:
+                        self._paused_drivers.update(pause_set)
+                try:
+                    errors: list[tuple[str, BaseException]] = []
 
-                        if errors:
-                            nid, exc = errors[0]
-                            raise RuntimeError(f"노드 '{nid}' 실패: {exc}") from exc
+                    def _wrap(node: FlowNode) -> None:
+                        try:
+                            _run_node(node, loop_vars=loop_vars, is_free=is_free)
+                        except BaseException as e:  # noqa: BLE001
+                            self._set_status(node.id, f"오류: {e}")
+                            errors.append((node.id, e))
 
-                    if grp is not None and grp.settle_s > 0 and rep < repeats:
-                        dur = min(0.05, grp.settle_s) if sim else grp.settle_s
-                        end = time.monotonic() + dur
-                        while time.monotonic() < end:
-                            if evt.is_set():
-                                raise RuntimeError("실행 중단 요청됨")
-                            evt.wait(timeout=min(0.05, end - time.monotonic()))
+                    if len(batch) == 1:
+                        _wrap(batch[0])
+                    else:
+                        threads = [threading.Thread(target=_wrap, args=(n,), daemon=True) for n in batch]
+                        for t in threads:
+                            t.start()
+                        for t in threads:
+                            t.join()
+                    if errors:
+                        nid, exc = errors[0]
+                        raise RuntimeError(f"노드 '{nid}' 실패: {exc}") from exc
+                finally:
+                    if pause_set:
+                        with self._dev_lock:
+                            self._paused_drivers.difference_update(pause_set)
 
-            if keep_alive_poll_s is not None and keep_alive_poll_s > 0 and self._hold_nodes and not evt.is_set():
-                poll_dt = max(0.01, float(keep_alive_poll_s))
-                self.log("[수동 유지] 중단(■) 전까지 실시간 모니터링 및 출력 토글 활성")
-                while not evt.is_set():
-                    if evt.wait(timeout=poll_dt):
+            def _poll_once_dict(items_dict: list[tuple[str, tuple[str, Any, dict[str, Any], dict[str, Any]]]]) -> None:
+                for nid, (drv_name, mode, params, meta) in items_dict:
+                    if evt.is_set() or poll_stop.is_set():
                         break
                     with self._dev_lock:
-                        hold_items = list(self._hold_nodes.items())
-                    for nid, (drv_name, mode, params, meta) in hold_items:
+                        if drv_name in self._paused_drivers:
+                            continue
+                        dev = self._active_devices.get(drv_name)
+                        is_on = self._output_state.get(drv_name, False)
+                    if dev is None:
+                        continue
+                    poll_ctx = ModeContext(
+                        node_id=nid,
+                        driver=dev,
+                        params=params,
+                        emit=lambda rec, _nid=nid: self.engine.push_source(_nid, rec),
+                        set_status=lambda txt, _nid=nid: self._set_status(_nid, txt),
+                        abort_event=evt,
+                        log=self.log,
+                        sim=sim,
+                    )
+                    mode.poll_once(poll_ctx, meta, is_on=is_on)
+
+            def _exec_group(grp: FlowGroup, loop_vars: dict[str, Any], depth: int = 0) -> None:
+                if grp.muted:
+                    return
+                if depth > 12:
+                    raise RuntimeError(f"그룹 중첩 깊이 제한 초과: {grp.title}")
+                members = [n for n in self.graph.nodes.values() if n.group_id == grp.id and n.kind in runnable_kinds]
+                by_step: dict[int, list[FlowNode]] = {}
+                for m in members:
+                    by_step.setdefault(int(m.step_order), []).append(m)
+                children = [c for c in self.graph.child_groups(grp.id) if not c.muted]
+                if not by_step and not children:
+                    return
+
+                def _run_body(cur_vars: dict[str, Any]) -> None:
+                    # 직속 멤버 배치와 직속 자식 그룹을 order/step_order 기준으로 정렬 실행
+                    items: list[tuple[int, int, str, Any]] = []
+                    for sk, batch in by_step.items():
+                        items.append((sk, 0, f"b_{sk}", batch))
+                    for ch in children:
+                        items.append((int(ch.order), 1, ch.id, ch))
+                    for _, kind_flag, _, obj in sorted(items, key=lambda x: (x[0], x[1], x[2])):
                         if evt.is_set():
+                            raise RuntimeError("실행 중단 요청됨")
+                        if kind_flag == 0:
+                            _run_batch(obj, loop_vars=cur_vars, is_free=False)
+                        else:
+                            _exec_group(obj, cur_vars, depth + 1)
+
+                mode_l = str(grp.loop_mode or "repeat").lower()
+                if mode_l == "for":
+                    vals = _parse_for_values(grp.for_values)
+                    if not vals:
+                        raise ValueError(f"For 그룹 '{grp.title}'의 값 목록(for_values)이 비어 있습니다")
+                    vname = str(grp.for_var or "x").strip()
+                    for idx, val in enumerate(vals, start=1):
+                        if evt.is_set():
+                            raise RuntimeError("실행 중단 요청됨")
+                        self.log(f"\n=== 그룹 [{grp.title}] For {vname}={val} ({idx}/{len(vals)}) ===")
+                        cur_vars = dict(loop_vars)
+                        cur_vars[vname] = val
+                        _run_body(cur_vars)
+                        if grp.settle_s > 0 and idx < len(vals):
+                            _wait_interruptible(grp.settle_s)
+                elif mode_l == "while":
+                    expr = str(grp.while_expr or "").strip()
+                    max_it = max(1, int(grp.max_iters or 50))
+                    for idx in range(1, max_it + 1):
+                        if evt.is_set():
+                            raise RuntimeError("실행 중단 요청됨")
+                        env = {**self.engine._latest_vars, **loop_vars, "iter_idx": float(idx)}
+                        if expr:
+                            cond = bool(eval_math_expr(expr, env))
+                            if not cond:
+                                self.log(f"  [While 종료] {grp.title}: ({expr}) == False (iter {idx})")
+                                break
+                        self.log(f"\n=== 그룹 [{grp.title}] While ({idx}/{max_it}) ===")
+                        _run_body(dict(loop_vars))
+                        if grp.settle_s > 0 and idx < max_it:
+                            _wait_interruptible(grp.settle_s)
+                else:
+                    repeats = max(1, int(grp.repeat or 1))
+                    for rep in range(1, repeats + 1):
+                        if evt.is_set():
+                            raise RuntimeError("실행 중단 요청됨")
+                        self.log(f"\n=== 그룹 [{grp.title}] ({rep}/{repeats}) ===")
+                        _run_body(dict(loop_vars))
+                        if grp.settle_s > 0 and rep < repeats:
+                            _wait_interruptible(grp.settle_s)
+
+            # 3) 기준 시계 시작 (elapsed_s = 0s 고정)
+            self.engine.start_run_clock()
+
+            if hybrid_live:
+                # 3a) 자유 노드 먼저 시작 (Hold 노드는 _free_live_nodes에 등록)
+                if ungrouped_nodes:
+                    by_step_u: dict[int, list[FlowNode]] = {}
+                    for m in ungrouped_nodes:
+                        by_step_u.setdefault(int(m.step_order), []).append(m)
+                    for sk in sorted(by_step_u):
+                        _run_batch(by_step_u[sk], is_free=True)
+
+                # 3b) 자유 상시 노드 백그라운드 폴링 시작
+                live_poll_dt = max(0.01, float(keep_alive_poll_s if keep_alive_poll_s is not None else 0.2))
+                if self._free_live_nodes and not evt.is_set():
+                    def _bg_poll() -> None:
+                        while not evt.is_set() and not poll_stop.is_set():
+                            if evt.wait(timeout=live_poll_dt):
+                                break
+                            if poll_stop.is_set():
+                                break
+                            with self._dev_lock:
+                                fl_items = list(self._free_live_nodes.items())
+                            _poll_once_dict(fl_items)
+
+                    poll_thread = threading.Thread(target=_bg_poll, daemon=True)
+                    poll_thread.start()
+
+                # 3c) 루트 그룹 시퀀스 실행 (중첩 For/While/Repeat 지원)
+                for rg in root_groups:
+                    _exec_group(rg, {}, 0)
+
+                # 3d) 그룹 완료 후 자유 상시 노드 또는 수동 유지가 있으면 중단까지 계속 유지
+                stay_alive = bool(self._free_live_nodes) or (
+                    keep_alive_poll_s is not None and keep_alive_poll_s > 0 and bool(self._hold_nodes)
+                )
+                if stay_alive and not evt.is_set():
+                    self.log("[상시 유지] 중단(■) 전까지 자유/Hold 노드 실시간 모니터링 활성")
+                    while not evt.is_set():
+                        if evt.wait(timeout=live_poll_dt):
+                            break
+                        # 그룹 안 Hold 노드만 추가 폴링 (자유 상시 노드는 백그라운드 스레드가 담당)
+                        if keep_alive_poll_s is not None and keep_alive_poll_s > 0:
+                            with self._dev_lock:
+                                grp_hold = [
+                                    (nid, val)
+                                    for nid, val in self._hold_nodes.items()
+                                    if nid not in self._free_live_nodes
+                                ]
+                            if grp_hold:
+                                _poll_once_dict(grp_hold)
+            else:
+                for rg in root_groups:
+                    _exec_group(rg, {}, 0)
+                if ungrouped_nodes:
+                    by_step_u = {}
+                    for m in ungrouped_nodes:
+                        by_step_u.setdefault(int(m.step_order), []).append(m)
+                    for sk in sorted(by_step_u):
+                        _run_batch(by_step_u[sk], is_free=True)
+
+                if keep_alive_poll_s is not None and keep_alive_poll_s > 0 and self._hold_nodes and not evt.is_set():
+                    poll_dt = max(0.01, float(keep_alive_poll_s))
+                    self.log("[수동 유지] 중단(■) 전까지 실시간 모니터링 및 출력 토글 활성")
+                    while not evt.is_set():
+                        if evt.wait(timeout=poll_dt):
                             break
                         with self._dev_lock:
-                            dev = self._active_devices.get(drv_name)
-                            is_on = self._output_state.get(drv_name, False)
-                        if dev is None:
-                            continue
-                        poll_ctx = ModeContext(
-                            node_id=nid,
-                            driver=dev,
-                            params=params,
-                            emit=lambda rec, _nid=nid: self.engine.push_source(_nid, rec),
-                            set_status=lambda txt, _nid=nid: self._set_status(_nid, txt),
-                            abort_event=evt,
-                            log=self.log,
-                            sim=sim,
-                        )
-                        mode.poll_once(poll_ctx, meta, is_on=is_on)
+                            hold_items = list(self._hold_nodes.items())
+                        _poll_once_dict(hold_items)
 
             status = "aborted" if evt.is_set() else "completed"
             return run_id, summary, status
@@ -1375,6 +1886,9 @@ class WorkflowExecutor:
             summary["error"] = str(e)
             raise
         finally:
+            poll_stop.set()
+            if poll_thread is not None:
+                poll_thread.join(timeout=2.0)
             # 전체 워크플로우 종료/오류/중단 시 Hold 장비 포함 모든 장비 일괄 safe_off()
             for alias, d in devices.items():
                 try:
@@ -1387,6 +1901,8 @@ class WorkflowExecutor:
                 self._active_devices.clear()
                 self._output_state.clear()
                 self._hold_nodes.clear()
+                self._free_live_nodes.clear()
+                self._paused_drivers.clear()
             for alias in devices:
                 self._notify_output(alias, False)
             for nid in summary.get("hold_active", []):

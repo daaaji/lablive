@@ -1,6 +1,15 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-22
+- **Studio 하이브리드 상시/시퀀스 실행 · 3단 시간축 · 중첩 조건문 그룹 · 실행 계획 미리보기**:
+  - `lablive/core/flow.py`:
+    - `eval_math_expr()` 안전 비교(`<`, `<=`, `>`, `>=`, `==`, `!=`) 및 논리(`and`, `or`, `not`) 연산 지원
+    - 3단 시간축 불변식: `elapsed_s`(전체 시작 0s 고정), `joined_at_s`(노드 합류 시각), `node_elapsed_s`(`elapsed_s - joined_at_s`), `step_elapsed_s` 자동 주입 및 전달
+    - `FlowGroup` 확장: 중첩 그룹(`parent_group_id`), 루프 모드 3종(`repeat`, `while`+`max_iters`, `for`+`for_var`/`for_values`), `child_groups()`, `group_descendants()`
+    - `FlowGraph.structure_hash()`(배치 좌표 제외 토폴로지 해시) & `describe_plan()`(계층 계획 + 동일 장비/공유 GPIB 버스 충돌 경고)
+    - `WorkflowExecutor`: `hybrid_live=True`(자유 상시 노드 백그라운드 유지 + 중첩 그룹 유한 시퀀스 + 동일 장비/공유 `GPIB0` 스윕 중 자유 폴링 자동 일시정지 방어선) 및 `update_node_params()`(실행 중 `SafetyGate` 재검증 후 파라미터 즉시 반영)
+  - `lablive/core/studio.py`: `PlanPreviewDialog`(계층 계획·충돌 경고·순서 즉시 조정·"노드 구성 변경 전까지 다시 보지 않기"), 중첩 그룹/루프 모드 인스펙터, 실행 중 노드 파라미터 실시간 적용 연동
+  - `tests/test_studio_and_lcr.py`: 3단 시간축, 중첩 `For`/`Repeat`·`While`, `structure_hash`/`describe_plan`, `hybrid_live` + 실시간 파라미터 변경, `PlanPreviewDialog` 스모크 테스트 추가 (총 31개 테스트 통과)
 - **Newport 1936-R 전체 설정(광파워 `W`/파장/레인지/필터 · 접이식 고급 설정) & 전 장비 수동 유지(Hold) 폴링 일반화**:
   - `lablive/drivers/newport1936.py` & `core/bus.py`: `UNIT_CODES`(`A`/`V`/`W`/`W/cm2`/`J`/`J/cm2`/`dBm`), `configure()`(`FILTer`→`ANALOGFILTER`→`DIGITALFILTER` 안전 순서 준수), `read_value()` 추가 및 시뮬레이터 단위별 `PM:P?` 응답 지원
   - `lablive/core/modes.py`: `ModeParam.advanced`, `InstrumentMode.poll_once()` 도입; `Newport1936` `continuous_read` 확장(기본: `units`/`lambda_nm`, 고급: `meas_mode`/`range_mode`/`range_idx`/`filter_mode`/`analog_filter`/`digital_filter`/`restore_state`) 및 `live_monitor`(Hold), `Hioki3532` `spot_monitor_hold`(Hold), `DSO6104A` `scope_monitor_hold`(Hold) 추가
