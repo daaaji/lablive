@@ -5,6 +5,8 @@ import importlib
 import importlib.util
 import os
 import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -51,6 +53,10 @@ def coerce_param(spec: Param, raw: Any) -> Any:
     return val
 
 
+class RunAbortedError(RuntimeError):
+    """사용자가 실행 중단(abort_event)을 요청했을 때 발생."""
+
+
 @dataclass
 class RunContext:
     run_id: str
@@ -62,6 +68,14 @@ class RunContext:
     sim: bool = False
     log: Callable[[str], None] = print
     summary: dict[str, Any] = field(default_factory=dict)
+    abort_event: threading.Event = field(default_factory=threading.Event)
+    prompt_callback: Callable[[str], bool] | None = None
+    conditions: dict[str, Any] = field(default_factory=dict)
+    operator: str = ""
+    note: str = ""
+    _runner: RecipeRunner | None = None
+    _recipe_registry: RecipeRegistry | None = None
+    _step_counter: int = 0
 
     def add_series(self, name: str, columns: list[str], rows: list[list[Any]]) -> int:
         return self.store.add_series(self.run_id, name, columns, rows)
@@ -76,6 +90,193 @@ class RunContext:
         meta: dict[str, Any] | None = None,
     ) -> int:
         return self.store.add_waveform(self.run_id, name, x, y, x_label=x_label, y_label=y_label, meta=meta)
+
+    def check_abort(self) -> None:
+        if self.abort_event.is_set():
+            raise RunAbortedError("실행 중단 요청됨")
+
+    def wait(self, seconds: float, label: str = "") -> None:
+        """중단 요청(abort_event)에 즉시 반응하는 안정화 대기."""
+        dur = max(0.0, float(seconds))
+        if label:
+            self.log(f"[대기] {label} ({dur:g}s)")
+        end = time.monotonic() + dur
+        while True:
+            self.check_abort()
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return
+            self.abort_event.wait(timeout=min(0.05, rem))
+
+    def wait_until(
+        self,
+        read_fn: Callable[[], Any],
+        predicate: Callable[[Any], bool],
+        stable_for_s: float = 0.0,
+        timeout_s: float = 300.0,
+        poll_s: float = 0.5,
+        label: str = "",
+    ) -> Any:
+        """조건(predicate)이 stable_for_s 동안 연속으로 참이 될 때까지 대기."""
+        if label:
+            self.log(f"[조건 대기] {label} (유지 {stable_for_s:g}s, 제한 {timeout_s:g}s)")
+        start = time.monotonic()
+        stable_since: float | None = None
+        last_val: Any = None
+        while True:
+            self.check_abort()
+            last_val = read_fn()
+            now = time.monotonic()
+            if predicate(last_val):
+                if stable_since is None:
+                    stable_since = now
+                if now - stable_since >= stable_for_s:
+                    return last_val
+            else:
+                stable_since = None
+            if now - start >= timeout_s:
+                raise TimeoutError(f"조건 대기 시간 초과({timeout_s:g}s): {label or last_val!r}")
+            rem = timeout_s - (now - start)
+            self.abort_event.wait(timeout=min(max(0.01, float(poll_s)), max(0.01, rem)))
+
+    def prompt_user(self, message: str) -> bool:
+        """광원 변경·시료 교체 등 사용자 확인이 필요한 단계."""
+        self.check_abort()
+        if self.prompt_callback is not None:
+            return bool(self.prompt_callback(message))
+        self.log(f"[사용자 확인 필요] {message}")
+        return False
+
+    def call_recipe(
+        self,
+        recipe_name: str,
+        raw_params: dict[str, Any] | None = None,
+        conditions: dict[str, Any] | None = None,
+        device_map: dict[str, BaseDriver] | None = None,
+        ack_warnings: bool = True,
+    ) -> dict[str, Any]:
+        """현재 회차의 하위 단계(자식 run)로 다른 레시피를 실행한다.
+
+        - 기존 연결된 장비를 재사용하며 BusManager/장비를 닫지 않는다.
+        - 안전 검증(절대 상한은 항상 차단)과 DB 회차/감사 기록을 수행한다.
+        """
+        self.check_abort()
+        if self._runner is None or self._recipe_registry is None:
+            raise RuntimeError("call_recipe는 RecipeRunner 컨텍스트 안에서만 사용할 수 있음")
+        sub_recipe = self._recipe_registry.create(recipe_name)
+        sub_params = sub_recipe.resolve_params(raw_params)
+        sub_devices = dict(device_map) if device_map is not None else dict(self.devices)
+
+        missing = [alias for alias in sub_recipe.required_roles if alias not in sub_devices]
+        if missing:
+            raise RuntimeError(f"하위 레시피 '{recipe_name}'에 필요한 장비 역할 누락: {', '.join(missing)}")
+
+        merged_cond = dict(self.conditions)
+        if conditions:
+            merged_cond.update(conditions)
+
+        # 2단계 안전 게이트 (절대 상한은 항상 차단)
+        checks = sub_recipe.safety_checks(sub_params, sub_devices)
+        report = SafetyGate.evaluate(checks, self._runner.limits.data)
+        if report.hard_violations:
+            msgs = [v.message() for v in report.hard_violations]
+            raise HardLimitError("하위 레시피 절대 상한 초과로 실행이 차단됨:\n  - " + "\n  - ".join(msgs))
+        ack_records: list[dict[str, Any]] = []
+        if report.warnings:
+            msgs = [w.message() for w in report.warnings]
+            if not ack_warnings:
+                raise WarningAckRequiredError(
+                    f"하위 레시피 '{recipe_name}' 경고 기준 초과:\n  - " + "\n  - ".join(msgs)
+                )
+            for w in report.warnings:
+                ack_records.append(
+                    {
+                        "driver": w.driver,
+                        "param": w.param,
+                        "value": w.value,
+                        "limit": w.limit,
+                        "unit": w.unit,
+                        "label": w.label,
+                        "operator": self.operator,
+                    }
+                )
+
+        self._step_counter += 1
+        step_idx = self._step_counter
+        sub_run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19] + f"_{sub_recipe.name}"
+        # 동일 밀리초 충돌 방지
+        while self.store.get_run(sub_run_id) is not None:
+            sub_run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19] + f"_{step_idx}_{sub_recipe.name}"
+
+        inst_meta = {
+            alias: {
+                "driver": d.spec.name,
+                "model": d.spec.model,
+                "address": d.address,
+                "transport": d.transport.transport,
+            }
+            for alias, d in sub_devices.items()
+        }
+        self.store.create_run(
+            run_id=sub_run_id,
+            recipe=sub_recipe.name,
+            operator=self.operator,
+            note=f"step {step_idx} of {self.run_id}",
+            params=sub_params,
+            instruments=inst_meta,
+            warnings_ack=ack_records,
+            parent_run_id=self.run_id,
+            step_index=step_idx,
+            conditions=merged_cond,
+        )
+        for rec in ack_records:
+            self.store.log_audit(
+                event_type="warning_ack",
+                operator=self.operator or "unknown",
+                target=f"{sub_run_id}:{rec['driver']}.{rec['param']}",
+                old_obj={"limit": rec["limit"], "unit": rec["unit"]},
+                new_obj={"value": rec["value"], "acked": True},
+                reason=rec["label"] or "하위 레시피 경고 확인",
+            )
+
+        sub_ctx = RunContext(
+            run_id=sub_run_id,
+            recipe=sub_recipe,
+            devices=sub_devices,
+            params=sub_params,
+            store=self.store,
+            registry=self.registry,
+            sim=self.sim,
+            log=self.log,
+            abort_event=self.abort_event,
+            prompt_callback=self.prompt_callback,
+            conditions=merged_cond,
+            operator=self.operator,
+            note=self.note,
+            _runner=self._runner,
+            _recipe_registry=self._recipe_registry,
+        )
+        sub_status = "failed"
+        try:
+            res = sub_recipe.run(sub_ctx)
+            if isinstance(res, dict):
+                sub_ctx.summary.update(res)
+            sub_status = "completed"
+            return {"run_id": sub_run_id, "summary": sub_ctx.summary, "status": sub_status}
+        except (RunAbortedError, KeyboardInterrupt) as e:
+            sub_status = "aborted"
+            if not sub_ctx.summary:
+                sub_ctx.summary = {"error": f"{type(e).__name__}: {e}"}
+            raise
+        except Exception as e:
+            if not sub_ctx.summary:
+                sub_ctx.summary = {"error": f"{type(e).__name__}: {e}"}
+            raise
+        finally:
+            try:
+                self.store.finish_run(sub_run_id, sub_status, sub_ctx.summary)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class Recipe:
@@ -197,6 +398,12 @@ class RecipeRunner:
         ack_warnings: bool = False,
         ack_callback: Callable[[list[str]], bool] | None = None,
         sim: bool = False,
+        recipe_registry: RecipeRegistry | None = None,
+        abort_event: threading.Event | None = None,
+        prompt_callback: Callable[[str], bool] | None = None,
+        conditions: dict[str, Any] | None = None,
+        parent_run_id: str | None = None,
+        step_index: int | None = None,
     ) -> tuple[str, dict[str, Any], str]:
         params = recipe.resolve_params(raw_params)
         bus_manager = BusManager()
@@ -205,6 +412,7 @@ class RecipeRunner:
         status = "failed"
         summary: dict[str, Any] = {}
         run_created = False
+        evt = abort_event if abort_event is not None else threading.Event()
 
         try:
             devices = resolve_devices(
@@ -266,6 +474,9 @@ class RecipeRunner:
                 params=params,
                 instruments=inst_meta,
                 warnings_ack=ack_records,
+                parent_run_id=parent_run_id,
+                step_index=step_index,
+                conditions=conditions,
             )
             run_created = True
 
@@ -288,6 +499,13 @@ class RecipeRunner:
                 registry=self.registry,
                 sim=sim,
                 log=self.log,
+                abort_event=evt,
+                prompt_callback=prompt_callback,
+                conditions=dict(conditions or {}),
+                operator=operator,
+                note=note,
+                _runner=self,
+                _recipe_registry=recipe_registry,
             )
             res = recipe.run(ctx)
             if isinstance(res, dict):
@@ -295,6 +513,10 @@ class RecipeRunner:
             summary = ctx.summary
             status = "completed"
             return run_id, summary, status
+        except RunAbortedError as e:
+            status = "aborted"
+            summary = {"error": f"RunAbortedError: {e}"}
+            raise
         except KeyboardInterrupt:
             status = "aborted"
             summary = {"error": "KeyboardInterrupt"}
@@ -307,7 +529,10 @@ class RecipeRunner:
             # 어떤 경로로 끝나든 모든 장비에 EMERGENCY safe_off() 수행
             for alias, d in devices.items():
                 try:
-                    ok = d.safe_off()
+                    try:
+                        ok = d.safe_off(reason=status)
+                    except TypeError:
+                        ok = d.safe_off()
                     if not ok:
                         self.log(f"!! [{alias}] safe_off() 확인 실패 — 장비 전면 패널 확인 필요 !!")
                 except Exception as e:  # noqa: BLE001

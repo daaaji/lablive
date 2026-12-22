@@ -186,6 +186,13 @@ class BusManager:
     def __init__(self):
         self._lock = threading.Lock()
         self._workers: dict[str, BusWorker] = {}
+        self._sim_shared: dict[str, Any] = {
+            "high": 1.0,
+            "low": 0.0,
+            "per": 1e-6,
+            "wid": 100e-9,
+            "tran": 2e-9,
+        }
 
     def worker_for(self, address: str) -> BusWorker:
         key = bus_key(address)
@@ -470,9 +477,23 @@ class SimBusTransport(BaseBusTransport):
 
     transport = "sim"
 
-    def __init__(self, address: str, worker: BusWorker, kind: str, device_id: str | None = None):
+    def __init__(
+        self,
+        address: str,
+        worker: BusWorker,
+        kind: str,
+        device_id: str | None = None,
+        shared_state: dict[str, Any] | None = None,
+    ):
         super().__init__(address, worker, device_id=device_id)
         self.kind = kind
+        self._shared = shared_state if shared_state is not None else {
+            "high": 1.0,
+            "low": 0.0,
+            "per": 1e-6,
+            "wid": 100e-9,
+            "tran": 2e-9,
+        }
         self._state: dict[str, Any] = {
             "func": "CURR",
             "I": 0.0,
@@ -485,11 +506,7 @@ class SimBusTransport(BaseBusTransport):
             "out": False,
             "out1": False,
             "out2": False,
-            "high": 1.0,
-            "low": 0.0,
-            "per": 1e-6,
-            "wid": 100e-9,
-            "tran": 2e-9,
+            "trig_src": "INT",
             "errs": [],
             "pm": {
                 "PM:MODE?": "0",
@@ -503,6 +520,14 @@ class SimBusTransport(BaseBusTransport):
                 "PM:DS:INTerval?": "1",
             },
             "wav_points": 1000,
+            "wav_mode": "NORM",
+            "wav_sour": 1,
+            "tim_scal": 5e-9,
+            "tim_pos": -5e-9,
+            "tim_ref": "LEFT",
+            "trig_slope": "POS",
+            "chan_imp": {1: "ONEM", 2: "ONEM"},
+            "dual_dig": False,
         }
 
     def clear(self, priority: Priority = Priority.CONTROL) -> None:
@@ -547,21 +572,69 @@ class SimBusTransport(BaseBusTransport):
             header = f"#6{len(payload):06d}".encode("ascii")
             return header + payload
 
+    def _waveform_axis(self) -> tuple[int, float, float, int]:
+        st = self._state
+        n = int(st.get("wav_points", 1000))
+        if st.get("tim_ref", "LEFT") == "LEFT" and st.get("wav_mode", "NORM") == "NORM" and not st.get("dual_dig"):
+            xinc = 50e-9 / max(1, n - 1)
+            return n, xinc, -5e-9, 0
+        span = 10.0 * float(st.get("tim_scal", 5e-9))
+        pos = float(st.get("tim_pos", 0.0))
+        xinc = span / max(1, n - 1)
+        xorg = pos - 0.5 * span
+        return n, xinc, xorg, 0
+
     def _binary_waveform(self, datatype: str, is_big_endian: bool) -> list[int]:
-        n = int(self._state.get("wav_points", 1000))
-        # 합성 TDR 파형: t = -5 ~ +45 ns, 0 ns에 첫 계단(~1.0 V), 10.5 ns에 반사 계단(~1.95 V)
+        st = self._state
+        n, xinc, xorg, xref = self._waveform_axis()
         yinc = 4.0 / 65535.0 if datatype == "H" else 4.0 / 255.0
         yorg = -0.5
-        out = []
+        max_code = 65535 if datatype == "H" else 255
+        is_tdr = (
+            st.get("tim_ref", "LEFT") == "LEFT"
+            and st.get("wav_mode", "NORM") == "NORM"
+            and not st.get("dual_dig")
+        )
+        out: list[int] = []
+        if is_tdr:
+            # 합성 TDR 파형: t = -5 ~ +45 ns, 0 ns에 첫 계단(~1.0 V), 10.5 ns에 반사 계단(~1.95 V)
+            for i in range(n):
+                t_ns = -5.0 + 50.0 * i / max(1, n - 1)
+                v = 0.0
+                if t_ns >= 0.0:
+                    v += 1.0 * (1.0 - math.exp(-t_ns / 0.6))
+                if t_ns >= 10.5:
+                    v += 0.95 * (1.0 - math.exp(-(t_ns - 10.5) / 0.8))
+                code = int(round((v - yorg) / yinc))
+                out.append(max(0, min(max_code, code)))
+            return out
+
+        ch = int(st.get("wav_sour", 1))
+        lo = float(self._shared.get("low", 0.0))
+        hi = float(self._shared.get("high", 1.0))
+        per = max(1e-9, float(self._shared.get("per", 1e-6)))
+        wid = max(1e-10, min(per * 0.9, float(self._shared.get("wid", 100e-9))))
+        tran = max(0.5e-9, float(self._shared.get("tran", 2e-9)))
+        scale = 1.0 if ch == 1 else (0.95 if st.get("chan_imp", {}).get(2) == "FIFT" else 0.99)
+        delay = 0.0 if ch == 1 else 0.45e-9
+        slope = st.get("trig_slope", "POS")
+        # 하강 트리거면 펄스 하강 에지를 t=0 근처로 이동
+        phase_shift = -wid if (slope == "NEG" and float(st.get("tim_scal", 5e-9)) <= 50e-9) else 0.0
+
+        def _pulse_v(t: float) -> float:
+            ph = (t - delay - phase_shift) % per
+            if ph < tran:
+                return lo + (hi - lo) * (ph / tran)
+            if ph < wid:
+                return hi
+            if ph < wid + tran:
+                return hi - (hi - lo) * ((ph - wid) / tran)
+            return lo
+
         for i in range(n):
-            t_ns = -5.0 + 50.0 * i / max(1, n - 1)
-            v = 0.0
-            if t_ns >= 0.0:
-                v += 1.0 * (1.0 - math.exp(-t_ns / 0.6))
-            if t_ns >= 10.5:
-                v += 0.95 * (1.0 - math.exp(-(t_ns - 10.5) / 0.8))
+            t = xorg + (i - xref) * xinc
+            v = _pulse_v(t) * scale
             code = int(round((v - yorg) / yinc))
-            max_code = 65535 if datatype == "H" else 255
             out.append(max(0, min(max_code, code)))
         return out
 
@@ -698,33 +771,51 @@ class SimBusTransport(BaseBusTransport):
         elif c.startswith(":VOLT1:HIGH "):
             m = _NUM_RE.search(c[12:])
             if m:
-                st["high"] = float(m.group())
+                self._shared["high"] = float(m.group())
         elif c == ":VOLT1:HIGH?":
-            return f"{st['high']:.6E}"
+            return f"{self._shared['high']:.6E}"
         elif c.startswith(":VOLT1:LOW "):
             m = _NUM_RE.search(c[11:])
             if m:
-                st["low"] = float(m.group())
+                self._shared["low"] = float(m.group())
         elif c == ":VOLT1:LOW?":
-            return f"{st['low']:.6E}"
+            return f"{self._shared['low']:.6E}"
         elif c.startswith(":PULS:PER "):
             m = _NUM_RE.search(c[10:])
             if m:
-                st["per"] = float(m.group())
+                self._shared["per"] = float(m.group())
         elif c == ":PULS:PER?":
-            return f"{st['per']:.6E}"
+            return f"{self._shared['per']:.6E}"
         elif c.startswith(":PULS:WIDT1 "):
             m = _NUM_RE.search(c[12:])
             if m:
-                st["wid"] = float(m.group())
+                self._shared["wid"] = float(m.group())
         elif c == ":PULS:WIDT1?":
-            return f"{st['wid']:.6E}"
+            return f"{self._shared['wid']:.6E}"
         elif c.startswith(":PULS:TRAN1 "):
             m = _NUM_RE.search(c[12:])
             if m:
-                st["tran"] = float(m.group())
-        elif c == ":PULS:TRAN1?":
-            return f"{st['tran']:.6E}"
+                self._shared["tran"] = float(m.group())
+        elif c == ":PULS:TRAN1?" or c == ":PULS:TRAN1:TRA?":
+            return f"{self._shared['tran']:.6E}"
+        elif c.startswith(":TRIG:SOUR "):
+            st["trig_src"] = c.split(None, 1)[1].strip()
+        elif c == ":TRIG:SOUR?":
+            return str(st.get("trig_src", "INT"))
+        elif c == ":SYST:WARN:STR?":
+            return '""'
+        elif c == ":PULS:DEL1?":
+            return "0.000000E+00"
+        elif c == ":PULS:DOUB1?":
+            return "0"
+        elif c == ":VOLT1:LIM?":
+            return "5.000000E+00"
+        elif c == ":VOLT1:LIM:LOW?":
+            return "-5.000000E+00"
+        elif c == ":VOLT1:LIM:STAT?":
+            return "0"
+        elif c == ":OUTP1:IMP:EXT?":
+            return "50OHM"
         return ""
 
     def _dso6104(self, c: str) -> str:
@@ -737,20 +828,67 @@ class SimBusTransport(BaseBusTransport):
             return "0"
         if c == ":OPER:COND?":
             return "0"
+        if c.startswith(":DIG "):
+            st["dual_dig"] = "CHAN2" in c.upper()
+            return ""
+        if c == ":ACQ:POIN?":
+            return "25000"
+        if c.startswith(":WAV:POIN:MODE "):
+            st["wav_mode"] = c.split(None, 1)[1].strip().upper()
+            return ""
+        if c == ":WAV:POIN:MODE?":
+            return str(st.get("wav_mode", "NORM"))
+        if c.startswith(":WAV:SOUR "):
+            s = c.split(None, 1)[1].strip().upper()
+            if s.startswith("CHAN") and s[4:].isdigit():
+                st["wav_sour"] = int(s[4:])
+            return ""
+        if c.startswith(":TIM:SCAL "):
+            m = _NUM_RE.search(c[10:])
+            if m:
+                st["tim_scal"] = float(m.group())
+            return ""
+        if c.startswith(":TIM:POS "):
+            m = _NUM_RE.search(c[9:])
+            if m:
+                st["tim_pos"] = float(m.group())
+            return ""
+        if c.startswith(":TIM:REF "):
+            st["tim_ref"] = c.split(None, 1)[1].strip().upper()
+            return ""
+        if c.startswith(":TRIG:EDGE:SLOP "):
+            st["trig_slope"] = c.split(None, 1)[1].strip().upper()
+            return ""
+        if c.startswith(":CHAN") and ":IMP " in c:
+            ch_str, imp = c[5:].split(":IMP ", 1)
+            if ch_str.isdigit():
+                st.setdefault("chan_imp", {})[int(ch_str)] = imp.strip().upper()
+            return ""
         if c.startswith(":WAV:POIN "):
             m = _NUM_RE.search(c[10:])
             if m:
                 st["wav_points"] = int(float(m.group()))
         elif c == ":WAV:PRE?":
-            n = int(st.get("wav_points", 1000))
-            xinc = 50e-9 / max(1, n - 1)
-            xorg = -5e-9
-            xref = 0
-            yinc = 4.0 / 65535.0
+            n, xinc, xorg, xref = self._waveform_axis()
+            yinc = 4.0 / 65535.0 if st.get("wav_mode", "NORM") == "NORM" and not st.get("dual_dig") else 4.0 / 255.0
             yorg = -0.5
             yref = 0
             return f"1,0,{n},1,{xinc:.6E},{xorg:.6E},{xref},{yinc:.6E},{yorg:.6E},{yref}"
+        elif c.startswith(":MEAS:PER?"):
+            return f"{float(self._shared.get('per', 1e-6)):.6E}"
+        elif c.startswith(":MEAS:PWID?"):
+            return f"{float(self._shared.get('wid', 100e-9)):.6E}"
+        elif c.startswith(":MEAS:VTOP?"):
+            return f"{float(self._shared.get('high', 1.0)):.6E}"
+        elif c.startswith(":MEAS:VBAS?"):
+            return f"{float(self._shared.get('low', 0.0)):.6E}"
+        elif c.startswith(":MEAS:RIS?") or c.startswith(":MEAS:FALL?"):
+            return f"{math.hypot(float(self._shared.get('tran', 2e-9)), 0.35e-9):.6E}"
+        elif c.startswith(":MEAS:COUN?"):
+            return f"{1.0 / max(1e-12, float(self._shared.get('per', 1e-6))):.3f}"
         elif c.endswith(":IMP?"):
+            if c.startswith(":CHAN") and c[5:6].isdigit():
+                return str(st.get("chan_imp", {}).get(int(c[5:6]), "ONEM"))
             return "ONEM"
         elif c.endswith(":PROT?"):
             return "0"

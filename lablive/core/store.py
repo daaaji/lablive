@@ -75,7 +75,10 @@ class LabStore:
                     params_json TEXT,
                     instruments_json TEXT,
                     summary_json TEXT,
-                    warnings_ack_json TEXT
+                    warnings_ack_json TEXT,
+                    parent_run_id TEXT,
+                    step_index INTEGER,
+                    conditions_json TEXT
                 );
                 CREATE TABLE IF NOT EXISTS series (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,6 +109,14 @@ class LabStore:
                 );
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+            for col_name, col_type in (
+                ("parent_run_id", "TEXT"),
+                ("step_index", "INTEGER"),
+                ("conditions_json", "TEXT"),
+            ):
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_type}")
 
     def create_run(
         self,
@@ -116,14 +127,18 @@ class LabStore:
         params: dict[str, Any] | None = None,
         instruments: dict[str, Any] | None = None,
         warnings_ack: list[dict[str, Any]] | None = None,
+        parent_run_id: str | None = None,
+        step_index: int | None = None,
+        conditions: dict[str, Any] | None = None,
     ) -> str:
         now = datetime.now().isoformat(timespec="seconds")
         with self._connect() as conn:
             conn.execute(
                 """INSERT INTO runs
                    (id, recipe, status, started_at, operator, note,
-                    params_json, instruments_json, summary_json, warnings_ack_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    params_json, instruments_json, summary_json, warnings_ack_json,
+                    parent_run_id, step_index, conditions_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     run_id,
                     recipe,
@@ -135,6 +150,9 @@ class LabStore:
                     json.dumps(instruments or {}, ensure_ascii=False),
                     json.dumps({}, ensure_ascii=False),
                     json.dumps(warnings_ack or [], ensure_ascii=False),
+                    parent_run_id,
+                    step_index,
+                    json.dumps(conditions or {}, ensure_ascii=False),
                 ),
             )
         return run_id
@@ -217,6 +235,35 @@ class LabStore:
             row = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
         return self._row_to_run(row) if row else None
 
+    def list_child_runs(self, parent_run_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM runs WHERE parent_run_id=?
+                   ORDER BY COALESCE(step_index, 0) ASC, started_at ASC, id ASC""",
+                (parent_run_id,),
+            ).fetchall()
+        return [self._row_to_run(r) for r in rows]
+
+    def resolve_run_id(self, spec: str) -> str:
+        s = (spec or "").strip()
+        if s.lower() == "latest":
+            offset = 0
+        elif s.startswith("-") and s[1:].isdigit():
+            n = int(s[1:])
+            if n < 1:
+                raise KeyError(f"유효하지 않은 회차 참조: {spec}")
+            offset = n - 1
+        else:
+            return s
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM runs ORDER BY started_at DESC, id DESC LIMIT 1 OFFSET ?",
+                (offset,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"회차를 찾지 못함: {spec}")
+        return str(row["id"])
+
     def get_series(self, run_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM series WHERE run_id=? ORDER BY id", (run_id,)).fetchall()
@@ -281,6 +328,8 @@ class LabStore:
 
     @staticmethod
     def _row_to_run(r: sqlite3.Row) -> dict[str, Any]:
+        keys = set(r.keys())
+        cond_raw = r["conditions_json"] if "conditions_json" in keys else None
         return {
             "id": r["id"],
             "recipe": r["recipe"],
@@ -293,4 +342,7 @@ class LabStore:
             "instruments": json.loads(r["instruments_json"] or "{}"),
             "summary": json.loads(r["summary_json"] or "{}"),
             "warnings_ack": json.loads(r["warnings_ack_json"] or "[]"),
+            "parent_run_id": r["parent_run_id"] if "parent_run_id" in keys else None,
+            "step_index": r["step_index"] if "step_index" in keys else None,
+            "conditions": json.loads(cond_raw) if cond_raw else {},
         }

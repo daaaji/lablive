@@ -8,6 +8,7 @@ HIDDEN = ["matplotlib.backends.backend_agg", "matplotlib.backends.backend_tkagg"
           "lablive.gpibdev", "lablive.cli.k2400", "lablive.cli.platform",
           "lablive.core", "lablive.core.bus", "lablive.core.driver", "lablive.core.bench",
           "lablive.core.safety", "lablive.core.store", "lablive.core.export", "lablive.core.recipe",
+          "lablive.core.gui_launcher",
           "lablive.drivers", "lablive.recipes", "lablive.sim"]
 DATAS = [(os.path.join(SRC, "lablive", "drivers"), os.path.join("lablive", "drivers")),
          (os.path.join(SRC, "lablive", "recipes"), os.path.join("lablive", "recipes"))]

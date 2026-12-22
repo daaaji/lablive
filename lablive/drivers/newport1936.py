@@ -111,7 +111,7 @@ class Driver(BaseDriver):
             return statistics.fmean(good), sd, r, len(good)
         return math.nan, math.nan, self.range, 0
 
-    def safe_off(self) -> bool:
+    def safe_off(self, reason: str = "finish") -> bool:
         # 수동 검출기(출력 없음)
         self.transport.worker.emergency_cancel(self.device_id)
         return True

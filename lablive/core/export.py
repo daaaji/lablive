@@ -38,6 +38,57 @@ def _selected(run_id: str, item_name: str, selected_items: set[str] | None) -> b
     return item_name in selected_items or f"{run_id}:{item_name}" in selected_items
 
 
+def _run_tag(run: dict[str, Any]) -> str:
+    """다중 회차 시트명에 붙일 짧은 태그 (조건 태그 우선, 없으면 HHMMSS)."""
+    conds = run.get("conditions") or {}
+    if isinstance(conds, dict) and conds:
+        parts: list[str] = []
+        for k in sorted(conds):
+            v = conds[k]
+            if k in ("temp_k", "T_K") and isinstance(v, (int, float)):
+                parts.append(f"{v:g}K")
+            elif k in ("temp_c", "T_C") and isinstance(v, (int, float)):
+                parts.append(f"{v:g}C")
+            elif isinstance(v, bool):
+                parts.append(k if v else f"no_{k}")
+            else:
+                parts.append(str(v))
+        tag = _BAD_SHEET_CHARS.sub("_", "_".join(parts)).replace(" ", "")
+        if tag:
+            return tag[:16]
+    rid = str(run.get("id") or "")
+    if len(rid) >= 15 and rid[8] == "_":
+        return rid[9:15]
+    return rid[-8:] or "run"
+
+
+def _make_item_label(run: dict[str, Any], item_name: str, multi: bool) -> str:
+    if not multi:
+        return item_name
+    tag = _run_tag(run)
+    # 31자 Excel 제한 내에 태그와 항목 핵심 이름이 모두 보이도록 조정
+    max_item = max(8, 31 - len(tag) - 1)
+    short_item = item_name[:max_item] if len(item_name) > max_item else item_name
+    return f"{tag}_{short_item}"
+
+
+def _expand_run_ids(store: LabStore, run_ids: list[str], include_children: bool = True) -> list[str]:
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for raw_id in run_ids:
+        rid = store.resolve_run_id(raw_id)
+        if rid not in seen:
+            seen.add(rid)
+            expanded.append(rid)
+        if include_children:
+            for child in store.list_child_runs(rid):
+                cid = child["id"]
+                if cid not in seen:
+                    seen.add(cid)
+                    expanded.append(cid)
+    return expanded
+
+
 def _collect_tables(
     store: LabStore,
     run_ids: list[str],
@@ -48,6 +99,7 @@ def _collect_tables(
     summary_rows: list[list[Any]] = []
     tables: list[tuple[str, list[str], list[list[Any]]]] = []
     run_id_set = set(run_ids)
+    multi = len(run_ids) > 1
 
     for rid in run_ids:
         run = store.get_run(rid)
@@ -62,6 +114,9 @@ def _collect_tables(
                 run["ended_at"] or "",
                 run["operator"] or "",
                 run["note"] or "",
+                run.get("parent_run_id") or "",
+                "" if run.get("step_index") is None else run["step_index"],
+                json.dumps(run.get("conditions") or {}, ensure_ascii=False),
                 json.dumps(run["params"], ensure_ascii=False),
                 json.dumps(run["instruments"], ensure_ascii=False),
                 json.dumps(run["summary"], ensure_ascii=False),
@@ -70,12 +125,12 @@ def _collect_tables(
         )
         for s in store.get_series(rid):
             if _selected(rid, s["name"], sel):
-                label = s["name"] if len(run_ids) == 1 else f"{rid}_{s['name']}"
+                label = _make_item_label(run, s["name"], multi=multi)
                 tables.append((label, s["columns"], s["rows"]))
         if include_waveforms:
             for wf in store.get_waveforms(rid, include_data=True):
                 if _selected(rid, wf["name"], sel):
-                    label = wf["name"] if len(run_ids) == 1 else f"{rid}_{wf['name']}"
+                    label = _make_item_label(run, wf["name"], multi=multi)
                     cols = [wf["x_label"] or "x", wf["y_label"] or "y"]
                     rows = [[xv, yv] for xv, yv in zip(wf["x"], wf["y"])]
                     tables.append((label, cols, rows))
@@ -106,6 +161,9 @@ _SUMMARY_COLS = [
     "ended_at",
     "operator",
     "note",
+    "parent_run_id",
+    "step_index",
+    "conditions_json",
     "params_json",
     "instruments_json",
     "summary_json",
@@ -129,14 +187,16 @@ def export_runs(
     fmt: str = "xlsx",
     selected_items: list[str] | None = None,
     include_waveforms: bool = True,
+    include_children: bool = True,
 ) -> Path:
     """선택된 회차·항목들을 다중 시트 .xlsx, CSV 폴더, 또는 CSV ZIP으로 내보낸다."""
     fmt_l = fmt.lower()
     if fmt_l not in ("xlsx", "csv", "csv-zip"):
         raise ValueError(f"지원하지 않는 내보내기 형식: {fmt} (xlsx / csv / csv-zip)")
 
+    resolved_ids = _expand_run_ids(store, run_ids, include_children=include_children)
     summary_rows, tables, audit_rows = _collect_tables(
-        store, run_ids, selected_items=selected_items, include_waveforms=include_waveforms
+        store, resolved_ids, selected_items=selected_items, include_waveforms=include_waveforms
     )
     out = Path(out_path)
 

@@ -714,8 +714,8 @@ class SettingsWindow(tk.Toplevel):
             out["lambda_nm"] = int(out["lambda_nm"])
         if not 0 < out["pd_rate"] <= 50:
             raise ValueError("1936-R 읽기는 0–50 Hz (RS-232 왕복 시간 한계)")
-        if not 0 < out["k_rate"] <= 20:
-            raise ValueError("2400 읽기는 0–20 Hz (RS-232 9600 baud 한계 약 10 Hz, GPIB 더 빠름 — led-check --speed)")
+        if not 0 < out["k_rate"] <= 60:
+            raise ValueError("2400 읽기는 0–60 Hz (RS-232 9600 baud 약 10 Hz, GPIB NPLC 0.1 약 60 Hz — led-k2400 speed)")
         if not 0 < out["compliance"] <= 21:
             raise ValueError("전압 상한은 0 < V ≤ 21")
         out["rsense"] = self.rs.get()

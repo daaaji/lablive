@@ -1,6 +1,17 @@
 # Changelog
 
-## 0.9.0b8 — 2026-12-21
+## 0.9.0b8 — 2026-12-22
+- **범용 계측 플랫폼 2단계(워크플로우 루프 · 벤치 레시피 · GUI 런처) 추가**:
+  - `lablive/core/store.py`: 기존 `runs` 테이블 자동 마이그레이션(`parent_run_id`, `step_index`, `conditions_json`), `list_child_runs()`, `resolve_run_id("latest"|"-1"|...)` 추가
+  - `lablive/core/export.py`: 부모 회차 내보내기 시 자식 회차 자동 포함(`include_children`), 조건 태그 기반 짧은 시트명(`dark_300K_iv` 등, 31자 제한 준수)
+  - `lablive/core/driver.py` & 내장 드라이버 4종: 커스텀 SDK 전송 훅(`transports: [sdk]` + `create_transport(...)`) 지원 및 `safe_off(reason=...)` 시그니처 통일
+  - `lablive/core/recipe.py`: `RunAbortedError`, `ctx.check_abort()`, `ctx.wait()`, `ctx.wait_until()`, `ctx.prompt_user()`, `ctx.call_recipe()`(장비 재사용 + 자식 회차 기록) 추가
+  - `lablive/core/bus.py` & `agilent81110a.py` / `agilent_dso6104a.py`: 시뮬레이터 `BusManager` 단위 신호 상태 공유(`_sim_shared`), 81110A/DSO6104A 재사용 헬퍼(`configure_base`, `set_timing`, `readback_levels`, `acquire_raw_byte`, `acquire_dual_channel`, `measure_scalar`) 추가
+  - `lablive/recipes/`: `ito_link`, `pulse_scope`, `precise_timing`, `loop_example` 레시피 4종 추가 (기존 `extras/bench/*` 유지)
+  - `lablive/core/gui_launcher.py` & `lablive/cli/platform.py`: `lablive gui [--sim]` (벤치 / 레시피 실행 / 데이터 탐색 / 상한·감사 로그 4개 탭 + 비상 OFF), `lablive runs show <run_id|latest>`, `lablive export --no-children`
+  - `lablive/gui.py`: GPIB NPLC 0.1 실측(59.4 Hz) 반영해 `k_rate` 입력 상한을 `20` → `60 Hz`로 상향
+  - `packaging/lablive.spec`: `lablive.core.gui_launcher` hidden import 추가
+  - `tests/test_platform.py`: 2단계 통합·마이그레이션·SDK 훅·루프·벤치 레시피·GUI 스모크 테스트 추가 (총 13개 테스트 통과)
 - **범용 계측 플랫폼 1단계(MVP) 코어 추가** (기존 `led-*` 명령과 공존):
   - `lablive/core/bus.py`: 물리 버스별 전용 워커 + 우선순위 큐(`EMERGENCY > CONTROL > BULK > POLL`). 공유 버스(`GPIB0`) 직렬화, 독립 채널(`COMx`, `USB0::...`) 병렬 실행, 대용량 전송 중 동일 장비 `POLL` 일시정지, 비상 명령 시 `POLL` 취소
   - `lablive/core/driver.py` + `lablive/drivers/`: 역할(`source_meter`, `optical_detector`, `pulse_generator`, `oscilloscope`) + YAML 명령 매핑 + Python 안전 훅 혼합 드라이버 4종(`keithley2400`, `newport1936`, `agilent81110a`, `agilent_dso6104a`), `<home>/drivers/` 동적 로드

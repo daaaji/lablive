@@ -62,10 +62,67 @@ class Driver(BaseDriver):
             v = [(r - yref) * yinc + yorg for r in raw]
             return t, v
 
+    def _read_byte_block(self) -> bytes:
+        self.raw_write(":WAV:DATA?", priority=Priority.BULK)
+        raw = self.transport.read_raw(priority=Priority.BULK)
+        nd = int(raw[1:2])
+        ln = int(raw[2 : 2 + nd])
+        data = raw[2 + nd : 2 + nd + ln]
+        if raw[:1] != b"#" or len(data) != ln:
+            raise ValueError(f"스코프 바이너리 블록 오류 (기대 {ln}, 수신 {len(data)})")
+        return data
+
+    def acquire_raw_byte(self, channel: int = 1, max_points: int = 2000000) -> tuple[list[float], bytes]:
+        """STOP(:DIG) 후 RAW 메모리 원본(BYTE)과 preamble을 획득한다."""
+        ch = int(channel)
+        with self.transport.worker.bulk_context(self.device_id):
+            self.raw_write(f":DIG CHAN{ch}", priority=Priority.BULK)
+            self.raw_query("*OPC?", priority=Priority.BULK)
+            self.raw_write(f":WAV:SOUR CHAN{ch}", priority=Priority.BULK)
+            self.raw_write(":WAV:FORM BYTE", priority=Priority.BULK)
+            self.raw_write(":WAV:POIN:MODE RAW", priority=Priority.BULK)
+            avail = int(float(self.raw_query(":ACQ:POIN?", priority=Priority.BULK)))
+            self.raw_write(f":WAV:POIN {min(avail, int(max_points))}", priority=Priority.BULK)
+            self.raw_query("*OPC?", priority=Priority.BULK)
+            pre = [float(x) for x in self.raw_query(":WAV:PRE?", priority=Priority.BULK).split(",")]
+            data = self._read_byte_block()
+            return pre, data
+
+    def acquire_dual_channel(
+        self, mode: str = "RAW", max_points: int = 2000000
+    ) -> dict[int, tuple[float, float, float, list[float]]]:
+        """CH1, CH2 동시 단발 획득 → {ch: (xinc, xorg, xref, voltages)}."""
+        mode_u = mode.upper()
+        out: dict[int, tuple[float, float, float, list[float]]] = {}
+        with self.transport.worker.bulk_context(self.device_id):
+            self.raw_write(":DIG CHAN1,CHAN2", priority=Priority.BULK)
+            self.raw_query("*OPC?", priority=Priority.BULK)
+            for ch in (1, 2):
+                self.raw_write(f":WAV:SOUR CHAN{ch}", priority=Priority.BULK)
+                self.raw_write(":WAV:FORM BYTE", priority=Priority.BULK)
+                self.raw_write(f":WAV:POIN:MODE {mode_u}", priority=Priority.BULK)
+                if mode_u == "RAW":
+                    avail = int(float(self.raw_query(":ACQ:POIN?", priority=Priority.BULK)))
+                    self.raw_write(f":WAV:POIN {min(avail, int(max_points))}", priority=Priority.BULK)
+                else:
+                    self.raw_write(":WAV:POIN 1000", priority=Priority.BULK)
+                self.raw_query("*OPC?", priority=Priority.BULK)
+                pre = [float(x) for x in self.raw_query(":WAV:PRE?", priority=Priority.BULK).split(",")]
+                data = self._read_byte_block()
+                xinc, xorg, xref, yinc, yorg, yref = pre[4], pre[5], pre[6], pre[7], pre[8], pre[9]
+                v = [(b - yref) * yinc + yorg for b in data]
+                out[ch] = (xinc, xorg, xref, v)
+        return out
+
+    def measure_scalar(self, kind: str, channel: int = 1) -> float:
+        """스칼라 자동 측정 (PER, PWID, VTOP, VBAS, RIS, FALL, COUN)."""
+        cmd = f":MEAS:{kind.upper()}? CHAN{int(channel)}"
+        return float(self.raw_query(cmd, priority=Priority.CONTROL))
+
     def run_free(self) -> None:
         self.raw_write(":RUN", priority=Priority.CONTROL)
 
-    def safe_off(self) -> bool:
+    def safe_off(self, reason: str = "finish") -> bool:
         self.transport.worker.emergency_cancel(self.device_id)
         try:
             self.raw_write(":RUN", priority=Priority.EMERGENCY)

@@ -95,7 +95,7 @@ class BaseDriver:
             out.append(e)
         return out
 
-    def safe_off(self) -> bool:
+    def safe_off(self, reason: str = "finish") -> bool:
         """비상/종료 시 출력을 안전하게 끈다 (서브클래스에서 반드시 구현 권장)."""
         try:
             self.transport.worker.emergency_cancel(self.device_id)
@@ -232,30 +232,41 @@ class DriverRegistry:
         spec = self.get(driver_name)
         worker = bus_manager.worker_for(address)
         dev_id = device_id or f"{spec.name}@{address}"
-        if sim:
-            tr: BaseBusTransport = SimBusTransport(address, worker, kind=spec.name, device_id=dev_id)
-        else:
-            kind = _detect_transport(address, spec)
-            timeout = float(spec.defaults.get("timeout_s", 5.0))
-            if kind == "rs232":
-                baud = int(spec.defaults.get("baud", 9600))
-                term = str(spec.defaults.get("term", "\r"))
-                eol = str(spec.defaults.get("eol", "\r")).encode("ascii")
-                tr = SerialBusTransport(
-                    address, worker, baud=baud, term=term, eol=eol, timeout=timeout, device_id=dev_id
-                )
-            else:
-                write_term = str(spec.defaults.get("write_term", "\n"))
-                read_term = spec.defaults.get("read_term", None)
-                chunk_size = spec.defaults.get("chunk_size", None)
-                tr = VisaBusTransport(
+        cls = spec.hook_cls or BaseDriver
+        tr: BaseBusTransport | None = None
+        is_custom_transport = ("sdk" in spec.transports) or ("custom" in spec.transports)
+        if hasattr(cls, "create_transport") and (is_custom_transport or not sim):
+            tr = cls.create_transport(spec, address, worker, device_id=dev_id, sim=sim)
+        if tr is None:
+            if sim:
+                tr = SimBusTransport(
                     address,
                     worker,
-                    timeout=timeout,
-                    write_term=write_term,
-                    read_term=read_term,
-                    chunk_size=int(chunk_size) if chunk_size else None,
+                    kind=spec.name,
                     device_id=dev_id,
+                    shared_state=getattr(bus_manager, "_sim_shared", None),
                 )
-        cls = spec.hook_cls or BaseDriver
+            else:
+                kind = _detect_transport(address, spec)
+                timeout = float(spec.defaults.get("timeout_s", 5.0))
+                if kind == "rs232":
+                    baud = int(spec.defaults.get("baud", 9600))
+                    term = str(spec.defaults.get("term", "\r"))
+                    eol = str(spec.defaults.get("eol", "\r")).encode("ascii")
+                    tr = SerialBusTransport(
+                        address, worker, baud=baud, term=term, eol=eol, timeout=timeout, device_id=dev_id
+                    )
+                else:
+                    write_term = str(spec.defaults.get("write_term", "\n"))
+                    read_term = spec.defaults.get("read_term", None)
+                    chunk_size = spec.defaults.get("chunk_size", None)
+                    tr = VisaBusTransport(
+                        address,
+                        worker,
+                        timeout=timeout,
+                        write_term=write_term,
+                        read_term=read_term,
+                        chunk_size=int(chunk_size) if chunk_size else None,
+                        device_id=dev_id,
+                    )
         return cls(spec, address, tr, device_id=dev_id)

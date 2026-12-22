@@ -389,27 +389,43 @@ with LedSession(pm, k, 0.1, prof["compliance_V"], i_max=prof["i_max_A"], profile
         ...   # LED 켜진 채 다른 측정
 ```
 
-## 범용 계측 플랫폼 1단계 (`lablive` CLI)
+## 범용 계측 플랫폼 (`lablive` CLI & GUI)
 
-기존 `led-*` 명령을 그대로 유지하면서, 장비 계층(`YAML` 명령 스펙 + Python 안전 훅)과 측정 레시피 계층을 분리한 범용 코어가 추가되었습니다.
+기존 `led-*` 명령을 그대로 유지하면서, 장비 계층(`YAML` 명령 스펙 + Python 안전 훅)과 측정 레시피 계층을 분리한 범용 플랫폼입니다.
 
+### 1단계 (MVP 코어)
 - **물리 버스 스케줄러 (`lablive/core/bus.py`)**: `GPIB0` 공유 버스는 단일 워커가 직렬화하고, `COMx`/`USB0::...`는 병렬 실행합니다. 우선순위(`EMERGENCY > CONTROL > BULK > POLL`)로 비상 OFF가 폴링을 즉시 제칩니다.
 - **확장 폴더 (재빌드 불필요)**: `<home>/drivers/` (`*.yaml` + 선택적 `*.py` 훅), `<home>/recipes/` (`*.py`)에 파일을 넣으면 자동으로 인식합니다.
 - **2단계 안전 & 관리자 PIN 잠금 (`limits.json`)**: 경고 기준 초과는 숙지 확인 후 실행(감사 기록 저장), 절대 상한은 차단됩니다. 상한 수정은 관리자 PIN 설정 후 변경자·사유와 함께 기록됩니다.
 - **통합 저장 & 다중 시트 내보내기 (`lablive.db`)**: 회차·시계열·압축 파형·감사 로그를 SQLite에 저장하고 체크한 항목만 `.xlsx` 다중 시트 / CSV 폴더 / CSV ZIP으로 내보낼 수 있습니다.
 
+### 2단계 (워크플로우 루프 · 벤치 레시피 · GUI 런처)
+- **계층형 회차 & 조건문 루프 (`store.py`, `recipe.py`)**: 기존 `runs` 테이블을 자동 마이그레이션(`parent_run_id`, `step_index`, `conditions_json`)하며, `ctx.wait()`, `ctx.wait_until()`, `ctx.prompt_user()`, `ctx.call_recipe()`, `abort_event` 기반 즉시 중단을 지원합니다.
+- **커스텀 SDK 전송 훅 (`driver.py`)**: 드라이버 YAML에 `transports: [sdk]`(또는 `custom`)와 훅 클래스의 `create_transport(...)`를 구현하면 VersaSTAT 3 등 벤더 SDK/DLL 기반 장비도 동일 인터페이스로 연결할 수 있습니다.
+- **내보내기 개선 (`export.py`)**: `latest` / `-1` 단축 회차 참조, 부모 회차 내보내기 시 자식 회차 자동 포함(`--no-children`으로 해제), Excel 31자 제한을 고려한 조건 태그 시트명(`dark_300K_iv` 등)을 지원합니다.
+- **벤치 이식 레시피 & 루프 템플릿 (`lablive/recipes/`)**: `ito_link`, `pulse_scope`, `precise_timing`, `loop_example` 추가 (기존 `extras/bench/*` 원본 유지).
+- **플랫폼 GUI 런처 (`lablive gui [--sim]`)**: 벤치 / 레시피 실행(파라미터 폼 자동 생성, 2단계 안전 배너·확인 체크, 실행/중단, 실시간 로그) / 데이터 탐색(부모→자식 회차 체크박스 트리, 미리보기, 선택 내보내기) / 상한·감사 로그(관리자 PIN·수정 모달) 4개 탭 + 상단 비상 OFF(`ESTOP`) 버튼.
+- **실장비 반영**: GPIB NPLC 0.1 실측(59.4 Hz) 결과를 반영해 `led-gui`의 `k_rate` 입력 상한을 `20` → `60 Hz`로 상향했습니다.
+
 ```powershell
+lablive gui --sim                                   # 범용 플랫폼 GUI 런처 실행
 lablive bench scan --sim --save                     # 전체 버스(GPIB/USB/RS-232) 스캔 및 bench.yaml 저장
 lablive drivers                                     # 로드된 드라이버 목록 (내장 + 사용자)
 lablive recipes                                     # 로드된 레시피 목록 (내장 + 사용자)
 lablive run bus_check --sim                         # 읽기 전용 버스 점검
 lablive run tdr --sim -P cable=nA1 -P reps=1        # TDR 측정 (81110A + DSO6104A)
 lablive run smu_iv --sim -P points=5 -P i_stop=0.02 # 2400 I-V (검출기 연결 시 I-V-L)
+lablive run ito_link --sim -P mode=cal              # ITO 2단자 보정 (ito_cal.json)
+lablive run ito_link --sim -P mode=meas             # ITO 2단자 지연·저항 측정
+lablive run pulse_scope --sim                       # 81110A 펄스 사양 검증 (DSO6104A 스칼라 측정)
+lablive run precise_timing --sim                    # 81110A 주기·폭 정밀 검증 (RAW 파형)
+lablive run loop_example --sim -P cycles=2          # 조건문 루프·하위 레시피 조합 템플릿
 lablive limits show                                 # 경고/절대 상한 확인
 lablive limits init-pin                             # 관리자 PIN 최초 설정/변경
 lablive limits set keithley2400 current_A --warn 0.15 --hard 0.5 --operator kim --reason "DUT 정격"
 lablive limits log                                  # 상한 변경·경고 확인 감사 로그
 lablive runs list                                   # SQLite 회차 목록
-lablive export <run_id> -o out.xlsx --format xlsx --items tdr_summary
+lablive runs show latest                            # 최신 회차 상세 및 하위 단계 조회
+lablive export latest -o out.xlsx --format xlsx     # 최신 회차(자식 포함) 다중 시트 내보내기
 lablive estop --sim                                 # 전체 출력 장비 비상 OFF
 ```

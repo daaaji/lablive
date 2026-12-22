@@ -11,7 +11,9 @@
   lablive limits set <driver> <param> ...    관리자 PIN + 변경자/사유 입력 후 상한 수정 + 감사 로그
   lablive limits log [-n 20]                 상한 변경·경고 확인 감사 로그 조회
   lablive runs list [-n 20]                  SQLite(lablive.db) 회차 목록
+  lablive runs show <run_id|latest|-1>       특정 회차 상세 및 하위 단계 조회
   lablive export <run_ids...> -o <out>       체크 항목 다중 시트 .xlsx / CSV 폴더 / CSV ZIP 내보내기
+  lablive gui [--sim]                        범용 플랫폼 GUI 런처 실행
   lablive estop [--sim]                      연결된 출력 장비 전체 비상 OFF (최우선 큐)
 """
 from __future__ import annotations
@@ -126,14 +128,21 @@ def build_parser() -> argparse.ArgumentParser:
     rsub = p_runs.add_subparsers(dest="rcmd", required=True)
     pr_list = rsub.add_parser("list", help="최근 회차 목록")
     pr_list.add_argument("-n", type=int, default=20)
+    pr_show = rsub.add_parser("show", help="회차 상세 정보 조회 (latest / -1 지원)")
+    pr_show.add_argument("run_id")
 
     # export
     p_exp = sub.add_parser("export", help="선택 항목 다중 시트 .xlsx / CSV 묶음 내보내기")
-    p_exp.add_argument("run_ids", nargs="+", help="내보낼 run_id 목록")
+    p_exp.add_argument("run_ids", nargs="+", help="내보낼 run_id 목록 (latest / -1 지원)")
     p_exp.add_argument("-o", "--output", required=True, help="출력 경로 (.xlsx, 폴더, 또는 .zip)")
     p_exp.add_argument("--format", choices=("xlsx", "csv", "csv-zip"), default="xlsx")
     p_exp.add_argument("--items", default="", help="쉼표로 구분된 선택 항목 이름 (생략 시 전체)")
     p_exp.add_argument("--no-waveforms", action="store_true", help="대용량 파형 시트 제외")
+    p_exp.add_argument("--no-children", action="store_true", help="하위 단계(자식 회차) 자동 포함 안 함")
+
+    # gui
+    p_gui = sub.add_parser("gui", help="범용 계측 플랫폼 GUI 런처 실행")
+    p_gui.add_argument("--sim", action="store_true", help="시뮬레이터 모드")
 
     # estop
     p_es = sub.add_parser("estop", help="출력 장비 전체 비상 OFF (EMERGENCY 우선순위)")
@@ -225,6 +234,7 @@ def main(argv=None):
             ack_warnings=a.ack_warnings,
             ack_callback=None if a.ack_warnings else _prompt_warning_ack,
             sim=a.sim,
+            recipe_registry=rec_reg,
         )
         print(f"\n[{status.upper()}] run_id={run_id}")
         print(f"요약: {json.dumps(summary, ensure_ascii=False)}")
@@ -276,14 +286,33 @@ def main(argv=None):
             return 0
 
     if a.cmd == "runs":
+        if a.rcmd == "show":
+            rid = store.resolve_run_id(a.run_id)
+            run = store.get_run(rid)
+            if run is None:
+                print(f"회차를 찾지 못함: {a.run_id}")
+                return 1
+            children = store.list_child_runs(rid)
+            out = {
+                **run,
+                "series": [s["name"] for s in store.get_series(rid)],
+                "waveforms": [wf["name"] for wf in store.get_waveforms(rid, include_data=False)],
+                "children": [
+                    {"id": c["id"], "recipe": c["recipe"], "step_index": c["step_index"], "status": c["status"], "conditions": c["conditions"]}
+                    for c in children
+                ],
+            }
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
         runs = store.list_runs(limit=a.n)
         if not runs:
             print(f"저장된 회차 없음 ({store.db_path})")
             return 0
         for r in runs:
+            parent_mark = f" (child of {r['parent_run_id']})" if r.get("parent_run_id") else ""
             print(
-                f"{r['id']:28s} {r['recipe']:12s} {r['status']:9s} "
-                f"{r['started_at']}  {json.dumps(r['summary'], ensure_ascii=False)}"
+                f"{r['id']:28s} {r['recipe']:15s} {r['status']:9s} "
+                f"{r['started_at']}{parent_mark}  {json.dumps(r['summary'], ensure_ascii=False)}"
             )
         return 0
 
@@ -296,8 +325,15 @@ def main(argv=None):
             fmt=a.format,
             selected_items=items,
             include_waveforms=not a.no_waveforms,
+            include_children=not a.no_children,
         )
         print(f"내보내기 완료: {out}")
+        return 0
+
+    if a.cmd == "gui":
+        from ..core.gui_launcher import run_platform_gui
+
+        run_platform_gui(home=a.home, sim=a.sim)
         return 0
 
     if a.cmd == "estop":

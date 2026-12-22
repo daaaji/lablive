@@ -107,7 +107,7 @@ class Driver(BaseDriver):
         resp = self.raw_query(q, priority=priority)
         return bool(resp and resp.strip().endswith("1"))
 
-    def safe_off(self, tries: int = 10) -> bool:
+    def safe_off(self, tries: int = 10, reason: str = "finish") -> bool:
         """EMERGENCY 우선순위로 대기 폴링을 취소하고 OUTPUT OFF 및 레벨 0을 확인."""
         self.transport.worker.emergency_cancel(self.device_id)
         io_err = self.transport.io_errors
