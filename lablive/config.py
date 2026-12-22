@@ -116,6 +116,14 @@ def recipes_dir():
     return _sub("recipes")
 
 
+def modes_dir():
+    return _sub("modes")
+
+
+def presets_dir():
+    return _sub("presets")
+
+
 def bench_file():
     return os.path.join(home(), "bench.yaml")
 

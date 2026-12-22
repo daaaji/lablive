@@ -14,11 +14,17 @@ from lablive.core.driver import DriverRegistry
 from lablive.core.flow import (
     FlowEngine,
     FlowGraph,
+    PresetLibrary,
+    WorkflowExecutor,
     default_cf_flow,
     default_iv_flow,
     eval_math_block,
     eval_math_expr,
+    preset_bias_cf_flow,
+    preset_segment_sweep_flow,
 )
+from lablive.core.modes import ModeRegistry, parse_voltage_segments, save_custom_yaml_mode
+from lablive.core.safety import LimitsStore
 from lablive.core.store import LabStore
 from lablive.drivers.hioki3532 import decode_items, encode_items, parse_measure_response
 
@@ -167,30 +173,114 @@ class TestFlowAndStudio(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         win = StudioWindow(home=str(self.home), sim=True)
         try:
+            self.assertIn("grp_bias_cf", win._group_items)
+            self.assertIn("inst_2400", win._node_items)
+            self.assertIn("inst_3532", win._node_items)
             self.assertIn("plot_z", win._plot_widgets)
             self.assertIn("num_live", win._plot_widgets)
+            self.assertEqual(win.lib_tabs.count(), 2)
 
-            # 노드 제목·포트 텍스트가 GC되지 않고 표시되는지 확인
-            ni = win._node_items["src_cf"]
-            self.assertEqual(ni._title_item.text(), ni.node.title)
+            # 노드 제목·인라인 모드·포트 텍스트가 GC되지 않고 표시되는지 확인
+            ni = win._node_items["inst_3532"]
+            self.assertIn("Hioki 3532-50", ni._title_item.text())
             self.assertTrue(ni._title_item.isVisible())
+            self.assertIsNotNone(ni._mode_item)
+            self.assertTrue(ni._mode_item.isVisible())
             self.assertEqual(ni.out_ports["record"]._label_item.text(), "record")
             self.assertTrue(ni.out_ports["record"]._label_item.isVisible())
 
-            # 실시간 데이터 푸시 → _flush_queues → 플롯/숫자 반영 확인
-            win.engine.push_source("src_cf", {"freq_Hz": 1000.0, "Z": 1200.0, "phase_deg": -75.0, "Cp": 4.7e-9})
-            win.engine.push_source("src_cf", {"freq_Hz": 10000.0, "Z": 300.0, "phase_deg": -85.0, "Cp": 4.6e-9})
+            # 접이식 라이브러리 패널 토글 확인
+            win.btn_drawer.setChecked(False)
+            win.toggle_drawer()
+            self.assertTrue(win.drawer.isHidden())
+            self.assertIn("▶", win.btn_drawer.text())
+            win.btn_drawer.setChecked(True)
+            win.toggle_drawer()
+            self.assertFalse(win.drawer.isHidden())
+
+            # 실시간 데이터 푸시 + 상태 업데이트 → _flush_queues → 플롯/숫자/상태 반영
+            win._status_queue.put(("inst_2400", "HOLD ON 2.000 V (0.00 mA)"))
+            win.engine.push_source("inst_3532", {"freq_Hz": 1000.0, "Z": 1200.0, "phase_deg": -75.0, "Cp": 4.7e-9})
+            win.engine.push_source("inst_3532", {"freq_Hz": 10000.0, "Z": 300.0, "phase_deg": -85.0, "Cp": 4.6e-9})
             win._flush_queues()
             self.assertEqual(len(win._plot_widgets["plot_z"]._x_data), 2)
-            self.assertIn("Z =", win._plot_widgets["num_live"].num_lbl.text())
+            self.assertIn("Cp =", win._plot_widgets["num_live"].num_lbl.text())
+            self.assertIn("HOLD ON", win._node_items["inst_2400"]._status_item.text())
 
             # 프리셋 전환 확인
-            win.load_graph(default_iv_flow())
-            self.assertIn("plot_iv", win._plot_widgets)
+            win.load_graph(preset_segment_sweep_flow())
+            self.assertIn("inst_2400_seg", win._node_items)
+            self.assertIn("plot_seg", win._plot_widgets)
             app.processEvents()
         finally:
             win.close()
             app.processEvents()
+
+    def test_voltage_segments_and_custom_modes_and_presets(self):
+        pts = parse_voltage_segments("0->2:1.0, 2->-2:2.0, -2->0/3")
+        # 0, 1, 2 (seg1) -> 0, -2 (seg2, dedup 2) -> -1, 0 (seg3, dedup -2)
+        self.assertEqual([v for _, v in pts], [0.0, 1.0, 2.0, 0.0, -2.0, -1.0, 0.0])
+        self.assertEqual(pts[0][0], 1)
+        self.assertEqual(pts[-1][0], 3)
+
+        # 커스텀 YAML 모드 저장 및 재로드
+        modes_dir = self.home / "modes"
+        save_custom_yaml_mode(
+            modes_dir,
+            driver="keithley2400",
+            name="bias_5v",
+            label="5V Bias (Custom)",
+            base_mode="dc_bias_hold",
+            param_overrides={"voltage_v": 5.0, "ilim_a": 0.002},
+            hold=True,
+        )
+        mreg = ModeRegistry().load_all(extra_dirs=(modes_dir,))
+        cm = mreg.get("keithley2400", "bias_5v")
+        self.assertTrue(cm.is_custom)
+        self.assertTrue(cm.hold)
+        self.assertEqual(cm.resolve_params()["voltage_v"], 5.0)
+
+        # 프리셋 라이브러리 저장/로드 (그룹 + step_order 보존)
+        pdir = self.home / "presets"
+        g_orig = preset_bias_cf_flow()
+        PresetLibrary.save_preset("내_Bias_Cf", g_orig, pdir)
+        names = [p["name"] for p in PresetLibrary.list_presets(pdir)]
+        self.assertIn("내_Bias_Cf", names)
+        g_loaded = PresetLibrary.load_preset("내_Bias_Cf", pdir)
+        self.assertIn("grp_bias_cf", g_loaded.groups)
+        self.assertEqual(g_loaded.nodes["inst_3532"].step_order, 3)
+
+    def test_grouped_hold_workflow_and_segment_sweep_exec(self):
+        dreg = DriverRegistry().load_all()
+        mreg = ModeRegistry().load_all()
+        store = LabStore(self.home / "lablive.db")
+        limits = LimitsStore(self.home / "limits.json", defaults=dreg.limits_defaults())
+
+        # 1) 2400 DC Bias (Hold) -> Wait -> 3532-50 C-f
+        g = preset_bias_cf_flow()
+        g.nodes["inst_3532"].config["params"]["points"] = 5
+        g.nodes["inst_3532"].config["params"]["settle_s"] = 0.0
+        eng = FlowEngine(g)
+        statuses: list[tuple[str, str]] = []
+        ex = WorkflowExecutor(
+            g, eng, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda m: None, status_callback=lambda nid, s: statuses.append((nid, s))
+        )
+        rid, summary, status = ex.execute(sim=True)
+        self.assertEqual(status, "completed")
+        self.assertIn("inst_2400", summary["hold_active"])
+        self.assertEqual(len(eng.sink_buffers["sink_origin"]), 5)
+        self.assertTrue(any(nid == "inst_2400" and "HOLD ON" in s for nid, s in statuses))
+        self.assertTrue(any(nid == "inst_2400" and "OFF" in s for nid, s in statuses))
+
+        # 2) Voltage Segment Sweep 실행
+        g_seg = preset_segment_sweep_flow()
+        eng_seg = FlowEngine(g_seg)
+        ex_seg = WorkflowExecutor(g_seg, eng_seg, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda m: None)
+        rid2, summary2, status2 = ex_seg.execute(sim=True)
+        self.assertEqual(status2, "completed")
+        self.assertGreaterEqual(len(eng_seg.sink_buffers["sink_origin"]), 10)
+        self.assertIn("seg_idx", eng_seg.sink_buffers["sink_origin"][0])
+        self.assertIn("set_V", eng_seg.sink_buffers["sink_origin"][0])
 
 
 if __name__ == "__main__":

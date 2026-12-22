@@ -103,8 +103,13 @@ flowchart TD
 - [x] `lablive/recipes/lcr_check.py` (읽기 전용 연결 점검), `cf_sweep.py` (42 Hz ~ 5 MHz 주파수 스윕 + `ctx.emit`)
 - [x] `lablive/core/flow.py` (`FlowGraph`, `FlowEngine`, 안전 AST 수식/이동평균 연산기, Origin CSV/XLSX Sink, `default_cf_flow`/`default_iv_flow`)
 - [x] `lablive/core/studio.py` & `lablive studio [--sim]` (노드 드래그/와이어 연결, 축 드롭다운·Log 스케일, 30 ms 쓰로틀링 `pyqtgraph` 플롯, `ESTOP`)
-- [x] 단위·통합·LCR·Studio 스모크 테스트 **20 / 20 통과** + 기존 `led-*` 회귀 확인 완료
-- [ ] 사용자 실장비 점검 (Hioki 3532-50 GPIB 연결 후 `lablive bench scan`, `lablive run lcr_check`, `lablive run cf_sweep`, `lablive studio`)
+- [x] **Studio 장비 중심 개편 (ComfyUI 스타일)**:
+  - 레시피 노드 → **장비 노드 + 동작 모드 드롭다운**(`DC Bias (Hold)`, `Voltage Segment Sweep`, `C-f Sweep` 등) + 인라인 상태/파라미터 표시
+  - **자유 그룹 박스**(`FlowGroup`: 그룹 간 순서/반복/대기/Mute, 그룹 내 `step_order` 병렬 실행) 및 `Hold` 출력 유지 + 종료 시 일괄 `safe_off()`
+  - 왼쪽 **접이식 라이브러리 패널**(`[프리셋]` / `[모드·노드]` 탭) + 커스텀 모드(`<home>/modes/*.yaml`·`*.py`) + 전체 프리셋 라이브러리(`<home>/presets/*.json`)
+  - 흰 배경 + 검정 테두리 통일 테마, `QGraphicsSimpleTextItem` 참조 유지로 노드/포트 텍스트 미표시 해결
+- [x] 단위·통합·LCR·Studio 스모크 테스트 **22 / 22 통과** + 기존 `led-*` 회귀 확인 완료
+- [ ] 사용자 실장비 점검 (Hioki 3532-50 GPIB 연결, 9268+2400+3532-50 프리셋, `Voltage Segment Sweep`)
 
 ### 향후 과제
 - [ ] **VersaSTAT 3** SDK/DLL 전송 훅 드라이버 및 `C-f` / EIS 레시피

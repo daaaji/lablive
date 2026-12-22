@@ -1,6 +1,12 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-22
+- **Studio 개편: ComfyUI 스타일 장비 중심 노드 · 접이식 라이브러리 · 그룹 순서/Hold 모드**:
+  - `lablive/config.py`: `modes_dir()`, `presets_dir()` 추가
+  - `lablive/core/modes.py`: 장비별 동작 모드 레지스트리(`keithley2400` `dc_bias_hold`/`cc_hold`/`voltage_segment_sweep`/`iv_sweep`/`status_check`, `hioki3532` `cf_sweep`/`spot_measure`/`lcr_check`, `newport1936`, `agilent81110a`, `agilent_dso6104a`, `control` `wait_delay`), `parse_voltage_segments()`, `<home>/modes/*.yaml`·`*.py` 커스텀 모드 확장
+  - `lablive/core/flow.py`: `FlowGroup`(순서·반복·대기·Mute), `FlowNode.step_order`/`group_id`, `FlowGraph.execution_plan()`, `PresetLibrary`(내장 4종 + 사용자 `<home>/presets/*.json`), `WorkflowExecutor`(Hold 출력 유지 + 같은 `step_order` 병렬 + 일괄 `safe_off()`)
+  - `lablive/core/studio.py`: 흰 배경·검정 테두리 인라인 노드 카드(모드·핵심 파라미터·실시간 상태 배지), `GroupItem` 드래그 이동, 왼쪽 접이식 라이브러리 패널(`[프리셋]` / `[모드·노드]` 탭 + 커스텀 모드 추가 다이얼로그 + 구조화 인스펙터)
+  - `tests/test_studio_and_lcr.py`: 세그먼트 파싱, 커스텀 YAML 모드, 프리셋 저장/로드, `2400 DC Bias (Hold) → Wait → 3532-50 C-f` 그룹 실행, `Voltage Segment Sweep`, 접이식 라이브러리 스모크 테스트 추가 (총 22개 테스트 통과)
 - **범용 계측 플랫폼 3단계 프로토타입(Hioki 3532-50 GPIB + 노드형 `lablive studio`) 추가**:
   - `pyproject.toml`: 선택 의존성 그룹 `studio = ["PySide6-Essentials>=6.7", "pyqtgraph>=0.13"]` 추가
   - `lablive/core/driver.py` & `lablive/core/recipe.py`: `impedance_analyzer` 역할, `DriverSpec.outputs`, `Recipe.output_ports`, `ctx.emit()` / `emit_callback` 추가 (`smu_iv`, `tdr` 연동)

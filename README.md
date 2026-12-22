@@ -412,8 +412,11 @@ with LedSession(pm, k, 0.1, prof["compliance_V"], i_max=prof["i_max_A"], profile
 ### 3단계 프로토타입 (Hioki 3532-50 · 노드형 실시간 감시 `lablive studio`)
 - **Hioki 3532-50 LCR HiTESTER 드라이버 & 레시피 (`drivers/hioki3532.*`, `recipes/lcr_check.py`, `recipes/cf_sweep.py`)**: 첨부된 **9518-01 GP-IB 매뉴얼** 기준 구현 (`MR0`/`MR1` 비트맵, `*WAI` 동기화, `*TRG;:MEAS?` vs `:MEAS?`, 오버플로우→`NaN`, `*ESR?` 오류 확인, 1 MHz 초과 시 최대 1.0 V 제한).
 - **실시간 스트림 & 동적 출력 포트 (`core/driver.py`, `core/recipe.py`)**: `DriverSpec.outputs`, `Recipe.output_ports`, `ctx.emit(topic, row_or_frame)` 추가 (`smu_iv`, `tdr`, `lcr_check`, `cf_sweep` 연동).
-- **데이터플로우 노드 엔진 (`core/flow.py`)**: `Source → Math(안전 AST 수식·이동평균) → Plot(2D/Waveform/Numeric) → Sink(Origin용 CSV/XLSX)` 그래프 실행 및 JSON 저장/열기.
-- **PySide6 + pyqtgraph 워크벤치 (`lablive studio [--sim]`)**: 선택 의존성(`pip install PySide6-Essentials pyqtgraph`). 노드 드래그·베지어 와이어 연결·축 드롭다운 선택·Log 스케일·30 ms 쓰로틀링 고속 실시간 감시·Origin 내보내기·상단 `ESTOP`.
+- **데이터플로우 노드 엔진 (`core/flow.py`, `core/modes.py`)**:
+  - **장비 중심 노드 & 동작 모드**: 노드 = 장비(`Keithley 2400`, `Hioki 3532-50`, `Newport 1936-R`, `Agilent 81110A`, `DSO6104A`, `제어/대기`), 각 장비별 모드 드롭다운(`DC Bias (Hold)`, `Voltage Segment Sweep`, `I-V Sweep`, `C-f Sweep`, `Spot Measure` 등) + `<home>/modes/*.yaml` · `*.py` 커스텀 모드 추가.
+  - **자유 그룹 & 실행 순서**: 그룹 박스 간 `order`·`repeat`·`settle_s`·`muted`, 그룹 내 `step_order`(같은 번호 병렬). `Hold` 모드는 다음 단계 동안 출력 유지 후 전체 종료/오류/중단/ESTOP 시 일괄 `safe_off()`.
+  - **프리셋 라이브러리**: 내장 4종(`3532-50 C-f Sweep`, `2400 DC Bias (9268) + 3532-50 C-f`, `2400 Voltage Segment Sweep`, `SMU I-V + 전력 연산`) + `<home>/presets/*.json` 사용자 저장/불러오기.
+- **PySide6 + pyqtgraph 워크벤치 (`lablive studio [--sim]`)**: 선택 의존성(`pip install PySide6-Essentials pyqtgraph`). 흰 배경·검정 테두리 노드 카드 안에 모드/핵심 설정/실시간 상태 표시, 왼쪽 **접이식 라이브러리 패널**(`[프리셋]` / `[모드·노드]` 탭 + 속성 인스펙터), 30 ms 쓰로틀링 실시간 플롯, Origin용 CSV/XLSX 내보내기, 상단 `ESTOP`.
 
 ```powershell
 lablive studio --sim                                # PySide6/pyqtgraph 노드형 실시간 감시 스튜디오

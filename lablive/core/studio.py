@@ -1,8 +1,9 @@
-"""lablive Studio — PySide6 + pyqtgraph 기반 노드형 실시간 감시 워크벤치.
+"""lablive Studio — ComfyUI 스타일 장비 중심 노드 워크벤치 (PySide6 + pyqtgraph).
 
-- 노드 종류: Source(레시피 실행), Math(수식/이동평균 연산기), Plot(2D/Waveform/Numeric), Sink(Origin 내보내기 버퍼)
-- 측정 스레드(RecipeRunner + FlowEngine)와 화면 갱신(QTimer 30 ms)을 큐로 분리해 고속 실시간 플롯 유지
-- 최종 후처리는 Origin 등에서 수행할 수 있도록 원자료 + 파생 연산 열을 CSV/XLSX로 즉시 내보내기
+- 흰 배경 + 검정 테두리 흰색 노드 카드 (노드 안에 모드·핵심 파라미터·실시간 상태 직접 표시)
+- 왼쪽 접이식 라이브러리 패널: [프리셋] 탭 + [모드 / 노드] 탭 + 속성 인스펙터
+- 자유 그룹 박스(GroupItem): 그룹 간 순서, 그룹 내 노드 순서(step_order, 같은 번호 병렬), 반복, 대기, Mute
+- Hold 모드(2400 DC Bias 등)는 다음 단계 동안 출력 유지 후 종료/오류/중단/ESTOP 시 일괄 safe_off()
 """
 from __future__ import annotations
 
@@ -21,6 +22,9 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGraphicsEllipseItem,
@@ -32,8 +36,10 @@ from PySide6.QtWidgets import (
     QGraphicsView,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -41,30 +47,42 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QTabWidget,
     QToolBar,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from .. import __version__, config
-from .bench import load_bench, scan_all_buses
+from .bench import scan_all_buses
 from .bus import BusManager
 from .driver import DriverRegistry
-from .flow import FlowEdge, FlowEngine, FlowGraph, FlowNode, default_cf_flow, default_iv_flow
-from .recipe import RecipeRegistry, RecipeRunner, RunAbortedError
-from .safety import LimitsStore
+from .flow import (
+    FlowEdge,
+    FlowEngine,
+    FlowGraph,
+    FlowGroup,
+    FlowNode,
+    PresetLibrary,
+    WorkflowExecutor,
+)
+from .modes import DRIVER_LABELS, ModeRegistry, save_custom_yaml_mode
+from .recipe import RecipeRegistry
+from .safety import HardLimitError, LimitsStore, WarningAckRequiredError
 from .store import LabStore
 
-_HEADER_COLORS = {
-    "source": "#1565c0",
-    "math": "#00695c",
-    "plot": "#6a1b9a",
-    "sink": "#e65100",
-}
 _PORT_RADIUS = 6.0
-_NODE_WIDTH = 220.0
+_NODE_WIDTH = 240.0
 _HEADER_HEIGHT = 28.0
 _PORT_STEP = 20.0
+_GROUP_HEADER_H = 26.0
+
+
+def _short_text(text: str, max_chars: int = 32) -> str:
+    s = str(text or "")
+    return s if len(s) <= max_chars else s[: max_chars - 1] + "…"
 
 
 class PortItem(QGraphicsEllipseItem):
@@ -82,8 +100,7 @@ class PortItem(QGraphicsEllipseItem):
 
         self._label_item = QGraphicsSimpleTextItem(port_name, node_item)
         self._label_item.setBrush(QBrush(QColor("#111111")))
-        f = QFont("Malgun Gothic", 8)
-        self._label_item.setFont(f)
+        self._label_item.setFont(QFont("Malgun Gothic", 8))
         self._label_item.setZValue(5)
         br = self._label_item.boundingRect()
         if is_output:
@@ -115,21 +132,69 @@ class EdgeItem(QGraphicsPathItem):
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
         color = "#c62828" if self.isSelected() else ("#d97706" if self.edge.src_port == "record" else "#1565c0")
-        pen = QPen(QColor(color), 2.5 if self.isSelected() else 2.0)
-        painter.setPen(pen)
+        painter.setPen(QPen(QColor(color), 2.5 if self.isSelected() else 2.0))
         painter.drawPath(self.path())
 
 
+class GroupItem(QGraphicsRectItem):
+    def __init__(self, group: FlowGroup, on_moved, on_selected):
+        super().__init__(0, 0, group.w, group.h)
+        self.group = group
+        self._on_moved = on_moved
+        self._on_selected = on_selected
+        self._last_pos = QPointF(group.x, group.y)
+
+        self.setPos(group.x, group.y)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
+        self.setZValue(-2)
+        self.setBrush(QBrush(QColor("#f3f4f6" if group.muted else "#f8fafc")))
+        self.setPen(QPen(QColor("#666666" if group.muted else "#111111"), 1.6, Qt.PenStyle.DashLine))
+
+        self._header_rect = QGraphicsRectItem(0, 0, group.w, _GROUP_HEADER_H, self)
+        self._header_rect.setBrush(QBrush(QColor("#e5e7eb" if group.muted else "#eef2f6")))
+        self._header_rect.setPen(QPen(QColor("#111111"), 1.0))
+
+        mute_txt = " [MUTE]" if group.muted else ""
+        label = f"#{group.order}  {group.title}  |  ×{group.repeat}  |  {group.settle_s:g}s{mute_txt}"
+        self._title_item = QGraphicsSimpleTextItem(label, self)
+        self._title_item.setBrush(QBrush(QColor("#555555" if group.muted else "#111111")))
+        tf = QFont("Malgun Gothic", 9)
+        tf.setBold(True)
+        self._title_item.setFont(tf)
+        tbr = self._title_item.boundingRect()
+        self._title_item.setPos(8, (_GROUP_HEADER_H - tbr.height()) / 2)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            p = self.pos()
+            dx = p.x() - self._last_pos.x()
+            dy = p.y() - self._last_pos.y()
+            self._last_pos = QPointF(p.x(), p.y())
+            self.group.x = float(p.x())
+            self.group.y = float(p.y())
+            if self._on_moved and (dx or dy):
+                self._on_moved(self.group.id, dx, dy)
+        elif change == QGraphicsItem.GraphicsItemChange.ItemSelectedHasChanged and value:
+            if self._on_selected:
+                self._on_selected(self.group.id)
+        return super().itemChange(change, value)
+
+
 class NodeItem(QGraphicsRectItem):
-    def __init__(self, node: FlowNode, on_moved, on_selected):
-        rows = max(len(node.inputs), len(node.outputs), 1)
-        height = _HEADER_HEIGHT + 12.0 + rows * _PORT_STEP
-        super().__init__(0, 0, _NODE_WIDTH, height)
+    def __init__(self, node: FlowNode, mode_line: str, param_line: str, on_moved, on_selected):
         self.node = node
         self._on_moved = on_moved
         self._on_selected = on_selected
         self.in_ports: dict[str, PortItem] = {}
         self.out_ports: dict[str, PortItem] = {}
+
+        has_inline = bool(mode_line or param_line or node.kind in ("instrument", "control", "source"))
+        inline_h = 54.0 if has_inline else 0.0
+        rows = max(len(node.inputs), len(node.outputs), 1)
+        height = _HEADER_HEIGHT + inline_h + 12.0 + rows * _PORT_STEP
+        super().__init__(0, 0, _NODE_WIDTH, height)
 
         self.setPos(node.x, node.y)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
@@ -144,7 +209,8 @@ class NodeItem(QGraphicsRectItem):
         self._header_rect.setPen(QPen(QColor("#111111"), 1.2))
         self._header_rect.setZValue(2)
 
-        self._title_item = QGraphicsSimpleTextItem(node.title, self)
+        hdr_prefix = f"[#{node.step_order}] " if node.kind in ("instrument", "control", "source") else ""
+        self._title_item = QGraphicsSimpleTextItem(_short_text(hdr_prefix + node.title, 30), self)
         self._title_item.setBrush(QBrush(QColor("#111111")))
         tf = QFont("Malgun Gothic", 9)
         tf.setBold(True)
@@ -153,15 +219,61 @@ class NodeItem(QGraphicsRectItem):
         tbr = self._title_item.boundingRect()
         self._title_item.setPos(8, (_HEADER_HEIGHT - tbr.height()) / 2)
 
+        self._mode_item: QGraphicsSimpleTextItem | None = None
+        self._param_item: QGraphicsSimpleTextItem | None = None
+        self._status_item: QGraphicsSimpleTextItem | None = None
+        if has_inline:
+            self._mode_item = QGraphicsSimpleTextItem(_short_text(mode_line, 34), self)
+            self._mode_item.setBrush(QBrush(QColor("#111111")))
+            mf = QFont("Malgun Gothic", 8)
+            mf.setBold(True)
+            self._mode_item.setFont(mf)
+            self._mode_item.setPos(8, _HEADER_HEIGHT + 5)
+            self._mode_item.setZValue(5)
+
+            self._param_item = QGraphicsSimpleTextItem(_short_text(param_line, 38), self)
+            self._param_item.setBrush(QBrush(QColor("#444444")))
+            self._param_item.setFont(QFont("Malgun Gothic", 8))
+            self._param_item.setPos(8, _HEADER_HEIGHT + 21)
+            self._param_item.setZValue(5)
+
+            self._status_item = QGraphicsSimpleTextItem("● 대기", self)
+            self._status_item.setBrush(QBrush(QColor("#555555")))
+            self._status_item.setFont(QFont("Malgun Gothic", 8))
+            self._status_item.setPos(8, _HEADER_HEIGHT + 37)
+            self._status_item.setZValue(5)
+
+            self._sep_line = QGraphicsRectItem(0, _HEADER_HEIGHT + inline_h, _NODE_WIDTH, 1, self)
+            self._sep_line.setBrush(QBrush(QColor("#d0d7de")))
+            self._sep_line.setPen(QPen(Qt.PenStyle.NoPen))
+
+        port_y0 = _HEADER_HEIGHT + inline_h + 16.0
         for i, pname in enumerate(node.inputs):
-            y = _HEADER_HEIGHT + 16.0 + i * _PORT_STEP
-            self.in_ports[pname] = PortItem(self, pname, is_output=False, y_pos=y)
+            self.in_ports[pname] = PortItem(self, pname, is_output=False, y_pos=port_y0 + i * _PORT_STEP)
         for i, pname in enumerate(node.outputs):
-            y = _HEADER_HEIGHT + 16.0 + i * _PORT_STEP
-            self.out_ports[pname] = PortItem(self, pname, is_output=True, y_pos=y)
+            self.out_ports[pname] = PortItem(self, pname, is_output=True, y_pos=port_y0 + i * _PORT_STEP)
+
+    def set_status_text(self, text: str) -> None:
+        if self._status_item is None:
+            return
+        self._status_item.setText(_short_text(f"● {text}", 38))
+        up = text.upper()
+        if "HOLD" in up:
+            color = "#d97706"
+        elif "측정" in text or "실행" in text or "대기:" in text or "설정" in text:
+            color = "#1565c0"
+        elif "완료" in text or up.startswith("OK"):
+            color = "#1b5e20"
+        elif "오류" in text or "FAIL" in up or "TRIP" in up:
+            color = "#c62828"
+        else:
+            color = "#555555"
+        self._status_item.setBrush(QBrush(QColor(color)))
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
-        self.setPen(QPen(QColor("#1565c0") if self.isSelected() else QColor("#111111"), 2.2 if self.isSelected() else 1.6))
+        self.setPen(
+            QPen(QColor("#1565c0") if self.isSelected() else QColor("#111111"), 2.2 if self.isSelected() else 1.6)
+        )
         super().paint(painter, option, widget)
 
     def itemChange(self, change, value):
@@ -196,7 +308,7 @@ class FlowCanvas(QGraphicsView):
         if isinstance(item, PortItem) and item.is_output and event.button() == Qt.MouseButton.LeftButton:
             self._drag_src_port = item
             self._temp_line = QGraphicsPathItem()
-            self._temp_line.setPen(QPen(QColor("#ffca28"), 2.0, Qt.PenStyle.DashLine))
+            self._temp_line.setPen(QPen(QColor("#d97706"), 2.0, Qt.PenStyle.DashLine))
             self.scene_obj.addItem(self._temp_line)
             return
         super().mousePressEvent(event)
@@ -287,11 +399,9 @@ class PlotDisplayWidget(QGroupBox):
         if self.pw is not None:
             xk = str(self.node.config.get("x_key") or "x")
             yk = str(self.node.config.get("y_key") or "y")
-            lx = bool(self.node.config.get("log_x", False))
-            ly = bool(self.node.config.get("log_y", False))
             self.pw.setLabel("bottom", xk)
             self.pw.setLabel("left", yk)
-            self.pw.setLogMode(x=lx, y=ly)
+            self.pw.setLogMode(x=bool(self.node.config.get("log_x", False)), y=bool(self.node.config.get("log_y", False)))
             self.redraw()
 
     def clear_data(self) -> None:
@@ -305,12 +415,11 @@ class PlotDisplayWidget(QGroupBox):
 
     def push_record(self, rec: dict[str, Any]) -> None:
         self._last_record = dict(rec)
-        xk = str(self.node.config.get("x_key") or "freq_Hz")
-        yk = str(self.node.config.get("y_key") or "Z")
         if self.mode == "numeric":
             return
-        xv = rec.get(xk)
-        yv = rec.get(yk)
+        xk = str(self.node.config.get("x_key") or "freq_Hz")
+        yk = str(self.node.config.get("y_key") or "Z")
+        xv, yv = rec.get(xk), rec.get(yk)
         if self.mode == "waveform" and isinstance(xv, (list, np.ndarray)) and isinstance(yv, (list, np.ndarray)):
             self._x_data = [float(a) for a in xv]
             self._y_data = [float(b) for b in yv]
@@ -323,17 +432,15 @@ class PlotDisplayWidget(QGroupBox):
         if self.mode == "numeric" and self.num_lbl is not None:
             yk = str(self.node.config.get("y_key") or "Z")
             xk = str(self.node.config.get("x_key") or "freq_Hz")
-            yv = self._last_record.get(yk)
-            xv = self._last_record.get(xk)
+            yv, xv = self._last_record.get(yk), self._last_record.get(xk)
             if yv is not None:
                 yt = f"{yv:.4g}" if isinstance(yv, (int, float)) else str(yv)
                 xt = f"{xv:.4g}" if isinstance(xv, (int, float)) else str(xv)
                 self.num_lbl.setText(f"{yk} = {yt}\n({xk} = {xt})")
             return
-        if self.curve is None:
-            return
-        if not self._x_data or not self._y_data:
-            self.curve.setData([], [])
+        if self.curve is None or not self._x_data or not self._y_data:
+            if self.curve is not None:
+                self.curve.setData([], [])
             return
         lx = bool(self.node.config.get("log_x", False))
         ly = bool(self.node.config.get("log_y", False))
@@ -345,6 +452,48 @@ class PlotDisplayWidget(QGroupBox):
         if ly:
             mask &= ys > 0
         self.curve.setData(xs[mask], ys[mask])
+
+
+class CustomModeDialog(QDialog):
+    def __init__(self, parent: QWidget, mode_reg: ModeRegistry):
+        super().__init__(parent)
+        self.setWindowTitle("커스텀 동작 모드 추가")
+        self.mode_reg = mode_reg
+        lay = QFormLayout(self)
+
+        self.drv_cb = QComboBox()
+        self.drv_cb.addItems([d for d in mode_reg.list_drivers() if d != "control"])
+        self.drv_cb.currentTextChanged.connect(self._update_base_modes)
+        lay.addRow("장비:", self.drv_cb)
+
+        self.name_ed = QLineEdit("my_custom_mode")
+        lay.addRow("모드 영문 ID:", self.name_ed)
+        self.label_ed = QLineEdit("내 커스텀 모드")
+        lay.addRow("표시 이름:", self.label_ed)
+        self.base_cb = QComboBox()
+        lay.addRow("기반 모드(선택):", self.base_cb)
+        self.hold_chk = QCheckBox("출력 유지 (Hold)")
+        lay.addRow("유지:", self.hold_chk)
+        self.ov_ed = QPlainTextEdit('{"voltage_v": 5.0}')
+        self.ov_ed.setMaximumHeight(70)
+        lay.addRow("기본값 JSON:", self.ov_ed)
+        self.cmd_ed = QPlainTextEdit("")
+        self.cmd_ed.setPlaceholderText("기반 모드 미사용 시 SCPI 명령 (한 줄에 하나)")
+        self.cmd_ed.setMaximumHeight(90)
+        lay.addRow("SCPI 시퀀스:", self.cmd_ed)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addRow(btns)
+        self._update_base_modes()
+
+    def _update_base_modes(self) -> None:
+        self.base_cb.clear()
+        self.base_cb.addItem("(없음 - SCPI 직접 실행)", "")
+        for m in self.mode_reg.modes_for(self.drv_cb.currentText()):
+            if not m.is_custom:
+                self.base_cb.addItem(f"{m.label} ({m.name})", m.name)
 
 
 class StudioWindow(QMainWindow):
@@ -359,26 +508,33 @@ class StudioWindow(QMainWindow):
         self.bench_path = config.bench_file()
         self.drv_reg = DriverRegistry().load_all(extra_dirs=(config.drivers_dir(),))
         self.rec_reg = RecipeRegistry().load_all(extra_dirs=(config.recipes_dir(),))
+        self.mode_reg = ModeRegistry().load_all(extra_dirs=(config.modes_dir(),))
         self.store = LabStore(config.db_file())
         self.limits = LimitsStore(config.limits_file(), defaults=self.drv_reg.limits_defaults())
 
-        self.graph: FlowGraph = default_cf_flow()
+        self.graph: FlowGraph = PresetLibrary.load_preset("2400 DC Bias (9268) + 3532-50 C-f")
         self.engine = FlowEngine(self.graph, plot_callback=self._on_plot_data, error_callback=self._on_flow_error)
+        self._group_items: dict[str, GroupItem] = {}
         self._node_items: dict[str, NodeItem] = {}
         self._edge_items: list[EdgeItem] = []
         self._plot_widgets: dict[str, PlotDisplayWidget] = {}
         self._selected_node_id: str | None = None
+        self._selected_group_id: str | None = None
         self._observed_keys: set[str] = set()
         self._plot_queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+        self._status_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self._log_queue: queue.Queue[str] = queue.Queue()
         self._abort_event: threading.Event | None = None
         self._running = False
+        self._moving_group = False
 
         self.setWindowTitle(f"lablive Studio v{__version__}" + (" [SIM]" if self.sim else ""))
-        self.resize(1380, 820)
+        self.resize(1440, 840)
 
         self._build_toolbar()
         self._build_layout()
+        self.refresh_preset_list()
+        self.refresh_mode_tree()
         self.rebuild_scene()
 
         self._timer = QTimer(self)
@@ -390,6 +546,13 @@ class StudioWindow(QMainWindow):
         tb.setMovable(False)
         self.addToolBar(tb)
 
+        self.btn_drawer = QPushButton("◀ 라이브러리")
+        self.btn_drawer.setCheckable(True)
+        self.btn_drawer.setChecked(True)
+        self.btn_drawer.clicked.connect(self.toggle_drawer)
+        tb.addWidget(self.btn_drawer)
+
+        tb.addSeparator()
         self.btn_run = QPushButton("▶ 실행")
         self.btn_run.clicked.connect(self.start_run)
         tb.addWidget(self.btn_run)
@@ -398,14 +561,6 @@ class StudioWindow(QMainWindow):
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop_run)
         tb.addWidget(self.btn_stop)
-
-        tb.addSeparator()
-        b_cf = QPushButton("프리셋: 3532-50 C-f")
-        b_cf.clicked.connect(lambda: self.load_graph(default_cf_flow()))
-        tb.addWidget(b_cf)
-        b_iv = QPushButton("프리셋: SMU I-V")
-        b_iv.clicked.connect(lambda: self.load_graph(default_iv_flow()))
-        tb.addWidget(b_iv)
 
         tb.addSeparator()
         b_save = QPushButton("그래프 저장")
@@ -430,32 +585,67 @@ class StudioWindow(QMainWindow):
             tb.addWidget(badge)
 
     def _build_layout(self) -> None:
-        root = QSplitter(Qt.Orientation.Horizontal)
-        self.setCentralWidget(root)
+        self.root_split = QSplitter(Qt.Orientation.Horizontal)
+        self.setCentralWidget(self.root_split)
 
-        # 왼쪽: 팔레트 + 인스펙터
-        left = QWidget()
-        left.setMinimumWidth(260)
-        left.setMaximumWidth(330)
-        l_lay = QVBoxLayout(left)
-        pal_box = QGroupBox("노드 팔레트")
-        p_lay = QVBoxLayout(pal_box)
-        for label, kind in (
-            ("+ Source (레시피)", "source"),
-            ("+ Math (연산기)", "math"),
-            ("+ Plot (2D / Waveform / Numeric)", "plot"),
-            ("+ Sink (Origin 버퍼)", "sink"),
-        ):
-            btn = QPushButton(label)
-            btn.clicked.connect(lambda _c=False, k=kind: self.add_node_kind(k))
-            p_lay.addWidget(btn)
-        l_lay.addWidget(pal_box)
+        # 왼쪽: 접이식 라이브러리 패널 (프리셋 / 모드·노드 탭 + 인스펙터)
+        self.drawer = QWidget()
+        self.drawer.setMinimumWidth(270)
+        self.drawer.setMaximumWidth(360)
+        d_lay = QVBoxLayout(self.drawer)
+        d_lay.setContentsMargins(4, 4, 4, 4)
 
-        self.insp_box = QGroupBox("노드 속성")
+        self.lib_tabs = QTabWidget()
+
+        # 탭 1: 프리셋 라이브러리
+        preset_tab = QWidget()
+        pr_lay = QVBoxLayout(preset_tab)
+        self.preset_list = QListWidget()
+        self.preset_list.itemDoubleClicked.connect(lambda _i: self.load_selected_preset())
+        pr_lay.addWidget(self.preset_list)
+        pr_btns = QHBoxLayout()
+        b_pload = QPushButton("불러오기")
+        b_pload.clicked.connect(self.load_selected_preset)
+        b_psave = QPushButton("현재 캔버스 저장")
+        b_psave.clicked.connect(self.save_current_as_preset)
+        pr_btns.addWidget(b_pload)
+        pr_btns.addWidget(b_psave)
+        pr_lay.addLayout(pr_btns)
+        self.lib_tabs.addTab(preset_tab, "프리셋")
+
+        # 탭 2: 장비 모드 / 노드 라이브러리
+        mode_tab = QWidget()
+        m_lay = QVBoxLayout(mode_tab)
+        self.mode_tree = QTreeWidget()
+        self.mode_tree.setHeaderLabels(["장비 / 동작 모드"])
+        self.mode_tree.itemDoubleClicked.connect(lambda _i, _c: self.add_selected_mode_node())
+        m_lay.addWidget(self.mode_tree)
+        b_add_inst = QPushButton("+ 선택한 장비/모드 추가")
+        b_add_inst.clicked.connect(self.add_selected_mode_node)
+        m_lay.addWidget(b_add_inst)
+        b_custom = QPushButton("+ 커스텀 모드 추가 (YAML)")
+        b_custom.clicked.connect(self.open_custom_mode_dialog)
+        m_lay.addWidget(b_custom)
+
+        aux_row = QHBoxLayout()
+        for label, kind in (("+ Math", "math"), ("+ Plot", "plot"), ("+ Sink", "sink")):
+            b = QPushButton(label)
+            b.clicked.connect(lambda _c=False, k=kind: self.add_node_kind(k))
+            aux_row.addWidget(b)
+        m_lay.addLayout(aux_row)
+        b_grp = QPushButton("+ 선택 노드로 그룹 만들기")
+        b_grp.clicked.connect(self.create_group_from_selection)
+        m_lay.addWidget(b_grp)
+        self.lib_tabs.addTab(mode_tab, "모드 / 노드")
+
+        d_lay.addWidget(self.lib_tabs, stretch=3)
+
+        self.insp_box = QGroupBox("노드 / 그룹 속성")
         self.insp_layout = QVBoxLayout(self.insp_box)
-        self.insp_layout.addWidget(QLabel("노드를 선택하면 속성이 표시됩니다."))
-        l_lay.addWidget(self.insp_box, stretch=1)
-        root.addWidget(left)
+        self.insp_layout.addWidget(QLabel("노드나 그룹을 선택하면 속성이 표시됩니다."))
+        d_lay.addWidget(self.insp_box, stretch=2)
+
+        self.root_split.addWidget(self.drawer)
 
         # 가운데: 캔버스 + 하단 로그
         center_split = QSplitter(Qt.Orientation.Vertical)
@@ -467,8 +657,8 @@ class StudioWindow(QMainWindow):
         self.log_box.setMaximumHeight(150)
         self.log_box.setFont(QFont("Consolas", 9))
         center_split.addWidget(self.log_box)
-        center_split.setSizes([600, 140])
-        root.addWidget(center_split)
+        center_split.setSizes([640, 140])
+        self.root_split.addWidget(center_split)
 
         # 오른쪽: 실시간 플롯 패널
         scroll = QScrollArea()
@@ -478,24 +668,152 @@ class StudioWindow(QMainWindow):
         self.plot_layout = QVBoxLayout(self.plot_container)
         self.plot_layout.addStretch(1)
         scroll.setWidget(self.plot_container)
-        root.addWidget(scroll)
-        root.setSizes([280, 680, 420])
+        self.root_split.addWidget(scroll)
+        self.root_split.setSizes([300, 720, 420])
+
+    def toggle_drawer(self) -> None:
+        visible = self.btn_drawer.isChecked()
+        self.drawer.setVisible(visible)
+        self.btn_drawer.setText("◀ 라이브러리" if visible else "▶ 라이브러리")
+
+    # ---- 라이브러리 ----
+    def refresh_preset_list(self) -> None:
+        self.preset_list.clear()
+        for p in PresetLibrary.list_presets(config.presets_dir()):
+            tag = "[내장]" if p["builtin"] else "[사용자]"
+            self.preset_list.addItem(f"{tag} {p['name']}")
+            self.preset_list.item(self.preset_list.count() - 1).setData(Qt.ItemDataRole.UserRole, p["name"])
+
+    def load_selected_preset(self) -> None:
+        item = self.preset_list.currentItem()
+        if item is None:
+            return
+        name = item.data(Qt.ItemDataRole.UserRole)
+        self.load_graph(PresetLibrary.load_preset(name, config.presets_dir()))
+        self._log_queue.put(f"프리셋 로드됨: {name}")
+
+    def save_current_as_preset(self) -> None:
+        name, ok = QInputDialog.getText(self, "프리셋 저장", "새 프리셋 이름:", text=self.graph.name)
+        if not ok or not name.strip():
+            return
+        path = PresetLibrary.save_preset(name.strip(), self.graph, config.presets_dir())
+        self.refresh_preset_list()
+        self._log_queue.put(f"프리셋 저장됨: {path}")
+
+    def refresh_mode_tree(self) -> None:
+        self.mode_tree.clear()
+        for drv in self.mode_reg.list_drivers():
+            parent = QTreeWidgetItem([DRIVER_LABELS.get(drv, drv)])
+            parent.setData(0, Qt.ItemDataRole.UserRole, (drv, None))
+            for m in self.mode_reg.modes_for(drv):
+                tag = " [커스텀]" if m.is_custom else (" [Hold]" if m.hold else "")
+                child = QTreeWidgetItem([f"{m.label}{tag}"])
+                child.setData(0, Qt.ItemDataRole.UserRole, (drv, m.name))
+                parent.addChild(child)
+            self.mode_tree.addTopLevelItem(parent)
+            parent.setExpanded(True)
+
+    def add_selected_mode_node(self) -> None:
+        item = self.mode_tree.currentItem()
+        if item is None:
+            return
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if not data:
+            return
+        drv, mode_name = data
+        if not mode_name:
+            modes = self.mode_reg.modes_for(drv)
+            if not modes:
+                return
+            mode_name = modes[0].name
+        mode = self.mode_reg.get(drv, mode_name)
+        idx = len(self.graph.nodes) + 1
+        nid = f"{drv}_{idx}"
+        while nid in self.graph.nodes:
+            idx += 1
+            nid = f"{drv}_{idx}"
+        node = FlowNode(
+            id=nid,
+            kind="control" if drv == "control" else "instrument",
+            title=DRIVER_LABELS.get(drv, drv),
+            x=60 + (idx % 3) * 40,
+            y=60 + idx * 30,
+            step_order=1,
+            config={
+                "driver": drv,
+                "mode": mode.name,
+                "params": {p.name: p.default for p in mode.params},
+            },
+            outputs=["record"] + list(mode.outputs),
+        )
+        self.graph.add_node(node)
+        self.rebuild_scene()
+
+    def open_custom_mode_dialog(self) -> None:
+        dlg = CustomModeDialog(self, self.mode_reg)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            drv = dlg.drv_cb.currentText()
+            name = dlg.name_ed.text().strip()
+            label = dlg.label_ed.text().strip()
+            base_mode = dlg.base_cb.currentData() or None
+            overrides = json.loads(dlg.ov_ed.toPlainText() or "{}") if base_mode else None
+            cmds = [ln.strip() for ln in dlg.cmd_ed.toPlainText().splitlines() if ln.strip()] if not base_mode else None
+            path = save_custom_yaml_mode(
+                config.modes_dir(),
+                driver=drv,
+                name=name,
+                label=label,
+                base_mode=base_mode,
+                param_overrides=overrides,
+                commands=cmds,
+                hold=dlg.hold_chk.isChecked(),
+            )
+            self.mode_reg.load_all(extra_dirs=(config.modes_dir(),))
+            self.refresh_mode_tree()
+            self._log_queue.put(f"커스텀 모드 저장됨: {path}")
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "커스텀 모드 오류", str(e))
 
     # ---- 그래프/UI 동기화 ----
+    def _node_inline_lines(self, node: FlowNode) -> tuple[str, str]:
+        if node.kind in ("instrument", "control"):
+            drv = str(node.config.get("driver") or "control")
+            mname = str(node.config.get("mode") or "")
+            try:
+                mode = self.mode_reg.get(drv, mname)
+                params = mode.resolve_params(node.config.get("params"))
+                hold_tag = " [HOLD]" if mode.hold else ""
+                return f"모드: {mode.label}{hold_tag}", mode.summary_text(params)
+            except KeyError:
+                return f"모드: {mname}", ""
+        if node.kind == "source":
+            return f"레시피: {node.config.get('recipe', '')}", ""
+        return "", ""
+
     def load_graph(self, graph: FlowGraph) -> None:
         self.graph = graph
         self.engine = FlowEngine(self.graph, plot_callback=self._on_plot_data, error_callback=self._on_flow_error)
         self._observed_keys.clear()
         self._selected_node_id = None
+        self._selected_group_id = None
         self.rebuild_scene()
 
     def rebuild_scene(self) -> None:
         self.canvas.scene_obj.clear()
+        self._group_items.clear()
         self._node_items.clear()
         self._edge_items.clear()
 
+        for grp in self.graph.groups.values():
+            gi = GroupItem(grp, on_moved=self._on_group_moved, on_selected=self._on_group_selected)
+            self.canvas.scene_obj.addItem(gi)
+            self._group_items[grp.id] = gi
+
         for node in self.graph.nodes.values():
-            item = NodeItem(node, on_moved=self._on_node_moved, on_selected=self._on_node_selected)
+            ml, pl = self._node_inline_lines(node)
+            item = NodeItem(node, ml, pl, on_moved=self._on_node_moved, on_selected=self._on_node_selected)
             self.canvas.scene_obj.addItem(item)
             self._node_items[node.id] = item
             for p in node.outputs:
@@ -533,6 +851,22 @@ class StudioWindow(QMainWindow):
                 self.plot_layout.addWidget(pw)
         self.plot_layout.addStretch(1)
 
+    def _on_group_moved(self, group_id: str, dx: float, dy: float) -> None:
+        if self._moving_group:
+            return
+        self._moving_group = True
+        try:
+            for ni in self._node_items.values():
+                if ni.node.group_id == group_id:
+                    ni.moveBy(dx, dy)
+        finally:
+            self._moving_group = False
+
+    def _on_group_selected(self, group_id: str) -> None:
+        self._selected_group_id = group_id
+        self._selected_node_id = None
+        self._rebuild_group_inspector(group_id)
+
     def _on_node_moved(self, ni: NodeItem) -> None:
         for ei in self._edge_items:
             if ei.edge.src_node == ni.node.id or ei.edge.dst_node == ni.node.id:
@@ -540,6 +874,7 @@ class StudioWindow(QMainWindow):
 
     def _on_node_selected(self, node_id: str) -> None:
         self._selected_node_id = node_id
+        self._selected_group_id = None
         self._rebuild_inspector(node_id)
 
     def _available_keys(self) -> list[str]:
@@ -548,57 +883,140 @@ class StudioWindow(QMainWindow):
             for o in n.outputs:
                 if o != "record":
                     keys.add(o)
-        return sorted(keys) or ["freq_Hz", "Z", "Cp", "set_I_A", "meas_V", "meas_I_A", "P_W"]
+        return sorted(keys) or ["freq_Hz", "Z", "Cp", "set_V", "meas_V", "meas_I_A", "P_W"]
 
-    def _rebuild_inspector(self, node_id: str) -> None:
+    def _clear_inspector(self) -> None:
         while self.insp_layout.count():
             ch = self.insp_layout.takeAt(0)
             if ch.widget():
                 ch.widget().deleteLater()
+
+    def _rebuild_group_inspector(self, group_id: str) -> None:
+        self._clear_inspector()
+        grp = self.graph.groups.get(group_id)
+        if grp is None:
+            return
+        form = QWidget()
+        fl = QFormLayout(form)
+        title_ed = QLineEdit(grp.title)
+        ord_sp = QSpinBox()
+        ord_sp.setRange(1, 99)
+        ord_sp.setValue(grp.order)
+        rep_sp = QSpinBox()
+        rep_sp.setRange(1, 999)
+        rep_sp.setValue(grp.repeat)
+        settle_sp = QDoubleSpinBox()
+        settle_sp.setRange(0.0, 3600.0)
+        settle_sp.setValue(grp.settle_s)
+        mute_chk = QCheckBox("이 그룹 건너뛰기 (Mute)")
+        mute_chk.setChecked(grp.muted)
+
+        fl.addRow("그룹 이름:", title_ed)
+        fl.addRow("실행 순서:", ord_sp)
+        fl.addRow("반복 횟수:", rep_sp)
+        fl.addRow("반복 간 대기(s):", settle_sp)
+        fl.addRow(mute_chk)
+
+        def _apply() -> None:
+            grp.title = title_ed.text().strip() or grp.title
+            grp.order = int(ord_sp.value())
+            grp.repeat = int(rep_sp.value())
+            grp.settle_s = float(settle_sp.value())
+            grp.muted = mute_chk.isChecked()
+            self.rebuild_scene()
+
+        b = QPushButton("그룹 설정 적용")
+        b.clicked.connect(_apply)
+        fl.addRow(b)
+        self.insp_layout.addWidget(form)
+        self.insp_layout.addStretch(1)
+
+    def _rebuild_inspector(self, node_id: str) -> None:
+        self._clear_inspector()
         node = self.graph.nodes.get(node_id)
         if node is None:
             return
-
         form = QWidget()
         fl = QFormLayout(form)
         title_ed = QLineEdit(node.title)
-        title_ed.editingFinished.connect(lambda: (setattr(node, "title", title_ed.text()), self.rebuild_scene()))
         fl.addRow("제목:", title_ed)
 
-        if node.kind == "source":
-            rcb = QComboBox()
-            rnames = [r["name"] for r in self.rec_reg.list()]
-            rcb.addItems(rnames)
-            cur = str(node.config.get("recipe") or "")
-            if cur in rnames:
-                rcb.setCurrentText(cur)
-            fl.addRow("레시피:", rcb)
+        if node.kind in ("instrument", "control"):
+            drv = str(node.config.get("driver") or "control")
+            modes = self.mode_reg.modes_for(drv)
+            mcb = QComboBox()
+            for m in modes:
+                mcb.addItem(m.label + (" [커스텀]" if m.is_custom else ""), m.name)
+            cur_mode_name = str(node.config.get("mode") or (modes[0].name if modes else ""))
+            idx = mcb.findData(cur_mode_name)
+            if idx >= 0:
+                mcb.setCurrentIndex(idx)
+            fl.addRow("동작 모드:", mcb)
 
-            params_ed = QPlainTextEdit(json.dumps(node.config.get("params") or {}, ensure_ascii=False, indent=2))
-            params_ed.setMaximumHeight(130)
-            fl.addRow("파라미터:", params_ed)
+            step_sp = QSpinBox()
+            step_sp.setRange(1, 99)
+            step_sp.setValue(int(node.step_order))
+            fl.addRow("실행 순서(#):", step_sp)
 
-            def _apply_src() -> None:
-                rname = rcb.currentText()
-                node.config["recipe"] = rname
-                try:
-                    node.config["params"] = json.loads(params_ed.toPlainText() or "{}")
-                except Exception as e:  # noqa: BLE001
-                    QMessageBox.warning(self, "JSON 오류", str(e))
-                    return
-                rmeta = next((r for r in self.rec_reg.list() if r["name"] == rname), None)
-                if rmeta:
-                    ports = ["record"] + list(rmeta.get("output_ports") or [])
-                    node.outputs = ports
+            grp_cb = QComboBox()
+            grp_cb.addItem("(그룹 없음)", "")
+            for g in self.graph.groups.values():
+                grp_cb.addItem(f"#{g.order} {g.title}", g.id)
+            g_idx = grp_cb.findData(node.group_id or "")
+            if g_idx >= 0:
+                grp_cb.setCurrentIndex(g_idx)
+            fl.addRow("소속 그룹:", grp_cb)
+
+            # 구조화된 파라미터 폼
+            param_widgets: dict[str, Any] = {}
+            cur_mode = self.mode_reg.get(drv, mcb.currentData() or cur_mode_name)
+            cur_params = dict(node.config.get("params") or {})
+            for p in cur_mode.params:
+                val = cur_params.get(p.name, p.default)
+                label = f"{p.label or p.name}" + (f" ({p.unit})" if p.unit else "") + ":"
+                if p.type is bool:
+                    w = QCheckBox()
+                    w.setChecked(bool(val))
+                elif p.choices:
+                    w = QComboBox()
+                    w.addItems([str(c) for c in p.choices])
+                    w.setCurrentText(str(val))
+                else:
+                    w = QLineEdit("" if val is None else str(val))
+                param_widgets[p.name] = (w, p)
+                fl.addRow(label, w)
+
+            def _apply_inst() -> None:
+                node.title = title_ed.text().strip() or node.title
+                node.step_order = int(step_sp.value())
+                gid = grp_cb.currentData()
+                node.group_id = gid or None
+                new_mname = str(mcb.currentData())
+                new_mode = self.mode_reg.get(drv, new_mname)
+                if new_mname != node.config.get("mode"):
+                    node.config["mode"] = new_mname
+                    node.config["params"] = {p.name: p.default for p in new_mode.params}
+                    node.outputs = ["record"] + list(new_mode.outputs)
+                else:
+                    out_p: dict[str, Any] = {}
+                    for pname, (w, p) in param_widgets.items():
+                        if isinstance(w, QCheckBox):
+                            out_p[pname] = w.isChecked()
+                        elif isinstance(w, QComboBox):
+                            out_p[pname] = p.type(w.currentText())
+                        else:
+                            out_p[pname] = p.type(w.text()) if p.type is not str else w.text()
+                    node.config["params"] = out_p
                 self.rebuild_scene()
+                self._rebuild_inspector(node.id)
 
-            b_apply = QPushButton("적용 (포트 갱신)")
-            b_apply.clicked.connect(_apply_src)
+            b_apply = QPushButton("노드 설정 적용")
+            b_apply.clicked.connect(_apply_inst)
             fl.addRow(b_apply)
 
         elif node.kind == "math":
             expr_ed = QPlainTextEdit(str(node.config.get("expr") or "y = x"))
-            expr_ed.setMaximumHeight(110)
+            expr_ed.setMaximumHeight(100)
             fl.addRow("수식:", expr_ed)
             win_sp = QSpinBox()
             win_sp.setRange(1, 200)
@@ -606,6 +1024,7 @@ class StudioWindow(QMainWindow):
             fl.addRow("이동평균:", win_sp)
 
             def _apply_math() -> None:
+                node.title = title_ed.text().strip() or node.title
                 txt = expr_ed.toPlainText()
                 node.config["expr"] = txt
                 node.config["window"] = int(win_sp.value())
@@ -630,20 +1049,14 @@ class StudioWindow(QMainWindow):
             mcb = QComboBox()
             mcb.addItems(["2d", "waveform", "numeric"])
             mcb.setCurrentText(str(node.config.get("mode") or "2d"))
-            fl.addRow("종류:", mcb)
-
             xcb = QComboBox()
             xcb.setEditable(True)
             xcb.addItems(keys)
             xcb.setCurrentText(str(node.config.get("x_key") or keys[0]))
-            fl.addRow("X축:", xcb)
-
             ycb = QComboBox()
             ycb.setEditable(True)
             ycb.addItems(keys)
             ycb.setCurrentText(str(node.config.get("y_key") or (keys[1] if len(keys) > 1 else keys[0])))
-            fl.addRow("Y축:", ycb)
-
             lx_chk = QCheckBox("Log X")
             lx_chk.setChecked(bool(node.config.get("log_x", False)))
             ly_chk = QCheckBox("Log Y")
@@ -651,15 +1064,19 @@ class StudioWindow(QMainWindow):
             hl = QHBoxLayout()
             hl.addWidget(lx_chk)
             hl.addWidget(ly_chk)
+            fl.addRow("종류:", mcb)
+            fl.addRow("X축:", xcb)
+            fl.addRow("Y축:", ycb)
             fl.addRow("스케일:", hl)
 
             def _apply_plot() -> None:
+                node.title = title_ed.text().strip() or node.title
                 node.config["mode"] = mcb.currentText()
                 node.config["x_key"] = xcb.currentText().strip()
                 node.config["y_key"] = ycb.currentText().strip()
                 node.config["log_x"] = lx_chk.isChecked()
                 node.config["log_y"] = ly_chk.isChecked()
-                self._rebuild_plot_widgets()
+                self.rebuild_scene()
 
             b_apply = QPushButton("플롯 적용")
             b_apply.clicked.connect(_apply_plot)
@@ -687,40 +1104,43 @@ class StudioWindow(QMainWindow):
         while nid in self.graph.nodes:
             idx += 1
             nid = f"{kind}_{idx}"
-        if kind == "source":
-            node = FlowNode(
-                id=nid,
-                kind="source",
-                title=f"Source {idx}",
-                x=60,
-                y=60 + idx * 30,
-                config={"recipe": "cf_sweep", "params": {}},
-                outputs=["record", "freq_Hz", "Z", "phase_deg", "Cp"],
-            )
-        elif kind == "math":
-            node = FlowNode(
-                id=nid,
-                kind="math",
-                title=f"Math {idx}",
-                x=320,
-                y=60 + idx * 30,
-                config={"expr": "y = Z", "out_name": "y", "window": 1},
-                inputs=["in"],
-                outputs=["record", "y"],
-            )
+        if kind == "math":
+            node = FlowNode(nid, "math", f"Math {idx}", 340, 60 + idx * 30, {"expr": "y = Z", "out_name": "y", "window": 1}, ["in"], ["record", "y"])
         elif kind == "plot":
-            node = FlowNode(
-                id=nid,
-                kind="plot",
-                title=f"Plot {idx}",
-                x=600,
-                y=60 + idx * 30,
-                config={"mode": "2d", "x_key": "freq_Hz", "y_key": "Z"},
-                inputs=["in"],
-            )
+            node = FlowNode(nid, "plot", f"Plot {idx}", 640, 60 + idx * 30, {"mode": "2d", "x_key": "freq_Hz", "y_key": "Z"}, ["in"])
         else:
-            node = FlowNode(id=nid, kind="sink", title=f"Origin Sink {idx}", x=600, y=60 + idx * 30, inputs=["in"])
+            node = FlowNode(nid, "sink", f"Origin Sink {idx}", 640, 60 + idx * 30, {}, ["in"])
         self.graph.add_node(node)
+        self.rebuild_scene()
+
+    def create_group_from_selection(self) -> None:
+        selected = [i for i in self.canvas.scene_obj.selectedItems() if isinstance(i, NodeItem)]
+        if not selected:
+            QMessageBox.information(self, "선택 없음", "그룹으로 묶을 노드를 먼저 선택하세요.")
+            return
+        xs = [i.node.x for i in selected]
+        ys = [i.node.y for i in selected]
+        x2s = [i.node.x + _NODE_WIDTH for i in selected]
+        y2s = [i.node.y + i.rect().height() for i in selected]
+        idx = len(self.graph.groups) + 1
+        gid = f"grp_{idx}"
+        while gid in self.graph.groups:
+            idx += 1
+            gid = f"grp_{idx}"
+        grp = FlowGroup(
+            id=gid,
+            title=f"그룹 {idx}",
+            x=min(xs) - 24,
+            y=min(ys) - 44,
+            w=(max(x2s) - min(xs)) + 48,
+            h=(max(y2s) - min(ys)) + 68,
+            order=idx,
+            repeat=1,
+            settle_s=0.0,
+        )
+        self.graph.add_group(grp)
+        for ni in selected:
+            ni.node.group_id = gid
         self.rebuild_scene()
 
     def connect_ports(self, src_id: str, src_port: str, dst_id: str, dst_port: str) -> None:
@@ -733,6 +1153,8 @@ class StudioWindow(QMainWindow):
                 self.graph.remove_edge(item.edge)
             elif isinstance(item, NodeItem):
                 self.graph.remove_node(item.node.id)
+            elif isinstance(item, GroupItem):
+                self.graph.remove_group(item.group.id)
         self.rebuild_scene()
 
     # ---- 실행 / 스트리밍 ----
@@ -761,6 +1183,15 @@ class StudioWindow(QMainWindow):
 
         while True:
             try:
+                nid, status_txt = self._status_queue.get_nowait()
+            except queue.Empty:
+                break
+            ni = self._node_items.get(nid)
+            if ni is not None:
+                ni.set_status_text(status_txt)
+
+        while True:
+            try:
                 line = self._log_queue.get_nowait()
             except queue.Empty:
                 break
@@ -772,55 +1203,44 @@ class StudioWindow(QMainWindow):
             else:
                 self.log_box.appendPlainText(line)
 
-    def start_run(self) -> None:
+    def start_run(self, ack_warnings: bool = False) -> None:
         if self._running:
-            return
-        sources = [n for n in self.graph.nodes.values() if n.kind == "source"]
-        if not sources:
-            QMessageBox.information(self, "Source 없음", "실행할 Source 노드가 없습니다.")
             return
         for pw in self._plot_widgets.values():
             pw.clear_data()
+        for ni in self._node_items.values():
+            ni.set_status_text("대기")
         self.engine.clear_buffers()
         self._abort_event = threading.Event()
         self._running = True
         self.btn_run.setEnabled(False)
         self.btn_stop.setEnabled(True)
-        self.log_box.appendPlainText(f"=== Studio 실행 시작 (sim={self.sim}) ===")
+        self.log_box.appendPlainText(f"=== Studio 실행 시작: {self.graph.name} (sim={self.sim}) ===")
 
         def _worker() -> None:
-            runner = RecipeRunner(
-                self.drv_reg,
-                self.store,
-                self.limits,
-                self.bench_path,
+            ex = WorkflowExecutor(
+                graph=self.graph,
+                engine=self.engine,
+                driver_registry=self.drv_reg,
+                mode_registry=self.mode_reg,
+                store=self.store,
+                limits=self.limits,
+                bench_path=self.bench_path,
                 log=lambda m: self._log_queue.put(str(m)),
+                status_callback=lambda nid, txt: self._status_queue.put((nid, txt)),
             )
-            mode = str(load_bench(self.bench_path).get("mode") or "auto")
             try:
-                for src in sources:
-                    if self._abort_event and self._abort_event.is_set():
-                        break
-                    rname = str(src.config.get("recipe") or "")
-                    params = dict(src.config.get("params") or {})
-                    recipe = self.rec_reg.create(rname)
-
-                    def _emit(_topic: str, data: dict[str, Any], sid: str = src.id) -> None:
-                        self.engine.push_source(sid, data)
-
-                    rid, summary, status = runner.execute(
-                        recipe=recipe,
-                        raw_params=params,
-                        mode=mode,
-                        ack_warnings=False,
-                        sim=self.sim,
-                        recipe_registry=self.rec_reg,
-                        abort_event=self._abort_event,
-                        emit_callback=_emit,
-                    )
-                    self._log_queue.put(f"[{status.upper()}] {rname} ({rid}) -> {summary}")
-            except RunAbortedError as e:
-                self._log_queue.put(f"[ABORTED] {e}")
+                rid, summary, status = ex.execute(
+                    sim=self.sim,
+                    ack_warnings=ack_warnings,
+                    abort_event=self._abort_event,
+                    recipe_registry=self.rec_reg,
+                )
+                self._log_queue.put(f"[{status.upper()}] {rid} -> {summary}")
+            except HardLimitError as e:
+                self._log_queue.put(f"[BLOCKED] {e}")
+            except WarningAckRequiredError as e:
+                self._log_queue.put(f"[경고 확인 필요] {e}")
             except Exception as e:  # noqa: BLE001
                 self._log_queue.put(f"[FAILED] {type(e).__name__}: {e}")
             finally:

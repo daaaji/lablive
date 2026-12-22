@@ -1,0 +1,853 @@
+"""장비별 동작 모드(Instrument Mode) 레지스트리 및 실행기.
+
+노드 = 장비 자체(`Keithley 2400`, `Hioki 3532-50`, `Newport 1936-R`, ...),
+각 장비가 여러 동작 모드(예: DC Bias Hold, Voltage Segment Sweep, C-f Sweep 등)를 가진다.
+- 내장 모드 + `<home>/modes/*.yaml` (SCPI 시퀀스 또는 base_mode 파라미터 오버라이드) +
+  `<home>/modes/*.py` (InstrumentMode 서브클래스) 자동 로드.
+- Hold 모드(hold=True)는 다음 단계(예: Wait -> 3532-50 C-f) 동안 출력을 유지하고,
+  전체 워크플로우 종료/오류/중단/ESTOP 시 일괄 safe_off() 된다.
+"""
+from __future__ import annotations
+
+import importlib.util
+import math
+import os
+import re
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from .recipe import coerce_param
+from .safety import SafetyCheck
+
+DRIVER_LABELS: dict[str, str] = {
+    "keithley2400": "Keithley 2400",
+    "hioki3532": "Hioki 3532-50",
+    "newport1936": "Newport 1936-R",
+    "agilent81110a": "Agilent 81110A",
+    "agilent_dso6104a": "DSO6104A",
+    "control": "제어 / 대기",
+}
+
+DRIVER_ROLES: dict[str, str | None] = {
+    "keithley2400": "source_meter",
+    "hioki3532": "impedance_analyzer",
+    "newport1936": "optical_detector",
+    "agilent81110a": "pulse_generator",
+    "agilent_dso6104a": "oscilloscope",
+    "control": None,
+}
+
+_SEG_STEP_RE = re.compile(r"^\s*([-+]?\d+(?:\.\d*)?)\s*(?:->|~|:to:)\s*([-+]?\d+(?:\.\d*)?)\s*(?::\s*([-+]?\d+(?:\.\d*)?)|/\s*(\d+))?\s*$")
+
+
+def parse_voltage_segments(spec: str) -> list[tuple[int, float]]:
+    """다중 전압 구간 문자열을 [(seg_idx, voltage_V), ...] 리스트로 파싱.
+
+    지원 형식:
+      - "0->2:0.2, 2->-2:0.2, -2->0:0.2"  (시작->끝:간격)
+      - "0->2/10, 2->0/10"               (시작->끝/점수)
+      - "0, 1, 2, 1, 0"                  (직접 나열)
+    """
+    out: list[tuple[int, float]] = []
+    parts = [p.strip() for p in (spec or "").split(",") if p.strip()]
+    if not parts:
+        raise ValueError("세그먼트 문자열이 비어 있습니다 (예: 0->2:0.5, 2->-2:0.5, -2->0:0.5)")
+
+    for seg_idx, part in enumerate(parts, start=1):
+        m = _SEG_STEP_RE.match(part)
+        if m:
+            start = float(m.group(1))
+            end = float(m.group(2))
+            step_s = m.group(3)
+            count_s = m.group(4)
+            if count_s is not None:
+                n = max(2, int(count_s))
+                pts = [start + (end - start) * i / (n - 1) for i in range(n)]
+            else:
+                step = abs(float(step_s)) if step_s is not None else max(0.1, abs(end - start) / 5.0)
+                if step <= 0:
+                    raise ValueError(f"세그먼트 간격(step)은 양수여야 함: {part!r}")
+                diff = end - start
+                if diff == 0:
+                    pts = [start]
+                else:
+                    n_steps = max(1, int(math.ceil(abs(diff) / step - 1e-9)))
+                    pts = [start + diff * i / n_steps for i in range(n_steps + 1)]
+            # 이전 세그먼트 끝점과 동일 시작점이면 중복 제거
+            for idx_p, v in enumerate(pts):
+                if idx_p == 0 and out and abs(out[-1][1] - v) <= 1e-9:
+                    continue
+                out.append((seg_idx, round(v, 9)))
+        else:
+            val = float(part)
+            out.append((seg_idx, val))
+    return out
+
+
+@dataclass
+class ModeParam:
+    name: str
+    type: type = str
+    default: Any = None
+    help: str = ""
+    choices: list[Any] | None = None
+    unit: str | None = None
+    label: str = ""
+
+
+@dataclass
+class ModeContext:
+    node_id: str
+    driver: Any  # BaseDriver | None (control 노드)
+    params: dict[str, Any]
+    emit: Callable[[dict[str, Any]], None]
+    set_status: Callable[[str], None]
+    abort_event: threading.Event = field(default_factory=threading.Event)
+    log: Callable[[str], None] = print
+    sim: bool = False
+
+    def check_abort(self) -> None:
+        if self.abort_event.is_set():
+            raise RuntimeError("실행 중단 요청됨")
+
+    def wait(self, seconds: float, label: str = "") -> None:
+        dur = max(0.0, float(seconds))
+        if label:
+            self.set_status(f"대기: {label} ({dur:g}s)")
+        end = time.monotonic() + dur
+        while True:
+            self.check_abort()
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return
+            self.abort_event.wait(timeout=min(0.05, rem))
+
+
+class InstrumentMode:
+    driver: str = ""
+    name: str = ""
+    label: str = ""
+    description: str = ""
+    hold: bool = False
+    params: list[ModeParam] = []
+    outputs: list[str] = []
+    is_custom: bool = False
+
+    def resolve_params(self, raw: dict[str, Any] | None = None) -> dict[str, Any]:
+        raw = raw or {}
+        out: dict[str, Any] = {}
+        for p in self.params:
+            if p.name in raw:
+                out[p.name] = coerce_param(p, raw[p.name])
+            else:
+                out[p.name] = p.default
+        return out
+
+    def safety_checks(self, params: dict[str, Any], driver_name: str) -> list[SafetyCheck]:
+        return []
+
+    def summary_text(self, params: dict[str, Any]) -> str:
+        parts = []
+        for p in self.params[:3]:
+            val = params.get(p.name, p.default)
+            u = f" {p.unit}" if p.unit else ""
+            parts.append(f"{p.label or p.name}={val}{u}")
+        return ", ".join(parts)
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+# ---- Keithley 2400 내장 모드 ----
+class K2400DcBiasHoldMode(InstrumentMode):
+    driver = "keithley2400"
+    name = "dc_bias_hold"
+    label = "DC Bias (Hold)"
+    description = "정전압 바이어스를 인가하고 다음 단계(예: 3532-50 C-f) 동안 출력 유지"
+    hold = True
+    params = [
+        ModeParam("voltage_v", float, 2.0, "DC 바이어스 전압 (V)", unit="V", label="V"),
+        ModeParam("ilim_a", float, 0.005, "전류 상한 (A)", unit="A", label="I_lim"),
+        ModeParam("settle_s", float, 0.5, "인가 후 안정화 대기 (s)", unit="s", label="대기"),
+    ]
+    outputs = ["set_V", "meas_V", "meas_I_A", "trip"]
+
+    def safety_checks(self, params, driver_name):
+        v = abs(float(params["voltage_v"]))
+        i = abs(float(params["ilim_a"]))
+        return [
+            SafetyCheck(driver_name, "voltage_V", v, label="2400 DC Bias 전압"),
+            SafetyCheck(driver_name, "current_A", i, label="2400 전류 상한"),
+            SafetyCheck(driver_name, "power_W", v * i, label="2400 최대 예상 전력"),
+        ]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        smu = ctx.driver
+        v = float(ctx.params["voltage_v"])
+        ilim = float(ctx.params["ilim_a"])
+        settle = max(0.0, float(ctx.params["settle_s"]))
+        vrange = 20.0 if abs(v) <= 21.0 else 200.0
+        ctx.set_status(f"설정 중 ({v:g} V)")
+        failed, errs = smu.setup_voltage_source(ilim=ilim, vrange=vrange, nplc=1.0)
+        if failed or errs:
+            raise RuntimeError(f"2400 V-source 설정 실패: {failed} {errs}")
+        smu.set_voltage(v)
+        smu.output(True)
+        if settle > 0:
+            ctx.wait(min(0.02, settle) if ctx.sim else settle, label=f"{v:g} V 안정화")
+        mv, mi = smu.read()
+        trip = smu.tripped()
+        rec = {"set_V": v, "meas_V": mv, "meas_I_A": mi, "trip": int(trip)}
+        ctx.emit(rec)
+        ctx.set_status(f"HOLD ON {mv:.3f} V ({mi*1e3:.2f} mA)" + (" [TRIP]" if trip else ""))
+        ctx.log(f"  [2400 DC Bias Hold] V_set={v:g} V, V_meas={mv:.3f} V, I={mi:.3e} A, trip={trip}")
+        return {"mode": self.name, "hold": True, **rec}
+
+
+class K2400CcHoldMode(InstrumentMode):
+    driver = "keithley2400"
+    name = "cc_hold"
+    label = "Constant Current (Hold)"
+    description = "정전류 인가 후 다음 단계 동안 출력 유지"
+    hold = True
+    params = [
+        ModeParam("current_a", float, 0.01, "인가 전류 (A)", unit="A", label="I"),
+        ModeParam("compliance_v", float, 12.0, "전압 상한 (V)", unit="V", label="V_lim"),
+        ModeParam("settle_s", float, 0.3, "안정화 대기 (s)", unit="s", label="대기"),
+    ]
+    outputs = ["set_I_A", "meas_V", "meas_I_A", "trip"]
+
+    def safety_checks(self, params, driver_name):
+        i = abs(float(params["current_a"]))
+        v = abs(float(params["compliance_v"]))
+        return [
+            SafetyCheck(driver_name, "current_A", i, label="2400 정전류"),
+            SafetyCheck(driver_name, "voltage_V", v, label="2400 전압 상한"),
+            SafetyCheck(driver_name, "power_W", v * i, label="2400 최대 예상 전력"),
+        ]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        smu = ctx.driver
+        i_set = float(ctx.params["current_a"])
+        vcomp = float(ctx.params["compliance_v"])
+        settle = max(0.0, float(ctx.params["settle_s"]))
+        failed, errs = smu.setup_current_source(vcomp, nplc=1.0)
+        if failed or errs:
+            raise RuntimeError(f"2400 I-source 설정 실패: {failed} {errs}")
+        smu.set_current(i_set)
+        smu.output(True)
+        if settle > 0:
+            ctx.wait(min(0.02, settle) if ctx.sim else settle, label=f"{i_set*1e3:g} mA 안정화")
+        mv, mi = smu.read()
+        trip = smu.tripped()
+        rec = {"set_I_A": i_set, "meas_V": mv, "meas_I_A": mi, "trip": int(trip)}
+        ctx.emit(rec)
+        ctx.set_status(f"HOLD ON {mi*1e3:.2f} mA ({mv:.3f} V)" + (" [TRIP]" if trip else ""))
+        return {"mode": self.name, "hold": True, **rec}
+
+
+class K2400VoltageSegmentSweepMode(InstrumentMode):
+    driver = "keithley2400"
+    name = "voltage_segment_sweep"
+    label = "Voltage Segment Sweep"
+    description = "다중 구간 전압 스윕 (예: 0→+2→-2→0 V 히스테리시스)"
+    hold = False
+    params = [
+        ModeParam("segments", str, "0->2:0.5, 2->-2:0.5, -2->0:0.5", "시작->끝:간격 또는 시작->끝/점수 (쉼표 구분)", label="구간"),
+        ModeParam("ilim_a", float, 0.01, "전류 상한 (A)", unit="A", label="I_lim"),
+        ModeParam("dwell_s", float, 0.05, "점당 대기 시간 (s)", unit="s", label="대기"),
+        ModeParam("nplc", float, 1.0, "적분 시간 (NPLC)", label="NPLC"),
+        ModeParam("stop_on_trip", bool, False, "compliance 도달 시 중단", label="Trip중단"),
+    ]
+    outputs = ["step", "seg_idx", "set_V", "meas_V", "meas_I_A", "trip"]
+
+    def safety_checks(self, params, driver_name):
+        pts = parse_voltage_segments(str(params["segments"]))
+        vmax = max((abs(v) for _, v in pts), default=0.0)
+        ilim = abs(float(params["ilim_a"]))
+        return [
+            SafetyCheck(driver_name, "voltage_V", vmax, label="Segment 최대 전압"),
+            SafetyCheck(driver_name, "current_A", ilim, label="Segment 전류 상한"),
+            SafetyCheck(driver_name, "power_W", vmax * ilim, label="Segment 최대 예상 전력"),
+        ]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        smu = ctx.driver
+        pts = parse_voltage_segments(str(ctx.params["segments"]))
+        ilim = float(ctx.params["ilim_a"])
+        dwell = max(0.0, float(ctx.params["dwell_s"]))
+        nplc = max(0.01, float(ctx.params["nplc"]))
+        stop_trip = bool(ctx.params["stop_on_trip"])
+        vmax = max((abs(v) for _, v in pts), default=1.0)
+        vrange = 20.0 if vmax <= 21.0 else 200.0
+
+        failed, errs = smu.setup_voltage_source(ilim=ilim, vrange=vrange, nplc=nplc)
+        if failed or errs:
+            raise RuntimeError(f"2400 V-segment 설정 실패: {failed} {errs}")
+        rows = []
+        tripped_any = False
+        try:
+            smu.set_voltage(pts[0][1])
+            smu.output(True)
+            for idx, (seg_idx, target_v) in enumerate(pts, start=1):
+                ctx.check_abort()
+                smu.set_voltage(target_v)
+                if dwell > 0:
+                    ctx.wait(min(0.005, dwell) if ctx.sim else dwell)
+                mv, mi = smu.read()
+                trip = smu.tripped()
+                rec = {
+                    "step": idx,
+                    "seg_idx": seg_idx,
+                    "set_V": target_v,
+                    "meas_V": mv,
+                    "meas_I_A": mi,
+                    "trip": int(trip),
+                }
+                rows.append(rec)
+                ctx.emit(rec)
+                ctx.set_status(f"측정 중 {idx}/{len(pts)} (seg {seg_idx}, {target_v:+.2f} V)")
+                if trip:
+                    tripped_any = True
+                    if stop_trip:
+                        ctx.log(f"  !! compliance 도달 (step {idx}, {target_v:g} V) — 중단")
+                        break
+        finally:
+            smu.safe_off(reason="mode_done")
+        ctx.set_status(f"완료 ({len(rows)}점)" + (" [TRIP]" if tripped_any else ""))
+        return {"mode": self.name, "points": len(rows), "tripped": tripped_any, "rows": rows}
+
+
+class K2400IvSweepMode(InstrumentMode):
+    driver = "keithley2400"
+    name = "iv_sweep"
+    label = "I-V Sweep (CC)"
+    description = "정전류 로그 스윕 I-V 측정"
+    hold = False
+    params = [
+        ModeParam("i_start", float, 1e-4, "시작 전류 (A)", unit="A", label="I_start"),
+        ModeParam("i_stop", float, 0.01, "끝 전류 (A)", unit="A", label="I_stop"),
+        ModeParam("points", int, 10, "스윕 점 수", label="점수"),
+        ModeParam("compliance_v", float, 12.0, "전압 상한 (V)", unit="V", label="V_lim"),
+        ModeParam("dwell_s", float, 0.05, "점당 대기 (s)", unit="s", label="대기"),
+    ]
+    outputs = ["set_I_A", "meas_V", "meas_I_A", "trip"]
+
+    def safety_checks(self, params, driver_name):
+        imax = max(abs(float(params["i_start"])), abs(float(params["i_stop"])))
+        vcomp = abs(float(params["compliance_v"]))
+        return [
+            SafetyCheck(driver_name, "current_A", imax, label="I-V 최대 전류"),
+            SafetyCheck(driver_name, "voltage_V", vcomp, label="I-V 전압 상한"),
+            SafetyCheck(driver_name, "power_W", imax * vcomp, label="I-V 최대 예상 전력"),
+        ]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        smu = ctx.driver
+        i0 = float(ctx.params["i_start"])
+        i1 = float(ctx.params["i_stop"])
+        n = max(1, int(ctx.params["points"]))
+        vcomp = float(ctx.params["compliance_v"])
+        dwell = max(0.0, float(ctx.params["dwell_s"]))
+        if i0 <= 0 or i1 <= 0:
+            raise ValueError("i_start, i_stop은 양수여야 함")
+        if n == 1 or i0 == i1:
+            levels = [i0]
+        else:
+            a, b = math.log10(i0), math.log10(i1)
+            levels = [10.0 ** (a + (b - a) * k / (n - 1)) for k in range(n)]
+        failed, errs = smu.setup_current_source(vcomp, nplc=1.0)
+        if failed or errs:
+            raise RuntimeError(f"2400 I-V 설정 실패: {failed} {errs}")
+        rows = []
+        tripped_any = False
+        try:
+            smu.set_current(levels[0])
+            smu.output(True)
+            for idx, target_i in enumerate(levels, start=1):
+                ctx.check_abort()
+                smu.set_current(target_i)
+                if dwell > 0:
+                    ctx.wait(min(0.005, dwell) if ctx.sim else dwell)
+                mv, mi = smu.read()
+                trip = smu.tripped()
+                rec = {"set_I_A": target_i, "meas_V": mv, "meas_I_A": mi, "trip": int(trip)}
+                rows.append(rec)
+                ctx.emit(rec)
+                ctx.set_status(f"측정 중 {idx}/{len(levels)} ({target_i*1e3:.2f} mA)")
+                if trip:
+                    tripped_any = True
+                    break
+        finally:
+            smu.safe_off(reason="mode_done")
+        ctx.set_status(f"완료 ({len(rows)}점)" + (" [TRIP]" if tripped_any else ""))
+        return {"mode": self.name, "points": len(rows), "tripped": tripped_any, "rows": rows}
+
+
+class K2400StatusCheckMode(InstrumentMode):
+    driver = "keithley2400"
+    name = "status_check"
+    label = "Status Check (읽기 전용)"
+    description = "출력 변경 없이 IDN/출력 상태/오류 큐 점검"
+    hold = False
+    params = []
+    outputs = ["out_on"]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        smu = ctx.driver
+        idn = smu.idn()
+        out_on = smu.output_is_on()
+        errs = smu.errors()
+        ctx.log(f"  [2400 상태] IDN={idn}, OUT={'ON' if out_on else 'OFF'}, errs={errs or '없음'}")
+        ctx.set_status(f"OUT={'ON' if out_on else 'OFF'} / 오류 {len(errs)}")
+        rec = {"out_on": int(out_on)}
+        ctx.emit(rec)
+        return {"mode": self.name, "idn": idn, "out_on": out_on, "errors": errs}
+
+
+# ---- Hioki 3532-50 내장 모드 ----
+class Hioki3532CfSweepMode(InstrumentMode):
+    driver = "hioki3532"
+    name = "cf_sweep"
+    label = "C-f Sweep (42 Hz ~ 5 MHz)"
+    description = "주파수 스윕 임피던스/커패시턴스 측정"
+    hold = False
+    params = [
+        ModeParam("f_start", float, 100.0, "시작 주파수 (Hz)", unit="Hz", label="f_start"),
+        ModeParam("f_stop", float, 1e6, "끝 주파수 (Hz)", unit="Hz", label="f_stop"),
+        ModeParam("points", int, 25, "포인트 수", label="점수"),
+        ModeParam("log_scale", bool, True, "로그 간격", label="Log"),
+        ModeParam("level_v", float, 0.5, "신호 전압 (V)", unit="V", label="V_ac"),
+        ModeParam("speed", str, "NORMAL", "속도", choices=["FAST", "NORMAL", "SLOW", "SLOW2"], label="속도"),
+        ModeParam("items", str, "Z,PHASE,CP,D,RS,X", "측정 항목", label="항목"),
+        ModeParam("settle_s", float, 0.05, "안정화 대기 (s)", unit="s", label="대기"),
+    ]
+    outputs = ["freq_Hz", "Z", "phase_deg", "Cp", "Cs", "D", "Q", "Rs", "Rp", "X", "B", "G", "Y"]
+
+    def safety_checks(self, params, driver_name):
+        fmax = max(abs(float(params["f_start"])), abs(float(params["f_stop"])))
+        lv = abs(float(params["level_v"]))
+        if fmax > 1.0e6 and lv > 1.0:
+            raise ValueError(f"3532-50은 1 MHz 초과 대역에서 최대 1.0 V까지만 허용 ({lv} V @ {fmax:g} Hz)")
+        return [SafetyCheck(driver_name, "voltage_V", lv, label="3532-50 AC 레벨")]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        from ..drivers.hioki3532 import ITEM_FIELD
+
+        lcr = ctx.driver
+        f0 = float(ctx.params["f_start"])
+        f1 = float(ctx.params["f_stop"])
+        n = max(1, int(ctx.params["points"]))
+        log_s = bool(ctx.params["log_scale"])
+        lv = float(ctx.params["level_v"])
+        speed = str(ctx.params["speed"]).upper()
+        settle = max(0.0, float(ctx.params["settle_s"]))
+        item_list = [x.strip() for x in str(ctx.params["items"]).split(",") if x.strip()]
+
+        if n == 1 or f0 == f1:
+            freqs = [f0]
+        elif log_s:
+            a, b = math.log10(f0), math.log10(f1)
+            freqs = [10.0 ** (a + (b - a) * i / (n - 1)) for i in range(n)]
+        else:
+            freqs = [f0 + (f1 - f0) * i / (n - 1) for i in range(n)]
+
+        ordered = lcr.configure(level_mode="V", level_v=lv, speed=speed, trigger="EXT", items=item_list)
+        errs = lcr.errors()
+        if errs:
+            raise RuntimeError("3532-50 설정 오류: " + "; ".join(errs))
+        rows = []
+        for idx, freq in enumerate(freqs, start=1):
+            ctx.check_abort()
+            lcr.set_frequency(freq)
+            if settle > 0:
+                ctx.wait(min(0.005, settle) if ctx.sim else settle)
+            meas = lcr.measure_once()
+            rec = {"freq_Hz": freq, **meas}
+            rows.append(rec)
+            ctx.emit(rec)
+            ctx.set_status(f"측정 중 {idx}/{len(freqs)} ({freq:g} Hz)")
+        ctx.set_status(f"완료 ({len(rows)}점)")
+        return {"mode": self.name, "points": len(rows), "items": ["freq_Hz"] + [ITEM_FIELD[k] for k in ordered], "rows": rows}
+
+
+class Hioki3532SpotMode(InstrumentMode):
+    driver = "hioki3532"
+    name = "spot_measure"
+    label = "Spot Measure (단일 주파수)"
+    description = "고정 주파수에서 지정 횟수만큼 반복 측정"
+    hold = False
+    params = [
+        ModeParam("freq_hz", float, 1000.0, "측정 주파수 (Hz)", unit="Hz", label="f"),
+        ModeParam("level_v", float, 0.5, "신호 전압 (V)", unit="V", label="V_ac"),
+        ModeParam("count", int, 5, "측정 횟수", label="횟수"),
+        ModeParam("interval_s", float, 0.2, "측정 간격 (s)", unit="s", label="간격"),
+        ModeParam("items", str, "Z,PHASE,CP,D", "측정 항목", label="항목"),
+    ]
+    outputs = ["freq_Hz", "Z", "phase_deg", "Cp", "D"]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        lcr = ctx.driver
+        f = float(ctx.params["freq_hz"])
+        lv = float(ctx.params["level_v"])
+        cnt = max(1, int(ctx.params["count"]))
+        dt = max(0.0, float(ctx.params["interval_s"]))
+        items = [x.strip() for x in str(ctx.params["items"]).split(",") if x.strip()]
+        lcr.configure(level_mode="V", level_v=lv, trigger="EXT", items=items)
+        lcr.set_frequency(f)
+        rows = []
+        for idx in range(1, cnt + 1):
+            ctx.check_abort()
+            meas = lcr.measure_once()
+            rec = {"freq_Hz": f, "step": idx, **meas}
+            rows.append(rec)
+            ctx.emit(rec)
+            ctx.set_status(f"측정 중 {idx}/{cnt} ({f:g} Hz)")
+            if idx < cnt and dt > 0:
+                ctx.wait(min(0.01, dt) if ctx.sim else dt)
+        ctx.set_status(f"완료 ({len(rows)}회)")
+        return {"mode": self.name, "points": len(rows), "rows": rows}
+
+
+class Hioki3532CheckMode(InstrumentMode):
+    driver = "hioki3532"
+    name = "lcr_check"
+    label = "Status Check (읽기 전용)"
+    description = "*RST 없이 3532-50 연결 및 현재 설정 확인"
+    hold = False
+    params = [ModeParam("measure_once", bool, True, "1회 측정 포함", label="1회측정")]
+    outputs = ["freq_Hz", "Z", "phase_deg", "Cp", "D"]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        lcr = ctx.driver
+        st = lcr.status_summary()
+        ctx.log(f"  [3532-50 상태] {st['idn']} | {st['freq_Hz']:g} Hz | ESR={st['errors'] or '없음'}")
+        sample: dict[str, float] = {}
+        if ctx.params.get("measure_once"):
+            sample = lcr.measure_once(read_monitor=True)
+            sample["freq_Hz"] = st["freq_Hz"]
+            ctx.emit(sample)
+        ctx.set_status(f"OK ({st['freq_Hz']:g} Hz)")
+        return {"mode": self.name, **st, "sample": sample}
+
+
+# ---- 기타 장비 내장 모드 ----
+class Newport1936ReadMode(InstrumentMode):
+    driver = "newport1936"
+    name = "continuous_read"
+    label = "Photocurrent Read"
+    description = "1936-R 광전류 지정 횟수 판독"
+    hold = False
+    params = [
+        ModeParam("samples", int, 10, "측정 횟수", label="횟수"),
+        ModeParam("interval_s", float, 0.05, "간격 (s)", unit="s", label="간격"),
+    ]
+    outputs = ["t_s", "I_pd_A"]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        pm = ctx.driver
+        n = max(1, int(ctx.params["samples"]))
+        dt = max(0.0, float(ctx.params["interval_s"]))
+        t0 = time.monotonic()
+        rows = []
+        for idx in range(1, n + 1):
+            ctx.check_abort()
+            val = pm.read_A()
+            rec = {"t_s": time.monotonic() - t0, "I_pd_A": val}
+            rows.append(rec)
+            ctx.emit(rec)
+            ctx.set_status(f"읽는 중 {idx}/{n} ({val:.3e} A)")
+            if idx < n and dt > 0:
+                ctx.wait(min(0.01, dt) if ctx.sim else dt)
+        ctx.set_status(f"완료 ({len(rows)}점)")
+        return {"mode": self.name, "points": len(rows), "rows": rows}
+
+
+class Agilent81110PulseHoldMode(InstrumentMode):
+    driver = "agilent81110a"
+    name = "pulse_hold"
+    label = "Pulse Output (Hold)"
+    description = "81110A 펄스 설정 후 출력 유지"
+    hold = True
+    params = [
+        ModeParam("high_v", float, 1.0, "HIGH 전압 (V)", unit="V", label="HIGH"),
+        ModeParam("period_us", float, 1.0, "주기 (us)", unit="us", label="주기"),
+        ModeParam("width_ns", float, 100.0, "폭 (ns)", unit="ns", label="폭"),
+    ]
+    outputs = ["high_v", "period_us", "width_ns"]
+
+    def safety_checks(self, params, driver_name):
+        return [SafetyCheck(driver_name, "high_V", abs(float(params["high_v"])), label="81110A HIGH")]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        pg = ctx.driver
+        hv = float(ctx.params["high_v"])
+        per_us = float(ctx.params["period_us"])
+        wid_ns = float(ctx.params["width_ns"])
+        pg.setup_pulse(period_s=per_us * 1e-6, width_s=wid_ns * 1e-9, high_v=hv, low_v=0.0)
+        rec = {"high_v": hv, "period_us": per_us, "width_ns": wid_ns}
+        ctx.emit(rec)
+        ctx.set_status(f"HOLD ON {hv:g} V / {per_us:g} us")
+        return {"mode": self.name, "hold": True, **rec}
+
+
+class Dso6104CaptureMode(InstrumentMode):
+    driver = "agilent_dso6104a"
+    name = "scope_capture"
+    label = "Waveform Capture"
+    description = "DSO6104A 단발 파형 캡처 (Frame)"
+    hold = False
+    params = [
+        ModeParam("channel", int, 1, "채널 번호", choices=[1, 2, 3, 4], label="CH"),
+        ModeParam("points", int, 1000, "포인트 수", label="점수"),
+    ]
+    outputs = ["t_ns", "V"]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        sc = ctx.driver
+        ch = int(ctx.params["channel"])
+        pts = max(100, int(ctx.params["points"]))
+        t, v = sc.acquire_waveform(channel=ch, points=pts, fmt="WORD")
+        t_ns = [x * 1e9 for x in t]
+        ctx.emit({"t_ns": t_ns, "V": v})
+        ctx.set_status(f"캡처 완료 (CH{ch}, {len(v)}점)")
+        return {"mode": self.name, "points": len(v)}
+
+
+class ControlWaitMode(InstrumentMode):
+    driver = "control"
+    name = "wait_delay"
+    label = "Wait / Stabilize"
+    description = "단계 간 중단 가능한 안정화 대기"
+    hold = False
+    params = [
+        ModeParam("seconds", float, 1.0, "대기 시간 (s)", unit="s", label="시간"),
+        ModeParam("label", str, "안정화 대기", "메시지", label="라벨"),
+    ]
+    outputs = ["waited_s"]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        sec = max(0.0, float(ctx.params["seconds"]))
+        lbl = str(ctx.params["label"] or "대기")
+        ctx.wait(min(0.05, sec) if ctx.sim else sec, label=lbl)
+        ctx.set_status(f"대기 완료 ({sec:g}s)")
+        ctx.emit({"waited_s": sec})
+        return {"mode": self.name, "waited_s": sec}
+
+
+class CustomYamlMode(InstrumentMode):
+    """<home>/modes/*.yaml 로 정의된 커스텀 모드 (SCPI 시퀀스 또는 base_mode 오버라이드)."""
+
+    def __init__(self, spec: dict[str, Any], base_mode: InstrumentMode | None = None, source_path: str = ""):
+        self.driver = str(spec["driver"])
+        self.name = str(spec["name"])
+        self.label = str(spec.get("label") or self.name)
+        self.description = str(spec.get("description") or "")
+        self.hold = bool(spec.get("hold", base_mode.hold if base_mode else False))
+        self.outputs = [str(o) for o in (spec.get("outputs") or (base_mode.outputs if base_mode else ["value"]))]
+        self.is_custom = True
+        self.source_path = source_path
+        self._base_mode = base_mode
+        self._param_overrides = dict(spec.get("param_overrides") or {})
+        self._scpi_sequence = [str(c) for c in (spec.get("commands") or [])]
+
+        if base_mode is not None:
+            self.params = [
+                ModeParam(
+                    p.name,
+                    p.type,
+                    self._param_overrides.get(p.name, p.default),
+                    p.help,
+                    p.choices,
+                    p.unit,
+                    p.label,
+                )
+                for p in base_mode.params
+            ]
+        else:
+            raw_params = spec.get("params") or []
+            type_map = {"float": float, "int": int, "bool": bool, "str": str}
+            self.params = [
+                ModeParam(
+                    name=str(p["name"]),
+                    type=type_map.get(str(p.get("type", "str")), str),
+                    default=p.get("default"),
+                    help=str(p.get("help") or ""),
+                    choices=p.get("choices"),
+                    unit=p.get("unit"),
+                    label=str(p.get("label") or p["name"]),
+                )
+                for p in raw_params
+            ]
+
+    def safety_checks(self, params, driver_name):
+        if self._base_mode is not None:
+            merged = dict(self._param_overrides)
+            merged.update(params)
+            return self._base_mode.safety_checks(merged, driver_name)
+        return []
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        if self._base_mode is not None:
+            merged = dict(self._param_overrides)
+            merged.update(ctx.params)
+            sub_ctx = ModeContext(
+                node_id=ctx.node_id,
+                driver=ctx.driver,
+                params=merged,
+                emit=ctx.emit,
+                set_status=ctx.set_status,
+                abort_event=ctx.abort_event,
+                log=ctx.log,
+                sim=ctx.sim,
+            )
+            return self._base_mode.run(sub_ctx)
+        # 직접 SCPI 시퀀스 실행
+        last: dict[str, Any] = {}
+        for cmd_tpl in self._scpi_sequence:
+            ctx.check_abort()
+            cmd = cmd_tpl.format(**ctx.params)
+            if "?" in cmd:
+                resp = ctx.driver.raw_query(cmd)
+                last[cmd] = resp
+                ctx.log(f"  [{self.driver}:{self.name}] {cmd} -> {resp}")
+            else:
+                ctx.driver.raw_write(cmd)
+        if last:
+            ctx.emit(last)
+        ctx.set_status(f"커스텀 완료 ({len(self._scpi_sequence)}명령)")
+        return {"mode": self.name, "responses": last}
+
+
+_BUILTIN_MODES: tuple[type[InstrumentMode], ...] = (
+    K2400DcBiasHoldMode,
+    K2400CcHoldMode,
+    K2400VoltageSegmentSweepMode,
+    K2400IvSweepMode,
+    K2400StatusCheckMode,
+    Hioki3532CfSweepMode,
+    Hioki3532SpotMode,
+    Hioki3532CheckMode,
+    Newport1936ReadMode,
+    Agilent81110PulseHoldMode,
+    Dso6104CaptureMode,
+    ControlWaitMode,
+)
+
+
+class ModeRegistry:
+    def __init__(self):
+        self._modes: dict[tuple[str, str], InstrumentMode] = {}
+
+    def load_all(self, extra_dirs: tuple[str | os.PathLike[str], ...] = ()) -> ModeRegistry:
+        self._modes.clear()
+        for cls in _BUILTIN_MODES:
+            inst = cls()
+            self._modes[(inst.driver, inst.name)] = inst
+
+        for folder in extra_dirs:
+            if not folder:
+                continue
+            p = Path(folder)
+            if not p.is_dir():
+                continue
+            for py_path in sorted(p.glob("*.py")):
+                if py_path.name.startswith("_"):
+                    continue
+                self._load_py(py_path)
+            for yaml_path in sorted(p.glob("*.yaml")):
+                self._load_yaml(yaml_path)
+        return self
+
+    def _load_py(self, py_path: Path) -> None:
+        mod_name = f"_lablive_mode_{py_path.stem}_{abs(hash(str(py_path))) & 0xFFFF:x}"
+        spec = importlib.util.spec_from_file_location(mod_name, str(py_path))
+        if spec is None or spec.loader is None:
+            return
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        for obj in vars(mod).values():
+            if (
+                isinstance(obj, type)
+                and issubclass(obj, InstrumentMode)
+                and obj not in (InstrumentMode, CustomYamlMode)
+                and getattr(obj, "driver", "")
+                and getattr(obj, "name", "")
+            ):
+                inst = obj()
+                inst.is_custom = True
+                self._modes[(inst.driver, inst.name)] = inst
+
+    def _load_yaml(self, yaml_path: Path) -> None:
+        raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        if not raw:
+            return
+        entries = raw if isinstance(raw, list) else [raw]
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("driver") or not entry.get("name"):
+                continue
+            base_name = entry.get("base_mode")
+            base = self._modes.get((str(entry["driver"]), str(base_name))) if base_name else None
+            mode = CustomYamlMode(entry, base_mode=base, source_path=str(yaml_path))
+            self._modes[(mode.driver, mode.name)] = mode
+
+    def list_drivers(self) -> list[str]:
+        seen: list[str] = []
+        for drv in DRIVER_LABELS:
+            if any(d == drv for d, _ in self._modes):
+                seen.append(drv)
+        for d, _ in self._modes:
+            if d not in seen:
+                seen.append(d)
+        return seen
+
+    def modes_for(self, driver: str) -> list[InstrumentMode]:
+        return [m for (d, _), m in self._modes.items() if d == driver]
+
+    def get(self, driver: str, name: str) -> InstrumentMode:
+        key = (driver, name)
+        if key not in self._modes:
+            raise KeyError(f"알 수 없는 모드: {driver}.{name}")
+        return self._modes[key]
+
+
+def save_custom_yaml_mode(
+    modes_dir: str | os.PathLike[str],
+    driver: str,
+    name: str,
+    label: str,
+    description: str = "",
+    base_mode: str | None = None,
+    param_overrides: dict[str, Any] | None = None,
+    commands: list[str] | None = None,
+    hold: bool = False,
+) -> Path:
+    """커스텀 동작 모드를 `<modes_dir>/<driver>_<name>.yaml`로 저장."""
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", name.strip())
+    if not safe_name:
+        raise ValueError("유효한 모드 영문 ID가 필요합니다.")
+    folder = Path(modes_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    out_path = folder / f"{driver}_{safe_name}.yaml"
+    data: dict[str, Any] = {
+        "driver": driver,
+        "name": safe_name,
+        "label": label.strip() or safe_name,
+        "description": description.strip(),
+        "hold": bool(hold),
+    }
+    if base_mode:
+        data["base_mode"] = base_mode
+    if param_overrides:
+        data["param_overrides"] = dict(param_overrides)
+    if commands:
+        data["commands"] = list(commands)
+    out_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return out_path
