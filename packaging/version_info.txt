@@ -3,7 +3,7 @@ VSVersionInfo(
                     fileType=0x1, subtype=0x0, date=(0, 0)),
   kids=[
     StringFileInfo([StringTable('041204B0', [
-      StringStruct('CompanyName', 'Dongguk Univ. lab'),
+      StringStruct('CompanyName', 'lablive'),
       StringStruct('FileDescription', 'lablive - LED drive / photocurrent stability monitor'),
       StringStruct('FileVersion', '0.9.0b8'),
       StringStruct('ProductName', 'lablive'),
