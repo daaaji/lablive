@@ -773,7 +773,7 @@ class SimBusTransport(BaseBusTransport):
     def _a81110(self, c: str) -> str:
         st = self._state
         if c == "*IDN?":
-            return "HEWLETT-PACKARD,HP81110A,DE41B04346,REV 01.11.00"
+            return "HEWLETT-PACKARD,HP81110A,SIMPULSE01,REV 01.11.00"
         if c == ":SYST:ERR?":
             return '+0,"No error"'
         if c == ":CAL?":
@@ -843,7 +843,7 @@ class SimBusTransport(BaseBusTransport):
     def _dso6104(self, c: str) -> str:
         st = self._state
         if c == "*IDN?":
-            return "AGILENT TECHNOLOGIES,DSO6104A,MY44001915,06.16.0001"
+            return "AGILENT TECHNOLOGIES,DSO6104A,SIMSCOPE01,06.16.0001"
         if c == ":SYST:ERR?":
             return '+0,"No error"'
         if c == "*OPT?":

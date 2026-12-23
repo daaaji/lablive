@@ -25,7 +25,7 @@ class TestBusScheduler(unittest.TestCase):
         self.assertEqual(bus_key("GPIB0::10::INSTR"), "GPIB0")
         self.assertEqual(bus_key("gpib0::24::instr"), "GPIB0")
         self.assertEqual(bus_key("GPIB1::5::INSTR"), "GPIB1")
-        self.assertNotEqual(bus_key("COM7"), bus_key("USB0::0x0957::0x1754::MY44001915::INSTR"))
+        self.assertNotEqual(bus_key("COM7"), bus_key("USB0::0x0957::0x1754::SIMSCOPE01::INSTR"))
         self.assertNotEqual(bus_key("COM4"), bus_key("COM7"))
 
     def test_gpib_shared_bus_serialized(self):
@@ -61,7 +61,7 @@ class TestBusScheduler(unittest.TestCase):
         barrier = threading.Barrier(2, timeout=2.0)
 
         w_com = bm.worker_for("COM7")
-        w_usb = bm.worker_for("USB0::0x0957::0x1754::MY44001915::INSTR")
+        w_usb = bm.worker_for("USB0::0x0957::0x1754::SIMSCOPE01::INSTR")
         self.assertIsNot(w_com, w_usb)
 
         results = []

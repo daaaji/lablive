@@ -49,9 +49,9 @@ PG_ADDR = "GPIB0::10::INSTR"
 CAL_FILE = "ito_cal.json"
 
 rm = pyvisa.ResourceManager()
-c = [r for r in rm.list_resources("USB?*INSTR") if "MY44001915" in r]
-if not c:
-    raise SystemExit("스코프 USB 리소스를 못 찾음")
+SC_ADDR = os.environ.get("LABLIVE_SCOPE_ADDR", "").strip()
+if not SC_ADDR or SC_ADDR not in rm.list_resources("USB?*INSTR"):
+    raise SystemExit("LABLIVE_SCOPE_ADDR에 연결된 스코프의 USB VISA 주소를 지정하세요.")
 
 
 def open_inst(addr, timeout):
@@ -64,7 +64,7 @@ def open_inst(addr, timeout):
 
 
 pg = open_inst(PG_ADDR, 60000)
-sc = open_inst(c[0], 60000)
+sc = open_inst(SC_ADDR, 60000)
 sc.chunk_size = 1024 * 1024
 
 

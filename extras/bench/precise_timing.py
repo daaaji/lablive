@@ -18,6 +18,7 @@ import math
 import statistics
 import sys
 import time
+import os
 import pyvisa
 
 N_ACQ = int(sys.argv[1]) if len(sys.argv) > 1 else 3
@@ -28,10 +29,9 @@ PG_ADDR = "GPIB0::10::INSTR"
 MAX_POINTS = 2000000
 
 rm = pyvisa.ResourceManager()
-c = [r for r in rm.list_resources("USB?*INSTR") if "MY44001915" in r]
-if not c:
-    raise SystemExit("스코프 USB 리소스를 못 찾음")
-SC_ADDR = c[0]
+SC_ADDR = os.environ.get("LABLIVE_SCOPE_ADDR", "").strip()
+if not SC_ADDR or SC_ADDR not in rm.list_resources("USB?*INSTR"):
+    raise SystemExit("LABLIVE_SCOPE_ADDR에 연결된 스코프의 USB VISA 주소를 지정하세요.")
 
 
 def open_inst(addr, timeout):

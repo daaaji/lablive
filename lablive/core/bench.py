@@ -30,14 +30,14 @@ SIM_DEVICES = [
         "driver": "agilent81110a",
         "address": "GPIB0::10::INSTR",
         "transport": "gpib",
-        "idn": "HEWLETT-PACKARD,HP81110A,DE41B04346,REV 01.11.00",
+        "idn": "HEWLETT-PACKARD,HP81110A,SIMPULSE01,REV 01.11.00",
     },
     {
         "alias": "scope",
         "driver": "agilent_dso6104a",
-        "address": "USB0::0x0957::0x1754::MY44001915::INSTR",
+        "address": "USB0::0x0957::0x1754::SIMSCOPE01::INSTR",
         "transport": "usb",
-        "idn": "AGILENT TECHNOLOGIES,DSO6104A,MY44001915,06.16.0001",
+        "idn": "AGILENT TECHNOLOGIES,DSO6104A,SIMSCOPE01,06.16.0001",
     },
     {
         "alias": "lcr",

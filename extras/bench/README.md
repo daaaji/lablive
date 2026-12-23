@@ -7,13 +7,24 @@ NI GPIB-USB-HS / USBTMC 환경에서 **Agilent 81110A(펄스 발생기)**, **Agi
 | 장비 | 기본 주소 / 인터페이스 | 비고 |
 |---|---|---|
 | Agilent 81110A | `GPIB0::10::INSTR` | 81111A 출력 모듈, 50 Ω 출력 |
-| Agilent DSO6104A | `GPIB0::15::INSTR` 또는 `USB0::0x0957::0x1754::MY44001915::INSTR` | 파형 대용량 전송은 USBTMC 권장 |
+| Agilent DSO6104A | `GPIB0::15::INSTR` 또는 `USB0::0x0957::0x1754::<SERIAL>::INSTR` | 파형 대용량 전송은 USBTMC 권장 |
 | Keithley 2400 | `GPIB0::24::INSTR` (전면 `MENU → COMMUNICATION → GPIB`) | `lablive.Keithley2400` 드라이버 공유 |
 
 - 필수 드라이버 및 패키지: **NI-488.2 + NI-VISA**, `pip install pyvisa`
 - `gpib_2400.py`는 저장소 루트의 `lablive/keithley2400.py`·`lablive/gpibdev.py`를 직접 사용하며, `pyvisa`만 설치된 환경에서도 단독 실행됩니다.
 
 ---
+
+### 실험실별 USB 주소 설정
+
+`<SERIAL>`은 예시입니다. `tdr_cable.py`, `ito_link_test.py`, `precise_timing.py`, `pulse_scope_test.py`, `scope_usb_test.py`를 실행할 때는 로컬 터미널에서 스코프 주소를 설정합니다. PowerShell에서 첫 줄을 실행하고 출력된 목록에서 사용할 DSO6104A를 확인한 뒤 두 번째 줄의 예시 전체를 해당 주소로 바꿉니다.
+
+```powershell
+python -c "import pyvisa; print(pyvisa.ResourceManager().list_resources('USB?*INSTR'))"
+$env:LABLIVE_SCOPE_ADDR = 'USB0::0x0957::0x1754::<SERIAL>::INSTR'
+```
+
+주소가 없거나 검색 목록과 일치하지 않으면 중단합니다. `pulse_scope_test.py`의 첫 번째 인자와 `scope_usb_test.py`의 세 번째 인자로 직접 지정한 리소스가 있으면 그 값을 우선합니다. 실제 주소와 터미널 출력은 공개 예제에 복사하지 마세요.
 
 ## 역할별 스크립트 안내
 

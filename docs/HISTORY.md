@@ -13,7 +13,7 @@
 - [x] `bus.py`, `driver.py`, `bench.py`, `safety.py`, `store.py`, `export.py`, `recipe.py`, `cli/platform.py`
 - [x] 내장 드라이버 4종(`keithley2400`, `newport1936`, `agilent81110a`, `agilent_dso6104a`) 및 레시피 3종(`bus_check`, `tdr`, `smu_iv`)
 - [x] 실장비 검증 결과:
-  - `lablive bench scan`으로 4대 동시 감지: `GPIB0::10::INSTR`(81110A), `GPIB0::24::INSTR`(2400), `USB0::0x0957::0x1754::MY44001915::INSTR`(DSO6104A), `COM7`(1936-R)
+  - `lablive bench scan`으로 4대 동시 감지: `GPIB0::10::INSTR`(81110A), `GPIB0::24::INSTR`(2400), `USB0::0x0957::0x1754::<SERIAL>::INSTR`(DSO6104A, 일련번호 생략), `COM7`(1936-R)
   - `led-k2400 speed -n 30` (GPIB): `*OPC?` 3.7 ms (271.9 Hz), 설정 8.4 ms (119.4 Hz), `:READ?` NPLC 1 61.8 ms (16.2 Hz), `:READ?` NPLC 0.1 16.8 ms (59.4 Hz)
   - `GPIB0` 데이지체인 무결성 점검(`gpib_integrity.py`): 오류 없음
   - 실물 TDR 회차(`20261221_150224_148_tdr`): `10.539 ns / 51.76 Ω`, `10.542 ns / 51.79 Ω` (평균 `10.541 ns / 51.78 Ω`)

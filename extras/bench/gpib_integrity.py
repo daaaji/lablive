@@ -3,7 +3,7 @@
 실행: python gpib_integrity.py [반복횟수, 기본 500] [리소스 ...]
   리소스를 안 주면 81110A(GPIB 10) + DSO6104A(GPIB 15)
   예) python gpib_integrity.py 1000 GPIB0::10::INSTR GPIB0::24::INSTR   (81110A + 2400)
-      python gpib_integrity.py 1000 "USB0::0x0957::<PID>::MY44001915::INSTR"
+      python gpib_integrity.py 1000 "USB0::0x0957::<PID>::<SERIAL>::INSTR"
 """
 import sys
 import time

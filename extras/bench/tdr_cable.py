@@ -5,10 +5,10 @@ RG-55 케이블 TDR 점검: 81110A OUT1 -> BNC T (스코프 CH1, 1 MOhm) -> 검�
        python tdr_cable.py A 5    # 같은 케이블 5회 반복
 """
 import sys, time, csv, statistics
+import os
 import pyvisa
 
 PG_ADDR = "GPIB0::10::INSTR"
-SC_ADDR = "USB0::0x0957::0x1754::MY44001915::INSTR"
 SRC_R = 50.0  # 81110A 출력 임피던스
 
 def pg_errors(pg):
@@ -97,6 +97,9 @@ def main():
     name = sys.argv[1] if len(sys.argv) > 1 else "cable"
     reps = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     rm = pyvisa.ResourceManager()
+    SC_ADDR = os.environ.get("LABLIVE_SCOPE_ADDR", "").strip()
+    if not SC_ADDR or SC_ADDR not in rm.list_resources("USB?*INSTR"):
+        raise SystemExit("LABLIVE_SCOPE_ADDR에 연결된 스코프의 USB VISA 주소를 지정하세요.")
     pg = rm.open_resource(PG_ADDR); pg.timeout = 30000; pg.read_termination = None
     sc = rm.open_resource(SC_ADDR); sc.timeout = 20000
     try:

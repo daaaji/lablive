@@ -9,12 +9,13 @@
 바뀌는 설정: 81110A는 *RST 후 설정(저장된 설정은 어차피 지워진 상태), 스코프는 CH1 50 Ω·스케일·타임베이스·트리거·획득 모드 NORM
 결과: 화면 표 + pulse_scope_results.csv
 
-실행: python pulse_scope_test.py [스코프 리소스, 생략 시 USB 자동 검색]
+실행: python pulse_scope_test.py [스코프 리소스, 생략 시 LABLIVE_SCOPE_ADDR]
 """
 import csv
 import statistics
 import sys
 import time
+import os
 import pyvisa
 
 PG_ADDR = "GPIB0::10::INSTR"
@@ -25,10 +26,9 @@ rm = pyvisa.ResourceManager()
 if len(sys.argv) > 1:
     SC_ADDR = sys.argv[1]
 else:
-    c = [r for r in rm.list_resources("USB?*INSTR") if "MY44001915" in r]
-    if not c:
-        raise SystemExit("스코프 USB 리소스를 못 찾음")
-    SC_ADDR = c[0]
+    SC_ADDR = os.environ.get("LABLIVE_SCOPE_ADDR", "").strip()
+    if not SC_ADDR or SC_ADDR not in rm.list_resources("USB?*INSTR"):
+        raise SystemExit("LABLIVE_SCOPE_ADDR에 연결된 스코프의 USB VISA 주소를 지정하세요.")
 
 
 def open_inst(addr, timeout=10000):

@@ -6,10 +6,11 @@
 바뀌는 스코프 설정: 트리거 스윕 AUTO, 파형 소스 CH1, 형식 BYTE, 점 수 1000, 끝나면 STOP 상태
 권장: 앞판 Probe Comp 단자를 CH1에 연결 (값이 다양해야 비트 시험이 됨)
 
-실행: python scope_usb_test.py [IDN 반복, 기본 2000] [파형 반복, 기본 200] [리소스, 생략 시 자동 검색]
+실행: python scope_usb_test.py [IDN 반복, 기본 2000] [파형 반복, 기본 200] [리소스, 생략 시 LABLIVE_SCOPE_ADDR]
 """
 import sys
 import time
+import os
 import pyvisa
 
 N_IDN = int(sys.argv[1]) if len(sys.argv) > 1 else 2000
@@ -21,10 +22,9 @@ print("USB 장비:", usb)
 if len(sys.argv) > 3:
     res = sys.argv[3]
 else:
-    cands = [r for r in usb if "MY44001915" in r] or [r for r in usb if "0x0957" in r.lower()]
-    if not cands:
-        raise SystemExit("스코프 USB 리소스를 못 찾음 → 케이블(DEVICE 포트), Utility→I/O→Control의 USB 체크, 장치 관리자 확인")
-    res = cands[0]
+    res = os.environ.get("LABLIVE_SCOPE_ADDR", "").strip()
+    if not res or res not in usb:
+        raise SystemExit("LABLIVE_SCOPE_ADDR에 연결된 스코프의 USB VISA 주소를 지정하세요.")
 print("사용:", res)
 
 sc = rm.open_resource(res)
