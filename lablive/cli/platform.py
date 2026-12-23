@@ -176,15 +176,25 @@ def main(argv=None):
             if a.save:
                 bench = load_bench(bench_path)
                 devs = bench.setdefault("devices", {})
+                # 같은 역할이 여러 대(예: 2400 2대 @ GPIB 23, 24)면 smu, smu2, ... 로 모두 저장
+                role_alias_map = {
+                    "source_meter": "smu",
+                    "optical_detector": "detector",
+                    "pulse_generator": "pulser",
+                    "oscilloscope": "scope",
+                    "impedance_analyzer": "lcr",
+                }
+                assigned: set[str] = set()
                 for h in hits:
                     if h.get("driver"):
                         roles = h.get("roles") or []
-                        alias = {
-                            "source_meter": "smu",
-                            "optical_detector": "detector",
-                            "pulse_generator": "pulser",
-                            "oscilloscope": "scope",
-                        }.get(roles[0] if roles else "", h["driver"])
+                        base = role_alias_map.get(roles[0] if roles else "", h["driver"])
+                        alias = base
+                        idx = 2
+                        while alias in assigned:
+                            alias = f"{base}{idx}"
+                            idx += 1
+                        assigned.add(alias)
                         devs[alias] = {"driver": h["driver"], "address": h["address"]}
                 save_bench(bench_path, bench)
                 print(f"저장됨: {bench_path}")

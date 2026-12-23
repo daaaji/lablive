@@ -275,6 +275,18 @@ class FlowEdge:
         )
 
 
+def node_device_key(node: FlowNode) -> tuple[str, str, str]:
+    """노드의 (장치키, 드라이버명, 주소) 반환. 주소 지정 시 'driver@address'로 독립 인스턴스 구분."""
+    drv = str(node.config.get("driver") or "control")
+    addr = str(node.config.get("address") or "").strip()
+    dev_key = f"{drv}@{addr}" if addr else drv
+    return dev_key, drv, addr
+
+
+def _dev_key_driver(dev_key: str) -> str:
+    return dev_key.split("@", 1)[0]
+
+
 class FlowGraph:
     def __init__(self, name: str = "untitled"):
         self.name = name
@@ -334,6 +346,7 @@ class FlowGraph:
                         "id": n.id,
                         "kind": n.kind,
                         "driver": n.config.get("driver"),
+                        "address": n.config.get("address"),
                         "mode": n.config.get("mode"),
                         "recipe": n.config.get("recipe"),
                         "step_order": int(n.step_order),
@@ -373,9 +386,9 @@ class FlowGraph:
         runnable_kinds = {"instrument", "control", "source"}
         free_live: list[FlowNode] = []
         free_oneshot: list[FlowNode] = []
-        free_live_drvs: set[str] = set()
-        group_drvs: set[str] = set()
-        group_sweep_drvs: set[str] = set()
+        free_live_keys: set[str] = set()
+        group_keys: set[str] = set()
+        group_sweep_keys: set[str] = set()
 
         def _is_hold(node: FlowNode) -> bool:
             if node.kind != "instrument" or mode_registry is None:
@@ -393,7 +406,8 @@ class FlowGraph:
             if not n.group_id or n.group_id not in self.groups:
                 if _is_hold(n):
                     free_live.append(n)
-                    free_live_drvs.add(str(n.config.get("driver") or ""))
+                    dk, _drv, _addr = node_device_key(n)
+                    free_live_keys.add(dk)
                 else:
                     free_oneshot.append(n)
 
@@ -401,11 +415,18 @@ class FlowGraph:
         if free_live:
             lines.append("[자유 상시 노드 — 중단(■) 전까지 유지]")
             for n in free_live:
-                lines.append(f"  • [#{n.step_order}] {n.title} ({n.config.get('driver')}:{n.config.get('mode')})")
+                dk, drv, addr = node_device_key(n)
+                at = f"@{addr}" if addr else ""
+                lines.append(f"  • [#{n.step_order}] {n.title} ({drv}{at}:{n.config.get('mode')})")
         if free_oneshot:
             lines.append("[자유 1회 노드 — 완료 후 대기]")
             for n in free_oneshot:
-                tag = n.config.get("recipe") if n.kind == "source" else f"{n.config.get('driver')}:{n.config.get('mode')}"
+                if n.kind == "source":
+                    tag = str(n.config.get("recipe"))
+                else:
+                    _dk, drv, addr = node_device_key(n)
+                    at = f"@{addr}" if addr else ""
+                    tag = f"{drv}{at}:{n.config.get('mode')}"
                 lines.append(f"  • [#{n.step_order}] {n.title} ({tag})")
 
         def _loop_label(g: FlowGroup) -> str:
@@ -426,10 +447,10 @@ class FlowGraph:
             for m in members:
                 by_step.setdefault(int(m.step_order), []).append(m)
                 if m.kind == "instrument":
-                    drv = str(m.config.get("driver") or "")
-                    group_drvs.add(drv)
+                    dk, _drv, _addr = node_device_key(m)
+                    group_keys.add(dk)
                     if not _is_hold(m):
-                        group_sweep_drvs.add(drv)
+                        group_sweep_keys.add(dk)
             for step_k in sorted(by_step):
                 batch = by_step[step_k]
                 if len(batch) > 1:
@@ -448,12 +469,13 @@ class FlowGraph:
                 _walk_group(r, 1)
 
         warnings: list[str] = []
-        for drv in sorted(free_live_drvs & group_drvs):
-            warnings.append(f"동일 장비 공유({drv}): 그룹 시퀀스 실행 중 자유 폴링이 일시정지됩니다.")
-        if free_live_drvs & GPIB_SHARED_DRIVERS and group_sweep_drvs & GPIB_SHARED_DRIVERS:
-            overlap = sorted((free_live_drvs & GPIB_SHARED_DRIVERS) - group_drvs)
-            for drv in overlap:
-                warnings.append(f"공유 GPIB 버스({drv}): 스윕/시퀀스 중 같은 버스 자유 폴링이 일시정지됩니다.")
+        for dk in sorted(free_live_keys & group_keys):
+            warnings.append(f"동일 장비 공유({dk}): 그룹 시퀀스 실행 중 자유 폴링이 일시정지됩니다.")
+        free_gpib = {k for k in free_live_keys if _dev_key_driver(k) in GPIB_SHARED_DRIVERS}
+        sweep_gpib = {k for k in group_sweep_keys if _dev_key_driver(k) in GPIB_SHARED_DRIVERS}
+        if free_gpib and sweep_gpib:
+            for dk in sorted(free_gpib - group_keys):
+                warnings.append(f"공유 GPIB 버스({dk}): 스윕/시퀀스 중 같은 버스 자유 폴링이 일시정지됩니다.")
         return {
             "free_live": [n.id for n in free_live],
             "free_oneshot": [n.id for n in free_oneshot],
@@ -1407,10 +1429,11 @@ class WorkflowExecutor:
             entry = self._hold_nodes.get(node_id) or self._free_live_nodes.get(node_id)
             if entry is None:
                 return False, "실행 중인 라이브 노드가 아닙니다"
-            drv_name, mode, _old_params, meta = entry
-            dev = self._active_devices.get(drv_name)
+            dev_key, mode, _old_params, meta = entry
+            dev = self._active_devices.get(dev_key)
+        drv_name = _dev_key_driver(dev_key)
         if dev is None:
-            return False, f"연결된 장비 없음: {drv_name}"
+            return False, f"연결된 장비 없음: {dev_key}"
 
         params = mode.resolve_params(new_params)
         checks = mode.safety_checks(params, drv_name)
@@ -1449,43 +1472,44 @@ class WorkflowExecutor:
 
         with self._dev_lock:
             if node_id in self._hold_nodes:
-                self._hold_nodes[node_id] = (drv_name, mode, params, new_meta)
+                self._hold_nodes[node_id] = (dev_key, mode, params, new_meta)
             if node_id in self._free_live_nodes:
-                self._free_live_nodes[node_id] = (drv_name, mode, params, new_meta)
-        self.log(f"  [실시간 적용] {node_id} ({drv_name}:{mode.name}) -> {params}")
+                self._free_live_nodes[node_id] = (dev_key, mode, params, new_meta)
+        self.log(f"  [실시간 적용] {node_id} ({dev_key}:{mode.name}) -> {params}")
         return True, "적용됨"
 
-    def set_device_output(self, driver_name: str, on: bool) -> bool:
-        """실행 중인 장비의 출력을 수동으로 ON/OFF 토글한다.
+    def set_device_output(self, dev_key: str, on: bool) -> bool:
+        """실행 중인 장비(dev_key: 'driver' 또는 'driver@address')의 출력을 수동으로 ON/OFF 토글한다.
 
         - 전환 중 해당 장비의 백그라운드 폴링을 일시정지해 `:READ?` 경합을 막는다.
         - `keithley2400`은 `safe_off()`가 레벨을 0으로 내리므로 다시 ON할 때
           원래 설정값(`set_I_A` / `set_V`)을 먼저 복원한 뒤 `:OUTP ON`을 보낸다.
         """
+        drv_name = _dev_key_driver(dev_key)
         with self._dev_lock:
-            dev = self._active_devices.get(driver_name)
+            dev = self._active_devices.get(dev_key)
             hold_entries = [
                 (nid, mode, params, meta)
-                for nid, (dname, mode, params, meta) in self._hold_nodes.items()
-                if dname == driver_name
+                for nid, (dkey, mode, params, meta) in self._hold_nodes.items()
+                if dkey == dev_key
             ]
             if not hold_entries:
                 hold_entries = [
                     (nid, mode, params, meta)
-                    for nid, (dname, mode, params, meta) in self._free_live_nodes.items()
-                    if dname == driver_name
+                    for nid, (dkey, mode, params, meta) in self._free_live_nodes.items()
+                    if dkey == dev_key
                 ]
             hold_nids = [e[0] for e in hold_entries]
             if dev is None:
                 return False
-            self._paused_drivers.add(driver_name)
+            self._paused_drivers.add(dev_key)
             if not on:
-                self._output_state[driver_name] = False
+                self._output_state[dev_key] = False
 
         try:
             if on:
                 restored_msg = ""
-                if driver_name == "keithley2400" and hold_entries:
+                if drv_name == "keithley2400" and hold_entries:
                     _nid, mode, params, meta = hold_entries[0]
                     if mode.name == "cc_hold" or "set_I_A" in meta:
                         target_i = float(meta.get("set_I_A", params.get("current_a", 0.0)))
@@ -1497,24 +1521,24 @@ class WorkflowExecutor:
                         restored_msg = f" (복원 {target_v:g} V)"
                 dev.output(True)
                 with self._dev_lock:
-                    self._output_state[driver_name] = True
-                self.log(f"  [토글 ON] {driver_name}{restored_msg}")
-                self._notify_output(driver_name, True)
+                    self._output_state[dev_key] = True
+                self.log(f"  [토글 ON] {dev_key}{restored_msg}")
+                self._notify_output(dev_key, True)
                 for nid in hold_nids:
                     self._set_status(nid, f"출력 ON (수동 토글){restored_msg}")
                 return True
 
             dev.safe_off(reason="user_toggle_off")
             with self._dev_lock:
-                self._output_state[driver_name] = False
-            self.log(f"  [토글 OFF] {driver_name}")
-            self._notify_output(driver_name, False)
+                self._output_state[dev_key] = False
+            self.log(f"  [토글 OFF] {dev_key}")
+            self._notify_output(dev_key, False)
             for nid in hold_nids:
                 self._set_status(nid, "출력 OFF (수동 토글)")
             return False
         finally:
             with self._dev_lock:
-                self._paused_drivers.discard(driver_name)
+                self._paused_drivers.discard(dev_key)
 
     def execute(
         self,
@@ -1581,14 +1605,17 @@ class WorkflowExecutor:
             msgs = [w.message() for w in report.warnings]
             raise WarningAckRequiredError("경고 기준 초과:\n  - " + "\n  - ".join(msgs))
 
-        # 2) 필요한 장비 역할 수집 후 공유 BusManager로 1회 오픈
+        # 2) 필요한 장비 역할 수집 후 공유 BusManager로 1회 오픈 (주소별 독립 dev_key)
         req_roles: dict[str, str] = {}
+        bindings: dict[str, str] = {}
         for node in active_nodes:
             if node.kind == "instrument":
-                drv = str(node.config.get("driver") or "")
+                dev_key, drv, addr = node_device_key(node)
                 role = DRIVER_ROLES.get(drv)
-                if role and drv not in req_roles:
-                    req_roles[drv] = role
+                if role and dev_key not in req_roles:
+                    req_roles[dev_key] = role
+                if addr:
+                    bindings[dev_key] = f"{drv}@{addr}"
             elif node.kind == "source" and recipe_registry is not None:
                 rec = recipe_registry.create(str(node.config.get("recipe") or ""))
                 for alias, role in rec.required_roles.items():
@@ -1612,6 +1639,7 @@ class WorkflowExecutor:
                 bus_manager=bm,
                 bench_path=self.bench_path,
                 mode="auto",
+                bindings=bindings,
                 sim=sim,
             )
             with self._dev_lock:
@@ -1645,7 +1673,7 @@ class WorkflowExecutor:
             def _run_node(n: FlowNode, loop_vars: dict[str, Any] | None = None, is_free: bool = False) -> None:
                 self.engine.mark_node_start(n.id)
                 if n.kind in ("instrument", "control"):
-                    drv_name = str(n.config.get("driver") or "control")
+                    dev_key, drv_name, _addr = node_device_key(n)
                     mode_name = str(n.config.get("mode") or "")
                     mode = self.mode_reg.get(drv_name, mode_name)
                     raw_p = _apply_loop_vars(dict(n.config.get("params") or {}), loop_vars or {})
@@ -1655,7 +1683,7 @@ class WorkflowExecutor:
                         rep_lv = SafetyGate.evaluate(mode.safety_checks(params, drv_name), self.limits.data)
                         if rep_lv.hard_violations:
                             raise HardLimitError("; ".join(v.message() for v in rep_lv.hard_violations))
-                    dev_obj = None if drv_name == "control" else devices.get(drv_name)
+                    dev_obj = None if drv_name == "control" else devices.get(dev_key)
                     mctx = ModeContext(
                         node_id=n.id,
                         driver=dev_obj,
@@ -1676,11 +1704,11 @@ class WorkflowExecutor:
                             if is_free and n.id not in summary["free_live"]:
                                 summary["free_live"].append(n.id)
                         with self._dev_lock:
-                            self._output_state[drv_name] = True
-                            self._hold_nodes[n.id] = (drv_name, mode, params, dict(res))
+                            self._output_state[dev_key] = True
+                            self._hold_nodes[n.id] = (dev_key, mode, params, dict(res))
                             if is_free:
-                                self._free_live_nodes[n.id] = (drv_name, mode, params, dict(res))
-                        self._notify_output(drv_name, True)
+                                self._free_live_nodes[n.id] = (dev_key, mode, params, dict(res))
+                        self._notify_output(dev_key, True)
                     if isinstance(res.get("rows"), list) and res["rows"]:
                         r0 = res["rows"][0]
                         cols = list(r0.keys())
@@ -1717,11 +1745,14 @@ class WorkflowExecutor:
                 if not is_free:
                     for n in batch:
                         if n.kind == "instrument":
-                            drv = str(n.config.get("driver") or "")
-                            if drv:
-                                pause_set.add(drv)
+                            dk, drv, _addr = node_device_key(n)
+                            if dk:
+                                pause_set.add(dk)
                             if drv in GPIB_SHARED_DRIVERS:
-                                pause_set.update(GPIB_SHARED_DRIVERS)
+                                with self._dev_lock:
+                                    for active_k in self._active_devices:
+                                        if _dev_key_driver(active_k) in GPIB_SHARED_DRIVERS:
+                                            pause_set.add(active_k)
                 if pause_set:
                     with self._dev_lock:
                         self._paused_drivers.update(pause_set)

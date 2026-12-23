@@ -1053,6 +1053,134 @@ class TestFlowAndStudio(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_dual_keithley2400_independent_addresses_and_toggles(self):
+        import threading
+        import time
+
+        from lablive.core.flow import FlowNode
+
+        dreg = DriverRegistry().load_all()
+        mreg = ModeRegistry().load_all()
+        store = LabStore(self.home / "lablive.db")
+        limits = LimitsStore(self.home / "limits.json", defaults=dreg.limits_defaults())
+
+        # 1) Two Keithley 2400s at GPIB0::23::INSTR (V=2.0) and GPIB0::24::INSTR (I=0.2 A)
+        g = FlowGraph("dual_2400")
+        g.add_node(
+            FlowNode(
+                id="k23",
+                kind="instrument",
+                title="2400 #23",
+                x=0,
+                y=0,
+                step_order=1,
+                config={
+                    "driver": "keithley2400",
+                    "address": "GPIB0::23::INSTR",
+                    "mode": "dc_bias_hold",
+                    "params": {"voltage_v": 2.0, "ilim_a": 0.01, "settle_s": 0.0},
+                },
+                outputs=["record", "set_V", "meas_V", "meas_I_A", "trip"],
+            )
+        )
+        g.add_node(
+            FlowNode(
+                id="k24",
+                kind="instrument",
+                title="2400 #24",
+                x=0,
+                y=150,
+                step_order=1,
+                config={
+                    "driver": "keithley2400",
+                    "address": "GPIB0::24::INSTR",
+                    "mode": "cc_hold",
+                    "params": {"current_a": 0.2, "compliance_v": 12.0, "settle_s": 0.0},
+                },
+                outputs=["record", "set_I_A", "meas_V", "meas_I_A", "trip"],
+            )
+        )
+        g.add_node(FlowNode(id="sink23", kind="sink", title="S23", x=250, y=0, inputs=["in"]))
+        g.add_node(FlowNode(id="sink24", kind="sink", title="S24", x=250, y=150, inputs=["in"]))
+        g.add_edge("k23", "record", "sink23", "in")
+        g.add_edge("k24", "record", "sink24", "in")
+
+        eng = FlowEngine(g)
+        ex = WorkflowExecutor(g, eng, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda _m: None)
+        evt = threading.Event()
+        err_box: dict = {}
+
+        def _wait_for(pred, timeout=3.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if pred():
+                    return True
+                time.sleep(0.01)
+            return False
+
+        def _run():
+            try:
+                ex.execute(sim=True, abort_event=evt, keep_alive_poll_s=0.02, hybrid_live=True)
+            except BaseException as e:  # noqa: BLE001
+                err_box["err"] = e
+
+        th = threading.Thread(target=_run, daemon=True)
+        th.start()
+        try:
+            self.assertTrue(_wait_for(lambda: any(abs(r.get("meas_V", 0.0) - 2.0) < 0.05 for r in eng.sink_buffers.get("sink23", []))))
+            self.assertTrue(_wait_for(lambda: any(r.get("meas_I_A", 0.0) > 0.19 and r.get("meas_V", 0.0) > 6.5 for r in eng.sink_buffers.get("sink24", []))))
+
+            # Toggle ONLY GPIB0::23 OFF -> GPIB0::24 stays ON!
+            eng.sink_buffers["sink23"].clear()
+            eng.sink_buffers["sink24"].clear()
+            ex.set_device_output("keithley2400@GPIB0::23::INSTR", False)
+            self.assertTrue(_wait_for(lambda: any(r.get("meas_V") == 0.0 for r in eng.sink_buffers.get("sink23", []))))
+            self.assertTrue(_wait_for(lambda: any(r.get("meas_I_A", 0.0) > 0.19 and r.get("meas_V", 0.0) > 6.5 for r in eng.sink_buffers.get("sink24", []))))
+
+            # Toggle GPIB0::23 back ON -> restores 2.0 V
+            eng.sink_buffers["sink23"].clear()
+            ex.set_device_output("keithley2400@GPIB0::23::INSTR", True)
+            self.assertTrue(_wait_for(lambda: any(abs(r.get("meas_V", 0.0) - 2.0) < 0.05 for r in eng.sink_buffers.get("sink23", []))))
+        finally:
+            evt.set()
+            th.join(timeout=5.0)
+        self.assertNotIn("err", err_box)
+
+        # 2) Studio creates two independent toolbar toggle buttons
+        try:
+            from PySide6.QtWidgets import QApplication
+            from lablive.core.studio import StudioWindow
+
+            app = QApplication.instance() or QApplication([])
+            win = StudioWindow(home=str(self.home), sim=True)
+            try:
+                win.load_graph(g)
+                self.assertIn("keithley2400@GPIB0::23::INSTR", win._toolbar_toggles)
+                self.assertIn("keithley2400@GPIB0::24::INSTR", win._toolbar_toggles)
+                self.assertIn("GPIB0::23", win._toolbar_toggles["keithley2400@GPIB0::23::INSTR"].text())
+                self.assertIn("GPIB0::24", win._toolbar_toggles["keithley2400@GPIB0::24::INSTR"].text())
+                app.processEvents()
+            finally:
+                win.close()
+                app.processEvents()
+        except ImportError:
+            pass
+
+        # 3) bench scan --save assigns smu and smu2 without overwriting
+        from unittest.mock import patch
+        from lablive.core.bench import load_bench
+
+        fake_hits = [
+            {"address": "GPIB0::23::INSTR", "transport": "gpib", "driver": "keithley2400", "roles": ["source_meter"], "idn": "2400 #23"},
+            {"address": "GPIB0::24::INSTR", "transport": "gpib", "driver": "keithley2400", "roles": ["source_meter"], "idn": "2400 #24"},
+        ]
+        with patch("lablive.cli.platform.scan_all_buses", return_value=fake_hits):
+            rc = cli_platform.main(["--home", str(self.home), "bench", "scan", "--save"])
+        self.assertEqual(rc, 0)
+        saved = load_bench(self.home / "bench.yaml")["devices"]
+        self.assertEqual(saved["smu"]["address"], "GPIB0::23::INSTR")
+        self.assertEqual(saved["smu2"]["address"], "GPIB0::24::INSTR")
+
 
 if __name__ == "__main__":
     unittest.main()

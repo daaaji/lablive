@@ -1,6 +1,11 @@
 # Changelog
 
 ## 0.9.0b8 — 2026-12-22
+- **동일 드라이버 복수 장비 지원 (예: Keithley 2400 2대 @ `GPIB0::23` / `GPIB0::24`)**:
+  - `lablive/cli/platform.py`: `bench scan --save`에서 같은 역할이 여러 대 감지되면 `smu`, `smu2`, ... 로 모두 저장 (및 `impedance_analyzer` → `lcr` 추가)
+  - `lablive/core/flow.py`: `node_device_key()`(`driver@address` / `driver`) 도입, `FlowGraph.structure_hash()`/`describe_plan()` 및 `WorkflowExecutor`의 바인딩·토글·일시정지·알림을 주소별 `dev_key` 단위로 분리 (같은 종류 2대를 독립 장비로 동시 제어)
+  - `lablive/core/studio.py`: 장비 노드 인스펙터에 `장치 주소` 드롭다운 + `[스캔]` 버튼 추가, 노드 카드/상단 토글에 축약 주소(`[GPIB0::23]`, `[GPIB0::24]`) 표시 및 주소별 독립 출력 토글 버튼 생성
+  - `tests/test_studio_and_lcr.py`: `test_dual_keithley2400_independent_addresses_and_toggles` 추가 (총 33개 테스트 통과)
 - **Studio 플롯 독립 갱신 및 누적 데이터 보존**:
   - `lablive/core/studio.py`: `PlotDisplayWidget`이 수신 원본 레코드(`_records`)를 보관하고 `apply_config()` 시 새 축/스케일로 즉시 재투영하도록 개선; `_rebuild_plot_widgets()`가 동일 `node.id`+`mode` 위젯을 재사용(모드 변경 시에도 레코드 승계)해 `플롯 적용`·노드 편집 시 다른 플롯 데이터가 초기화되지 않도록 수정 (`load_graph()`에서는 `_clear_all_plot_widgets()`로 초기화)
   - `tests/test_studio_and_lcr.py`: `test_studio_plot_apply_independent_and_preserves_history` 추가 (총 32개 테스트 통과)

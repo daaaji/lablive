@@ -58,7 +58,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__, config
-from .bench import scan_all_buses
+from .bench import load_bench, scan_all_buses
 from .bus import BusManager
 from .driver import DriverRegistry
 from .flow import (
@@ -70,6 +70,7 @@ from .flow import (
     OUTPUT_CAPABLE_DRIVERS,
     PresetLibrary,
     WorkflowExecutor,
+    node_device_key,
 )
 from .modes import DRIVER_LABELS, ModeRegistry, save_custom_yaml_mode
 from .recipe import RecipeRegistry
@@ -668,6 +669,7 @@ class StudioWindow(QMainWindow):
         self._toolbar_toggles: dict[str, QPushButton] = {}
         self._insp_toggle_btn: QPushButton | None = None
         self._insp_toggle_drv: str | None = None
+        self._scanned_addresses: dict[str, list[str]] = {}
         self._skip_plan_hash: str | None = None
         self._running = False
         self._moving_group = False
@@ -950,17 +952,46 @@ class StudioWindow(QMainWindow):
             QMessageBox.warning(self, "커스텀 모드 오류", str(e))
 
     # ---- 그래프/UI 동기화 ----
+    def _short_addr(self, addr: str) -> str:
+        s = (addr or "").strip()
+        if s.upper().endswith("::INSTR"):
+            return s[:-7]
+        return s
+
+    def _addresses_for_driver(self, drv: str) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        bench = load_bench(self.bench_path)
+        for entry in (bench.get("devices") or {}).values():
+            if isinstance(entry, dict) and entry.get("driver") == drv and entry.get("address"):
+                a = str(entry["address"])
+                if a not in seen:
+                    seen.add(a)
+                    out.append(a)
+        for a in self._scanned_addresses.get(drv, []):
+            if a not in seen:
+                seen.add(a)
+                out.append(a)
+        return out
+
+    def _device_toggle_label(self, dev_key: str, is_on: bool) -> str:
+        if "@" in dev_key:
+            drv, addr = dev_key.split("@", 1)
+            return f"{DRIVER_LABELS.get(drv, drv)} ({self._short_addr(addr)}) 출력: {'ON' if is_on else 'OFF'}"
+        return f"{DRIVER_LABELS.get(dev_key, dev_key)} 출력: {'ON' if is_on else 'OFF'}"
+
     def _node_inline_lines(self, node: FlowNode) -> tuple[str, str]:
         if node.kind in ("instrument", "control"):
-            drv = str(node.config.get("driver") or "control")
+            _dk, drv, addr = node_device_key(node)
             mname = str(node.config.get("mode") or "")
+            addr_tag = f" [{self._short_addr(addr)}]" if addr else ""
             try:
                 mode = self.mode_reg.get(drv, mname)
                 params = mode.resolve_params(node.config.get("params"))
                 hold_tag = " [HOLD]" if mode.hold else ""
-                return f"모드: {mode.label}{hold_tag}", mode.summary_text(params)
+                return f"모드: {mode.label}{hold_tag}{addr_tag}", mode.summary_text(params)
             except KeyError:
-                return f"모드: {mname}", ""
+                return f"모드: {mname}{addr_tag}", ""
         if node.kind == "source":
             return f"레시피: {node.config.get('recipe', '')}", ""
         return "", ""
@@ -1016,31 +1047,31 @@ class StudioWindow(QMainWindow):
         seen: list[str] = []
         for n in self.graph.nodes.values():
             if n.kind == "instrument":
-                drv = str(n.config.get("driver") or "")
-                if drv in OUTPUT_CAPABLE_DRIVERS and drv not in seen:
-                    seen.append(drv)
-        for drv in seen:
-            is_on = bool(self._driver_output_state.get(drv, False))
-            btn = QPushButton(f"{DRIVER_LABELS.get(drv, drv)} 출력: {'ON' if is_on else 'OFF'}")
+                dev_key, drv, _addr = node_device_key(n)
+                if drv in OUTPUT_CAPABLE_DRIVERS and dev_key not in seen:
+                    seen.append(dev_key)
+        for dev_key in seen:
+            is_on = bool(self._driver_output_state.get(dev_key, False))
+            btn = QPushButton(self._device_toggle_label(dev_key, is_on))
             btn.setCheckable(True)
             btn.setChecked(is_on)
             btn.setEnabled(self._running)
             btn.setStyleSheet(self._toggle_btn_style(is_on))
-            btn.toggled.connect(lambda checked, d=drv: self.toggle_driver_output(d, checked))
+            btn.toggled.connect(lambda checked, dk=dev_key: self.toggle_driver_output(dk, checked))
             self._toggle_lay.addWidget(btn)
-            self._toolbar_toggles[drv] = btn
+            self._toolbar_toggles[dev_key] = btn
 
-    def _sync_toggle_ui(self, driver_name: str, is_on: bool) -> None:
-        lbl = f"{DRIVER_LABELS.get(driver_name, driver_name)} 출력: {'ON' if is_on else 'OFF'}"
+    def _sync_toggle_ui(self, dev_key: str, is_on: bool) -> None:
+        lbl = self._device_toggle_label(dev_key, is_on)
         style = self._toggle_btn_style(is_on)
-        tb_btn = self._toolbar_toggles.get(driver_name)
+        tb_btn = self._toolbar_toggles.get(dev_key)
         if tb_btn is not None:
             tb_btn.blockSignals(True)
             tb_btn.setChecked(is_on)
             tb_btn.setText(lbl)
             tb_btn.setStyleSheet(style)
             tb_btn.blockSignals(False)
-        if self._insp_toggle_btn is not None and self._insp_toggle_drv == driver_name:
+        if self._insp_toggle_btn is not None and self._insp_toggle_drv == dev_key:
             self._insp_toggle_btn.blockSignals(True)
             self._insp_toggle_btn.setChecked(is_on)
             self._insp_toggle_btn.setText(f"출력: {'ON' if is_on else 'OFF'}")
@@ -1276,6 +1307,42 @@ class StudioWindow(QMainWindow):
                 grp_cb.setCurrentIndex(g_idx)
             fl.addRow("소속 그룹:", grp_cb)
 
+            addr_cb: QComboBox | None = None
+            if node.kind == "instrument":
+                addr_row = QHBoxLayout()
+                addr_cb = QComboBox()
+                addr_cb.setEditable(True)
+                cur_addr = str(node.config.get("address") or "").strip()
+
+                def _fill_addrs(_cur: str = cur_addr, _drv: str = drv, _cb: QComboBox = addr_cb) -> None:
+                    _cb.clear()
+                    _cb.addItem("(자동)", "")
+                    cands = self._addresses_for_driver(_drv)
+                    for a in cands:
+                        _cb.addItem(a, a)
+                    if _cur and _cur not in cands:
+                        _cb.addItem(_cur, _cur)
+                    _cb.setCurrentText(_cur if _cur else "(자동)")
+
+                _fill_addrs()
+                b_scan = QPushButton("스캔")
+
+                def _do_scan(_drv: str = drv, _cb: QComboBox = addr_cb) -> None:
+                    hits = scan_all_buses(self.drv_reg, sim=self.sim)
+                    self._scanned_addresses.clear()
+                    for h in hits:
+                        hd = h.get("driver")
+                        ha = h.get("address")
+                        if hd and ha:
+                            self._scanned_addresses.setdefault(str(hd), []).append(str(ha))
+                    sel = "" if _cb.currentText().strip() == "(자동)" else _cb.currentText().strip()
+                    _fill_addrs(sel, _drv, _cb)
+
+                b_scan.clicked.connect(_do_scan)
+                addr_row.addWidget(addr_cb, stretch=1)
+                addr_row.addWidget(b_scan)
+                fl.addRow("장치 주소:", addr_row)
+
             # 구조화된 파라미터 폼 (기본 / 고급 설정 접기·펼치기)
             param_widgets: dict[str, Any] = {}
             cur_mode = self.mode_reg.get(drv, mcb.currentData() or cur_mode_name)
@@ -1328,6 +1395,12 @@ class StudioWindow(QMainWindow):
                 node.step_order = int(step_sp.value())
                 gid = grp_cb.currentData()
                 node.group_id = gid or None
+                if addr_cb is not None:
+                    raw_addr = addr_cb.currentText().strip()
+                    if raw_addr in ("", "(자동)"):
+                        node.config.pop("address", None)
+                    else:
+                        node.config["address"] = raw_addr
                 new_mname = str(mcb.currentData())
                 new_mode = self.mode_reg.get(drv, new_mname)
                 if new_mname != node.config.get("mode"):
@@ -1361,15 +1434,16 @@ class StudioWindow(QMainWindow):
             fl.addRow(b_apply)
 
             if node.kind == "instrument" and drv in OUTPUT_CAPABLE_DRIVERS:
-                is_on = bool(self._driver_output_state.get(drv, False))
+                dev_key = node_device_key(node)[0]
+                is_on = bool(self._driver_output_state.get(dev_key, False))
                 tbtn = QPushButton(f"출력: {'ON' if is_on else 'OFF'}")
                 tbtn.setCheckable(True)
                 tbtn.setChecked(is_on)
                 tbtn.setEnabled(self._running)
                 tbtn.setStyleSheet(self._toggle_btn_style(is_on))
-                tbtn.toggled.connect(lambda checked, d=drv: self.toggle_driver_output(d, checked))
+                tbtn.toggled.connect(lambda checked, dk=dev_key: self.toggle_driver_output(dk, checked))
                 self._insp_toggle_btn = tbtn
-                self._insp_toggle_drv = drv
+                self._insp_toggle_drv = dev_key
                 fl.addRow("출력 토글:", tbtn)
 
         elif node.kind == "math":
