@@ -1,0 +1,58 @@
+# 범용 계측 플랫폼 (`lablive` CLI & GUI)
+
+기존 `led-*` 명령을 그대로 유지하면서, 장비 계층(`YAML` 명령 스펙 + Python 안전 훅)과 측정 레시피 계층을 분리한 범용 플랫폼입니다.
+
+논의 사항, 설계 방향성, 시행착오, 단계별 진행도는 [DEVELOPMENT_LOG.md](../DEVELOPMENT_LOG.md)에서 확인할 수 있습니다.
+
+## 1단계 (MVP 코어)
+- **물리 버스 스케줄러 (`lablive/core/bus.py`)**: `GPIB0` 공유 버스는 단일 워커가 직렬화하고, `COMx`/`USB0::...`는 병렬 실행합니다. 우선순위(`EMERGENCY > CONTROL > BULK > POLL`)로 비상 OFF가 대기 중인 폴링보다 먼저 처리됩니다. 이미 진행 중인 I/O는 완료 또는 타임아웃까지 기다릴 수 있습니다.
+- **확장 폴더 (재빌드 불필요)**: `<home>/drivers/` (`*.yaml` + 선택적 `*.py` 훅), `<home>/recipes/` (`*.py`)에 파일을 넣으면 자동으로 인식합니다.
+- **2단계 안전 & 관리자 PIN 잠금 (`limits.json`)**: 경고 기준 초과는 숙지 확인 후 실행(감사 기록 저장), 절대 상한은 차단됩니다. 상한 수정은 관리자 PIN 설정 후 변경자·사유와 함께 기록됩니다.
+- **통합 저장 & 다중 시트 내보내기 (`lablive.db`)**: 회차·시계열·압축 파형·감사 로그를 SQLite에 저장하고 체크한 항목만 `.xlsx` 다중 시트 / CSV 폴더 / CSV ZIP으로 내보낼 수 있습니다.
+
+## 2단계 (워크플로우 루프 · 벤치 레시피 · GUI 런처)
+- **계층형 회차 & 조건문 루프 (`store.py`, `recipe.py`)**: 기존 `runs` 테이블을 자동 마이그레이션(`parent_run_id`, `step_index`, `conditions_json`)하며, `ctx.wait()`, `ctx.wait_until()`, `ctx.prompt_user()`, `ctx.call_recipe()`, `abort_event` 기반 즉시 중단을 지원합니다.
+- **커스텀 SDK 전송 훅 (`driver.py`)**: 드라이버 YAML에 `transports: [sdk]`(또는 `custom`)와 훅 클래스의 `create_transport(...)`를 구현하면 VersaSTAT 3 등 벤더 SDK/DLL 기반 장비도 동일 인터페이스로 연결할 수 있습니다.
+- **내보내기 개선 (`export.py`)**: `latest` / `-1` 단축 회차 참조, 부모 회차 내보내기 시 자식 회차 자동 포함(`--no-children`으로 해제), Excel 31자 제한을 고려한 조건 태그 시트명(`dark_300K_iv` 등)을 지원합니다.
+- **벤치 이식 레시피 & 루프 템플릿 (`lablive/recipes/`)**: `ito_link`, `pulse_scope`, `precise_timing`, `loop_example` 추가 (기존 `extras/bench/*` 원본 유지).
+- **플랫폼 GUI 런처 (`lablive gui [--sim]`)**: 벤치 / 레시피 실행(파라미터 폼 자동 생성, 2단계 안전 배너·확인 체크, 실행/중단, 실시간 로그) / 데이터 탐색(부모→자식 회차 체크박스 트리, 미리보기, 선택 내보내기) / 상한·감사 로그(관리자 PIN·수정 모달) 4개 탭 + 상단 비상 OFF(`ESTOP`) 버튼.
+- **실장비 반영**: GPIB NPLC 0.1 실측(59.4 Hz) 결과를 반영해 `led-gui`의 `k_rate` 입력 상한을 `20` → `60 Hz`로 상향했습니다.
+
+## 3단계 프로토타입 (Hioki 3532-50 · 노드형 실시간 감시 `lablive studio`)
+- **Hioki 3532-50 LCR HiTESTER 드라이버 & 레시피 (`drivers/hioki3532.*`, `recipes/lcr_check.py`, `recipes/cf_sweep.py`)**: 첨부된 **9518-01 GP-IB 매뉴얼** 기준 구현 (`MR0`/`MR1` 비트맵, `*WAI` 동기화, `*TRG;:MEAS?` vs `:MEAS?`, 오버플로우→`NaN`, `*ESR?` 오류 확인, 1 MHz 초과 시 최대 1.0 V / 20 mA 제한). `cf_sweep`은 선형 `step_hz`, 구간별 `freq_segments`(예: `50->100:10, 100->1000:100, 1e3->1e5:5e3`), AC 신호 모드 `level_mode`(`V`/`CV`/`CC`, `level_i`), 선택적 고정 DC 바이어스(`dc_bias_v`, `dc_ilim_a`, `dc_settle_s` — 9268+2400용, 완료 시 자동 `safe_off()`)를 지원합니다.
+- **실시간 스트림 & 동적 출력 포트 (`core/driver.py`, `core/recipe.py`)**: `DriverSpec.outputs`, `Recipe.output_ports`, `ctx.emit(topic, row_or_frame)` 추가 (`smu_iv`, `tdr`, `lcr_check`, `cf_sweep` 연동).
+- **데이터플로우 노드 엔진 (`core/flow.py`, `core/modes.py`)**:
+  - **장비 중심 노드 & 동작 모드**: 노드 = 장비(`Keithley 2400`, `Hioki 3532-50`, `Newport 1936-R`, `Agilent 81110A`, `DSO6104A`, `제어/대기`), 각 장비별 모드 드롭다운(`DC Bias (Hold)`, `Voltage Segment Sweep`, `I-V Sweep`, `C-f Sweep`, `Spot Measure` 등) + `<home>/modes/*.yaml` · `*.py` 커스텀 모드 추가.
+  - **하이브리드 실행 & 중첩 조건문 그룹**: 그룹 밖 자유 상시 노드(`Hold` 모드)는 중단 전까지 백그라운드에서 계속 실행·폴링되고, 그룹 안 노드는 중첩 가능한 `repeat` / `while`(안전 수식 + `max_iters`) / `for`(파라미터 스윕) 시퀀스로 동작합니다. 동일 장비 또는 공유 `GPIB0` 버스 스윕 중에는 충돌 방지를 위해 해당 자유 폴링이 자동 일시정지되며, 기준 `elapsed_s` + 노드별 `joined_at_s`/`node_elapsed_s` + `step_elapsed_s`가 자동 기록됩니다.
+  - **실행 계획 미리보기**: `▶ 실행` 시 계층 순서·충돌 경고를 보여주고 순서를 즉시 조정할 수 있으며, "노드 구성 변경 전까지 다시 보지 않기" 체크박스를 제공합니다.
+  - **실시간 파라미터 & 출력 토글**: 실행 중 라이브 노드의 파라미터(`V`, `I`, 파장, 주파수 등)를 `SafetyGate` 재검증 후 즉시 반영하고, 상단/인스펙터 토글 스위치로 출력을 ON/OFF할 수 있습니다.
+  - **자유 그룹 & 실행 순서**: 그룹 박스 간 `order`·`repeat`·`settle_s`·`muted`, 그룹 내 `step_order`(같은 번호 병렬). `Hold` 모드는 다음 단계 동안 출력 유지 후 전체 종료/오류/중단/ESTOP 시 일괄 `safe_off()`.
+  - **프리셋 라이브러리**: 내장 4종(`3532-50 C-f Sweep`, `2400 DC Bias (9268) + 3532-50 C-f`, `2400 Voltage Segment Sweep`, `SMU I-V + 전력 연산`) + `<home>/presets/*.json` 사용자 저장/불러오기.
+- **PySide6 + pyqtgraph 워크벤치 (`lablive studio [--sim]`)**: 선택 의존성(`pip install PySide6-Essentials pyqtgraph`). 흰 배경·검정 테두리 노드 카드 안에 모드/핵심 설정/실시간 상태 표시, 왼쪽 **접이식 라이브러리 패널**(`[프리셋]` / `[모드·노드]` 탭 + 속성 인스펙터), 30 ms 쓰로틀링 실시간 플롯, Origin용 CSV/XLSX 내보내기, 상단 `ESTOP`.
+
+```powershell
+lablive studio --sim                                # PySide6/pyqtgraph 노드형 실시간 감시 스튜디오
+lablive run lcr_check --sim                         # Hioki 3532-50 읽기 전용 연결·상태 점검
+lablive run cf_sweep --sim -P points=25             # Hioki 3532-50 C-f 스윕 (42 Hz ~ 5 MHz)
+lablive run cf_sweep --sim -P f_start=100 -P f_stop=500 -P step_hz=100 -P level_mode=CV -P level_v=0.5 -P dc_bias_v=2.0  # step·CV·고정 DC 바이어스
+lablive gui --sim                                   # 범용 플랫폼 GUI 런처 실행
+lablive bench scan --sim --save                     # 전체 버스(GPIB/USB/RS-232) 스캔 및 bench.yaml 저장
+lablive drivers                                     # 로드된 드라이버 목록 (내장 + 사용자)
+lablive recipes                                     # 로드된 레시피 목록 (내장 + 사용자)
+lablive run bus_check --sim                         # 읽기 전용 버스 점검
+lablive run tdr --sim -P cable=nA1 -P reps=1        # TDR 측정 (81110A + DSO6104A)
+lablive run smu_iv --sim -P points=5 -P i_stop=0.02 # 2400 I-V (검출기 연결 시 I-V-L)
+lablive run ito_link --sim -P mode=cal              # ITO 2단자 보정 (ito_cal.json)
+lablive run ito_link --sim -P mode=meas             # ITO 2단자 지연·저항 측정
+lablive run pulse_scope --sim                       # 81110A 펄스 사양 검증 (DSO6104A 스칼라 측정)
+lablive run precise_timing --sim                    # 81110A 주기·폭 정밀 검증 (RAW 파형)
+lablive run loop_example --sim -P cycles=2          # 조건문 루프·하위 레시피 조합 템플릿
+lablive limits show                                 # 경고/절대 상한 확인
+lablive limits init-pin                             # 관리자 PIN 최초 설정/변경
+lablive limits set keithley2400 current_A --warn 0.15 --hard 0.5 --operator kim --reason "DUT 정격"
+lablive limits log                                  # 상한 변경·경고 확인 감사 로그
+lablive runs list                                   # SQLite 회차 목록
+lablive runs show latest                            # 최신 회차 상세 및 하위 단계 조회
+lablive export latest -o out.xlsx --format xlsx     # 최신 회차(자식 포함) 다중 시트 내보내기
+lablive estop --sim                                 # 전체 출력 장비 비상 OFF
+```
