@@ -1,6 +1,6 @@
 # lablive 0.9.0b8 (beta)
 
-[개발 체크리스트](IMPROVEMENTS.md) · [개발 기록](DEVELOPMENT_LOG.md)
+[개발 체크리스트](IMPROVEMENTS.md) · [개발 기록](DEVELOPMENT_LOG.md) · [MIT License](LICENSE)
 
 Keithley 2400(정전류 LED 구동, **RS-232 / GPIB 지원**) + Newport 1936-R(광전류)로 LED를 켜고, 광출력이 안정 범위에 들어왔는지 실시간으로 판정한다.
 LED마다 프로파일(전류 상한, 전압 상한, 경고 전압, 전류별 기준 열 모델, 측정 회차)을 두고 회차 간 변화를 비교한다.
