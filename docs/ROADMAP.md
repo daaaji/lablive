@@ -1,6 +1,6 @@
 # 복합 실험과 확장 후보
 
-[개발 기록](../DEVELOPMENT_LOG.md) · [개발 체크리스트](../IMPROVEMENTS.md)
+[개발 기록](archive/DEVELOPMENT_LOG.md) · [개발 체크리스트](../IMPROVEMENTS.md)
 
 ## P2 · 복합 실험 검증
 

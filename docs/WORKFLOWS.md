@@ -1,6 +1,6 @@
 # P1 측정 워크플로우
 
-[개발 기록](../DEVELOPMENT_LOG.md) · [개발 체크리스트](../IMPROVEMENTS.md)
+[개발 기록](archive/DEVELOPMENT_LOG.md) · [개발 체크리스트](../IMPROVEMENTS.md)
 
 ## 그룹 라이브러리와 인스턴스
 

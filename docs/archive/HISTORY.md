@@ -1,6 +1,6 @@
 # 단계별 구현 및 검증 이력
 
-[개발 기록](../DEVELOPMENT_LOG.md) · [개발 체크리스트](../IMPROVEMENTS.md)
+[개발 기록](DEVELOPMENT_LOG.md) · [개발 체크리스트](../../IMPROVEMENTS.md)
 
 > 2026-12-22 개발 기록에서 분리한 내용입니다. 현재 작업 상태는 개발 체크리스트에서 확인하세요.
 

@@ -2,7 +2,7 @@
 
 기존 `led-*` 명령을 그대로 유지하면서, 장비 계층(`YAML` 명령 스펙 + Python 안전 훅)과 측정 레시피 계층을 분리한 범용 플랫폼입니다.
 
-논의 사항, 설계 방향성, 시행착오, 단계별 진행도는 [DEVELOPMENT_LOG.md](../DEVELOPMENT_LOG.md)에서 확인할 수 있습니다.
+논의 사항, 설계 방향성, 시행착오, 단계별 진행도는 [DEVELOPMENT_LOG.md](archive/DEVELOPMENT_LOG.md)에서 확인할 수 있습니다.
 
 ## 1단계 (MVP 코어)
 - **물리 버스 스케줄러 (`lablive/core/bus.py`)**: `GPIB0` 공유 버스는 단일 워커가 직렬화하고, `COMx`/`USB0::...`는 병렬 실행합니다. 우선순위(`EMERGENCY > CONTROL > BULK > POLL`)로 비상 OFF가 대기 중인 폴링보다 먼저 처리됩니다. 이미 진행 중인 I/O는 완료 또는 타임아웃까지 기다릴 수 있습니다.

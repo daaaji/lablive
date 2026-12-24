@@ -1,13 +1,13 @@
 # lablive 0.9.0b8 (beta)
 
-[개발 체크리스트](IMPROVEMENTS.md) · [개발 기록](DEVELOPMENT_LOG.md) · [MIT License](LICENSE)
+[개발 체크리스트](IMPROVEMENTS.md) · [현재 개발 인계](docs/HANDOFF.md) · [개발 기록](docs/archive/DEVELOPMENT_LOG.md) · [MIT License](LICENSE)
 
 lablive는 여러 제조사의 계측기를 하나의 측정 순서로 묶고, 측정 결과를 회차별로 저장하는 Python 프로그램입니다. CLI에서 레시피를 실행하거나 Studio에서 노드를 연결해 측정값을 실시간으로 볼 수 있습니다.
 
 | 하려는 작업 | 문서 |
 | --- | --- |
 | 장비 연결, 레시피 실행, Studio, 데이터 내보내기 | [범용 계측 플랫폼](docs/PLATFORM.md) |
-| Keithley 2400과 Newport 1936-R로 LED 구동, 안정화 판정, 펄스 측정 | [LED 사용 설명서](docs/LED.md) |
+| Keithley 2400과 Newport 1936-R로 LED 구동, 안정화 판정, 펄스 측정 | [LED 사용 설명서](docs/archive/LED.md) |
 | 기능 변경, 테스트, 배포 준비 | [작업별 개발 안내](AGENTS.md) |
 
 ## 장비 없이 Studio 실행
