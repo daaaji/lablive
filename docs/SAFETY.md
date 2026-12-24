@@ -25,7 +25,35 @@
 - [x] Studio에서 실행 종료 후 툴바와 검사창을 다시 만들어도 미확인 표시를 유지한다. `test_studio_rebuild_preserves_unverified_output`
 - [x] 종료 후 도착한 ESTOP이 같은 러너의 다음 실행을 중단하지 않는다. `test_rerun_succeeds_after_estop_cleanup`
 
-실장비의 출력 차단 시간과 실제 장비 주소 매핑은 현장에서 별도로 확인한다.
+## 현장 실장비 검증 (2026-12-24)
+
+일련번호 원문과 로컬 경로는 제외하고 결과만 기록한다. 모든 실행에서 잔여 워커 없음(`remaining_workers: []`)을 확인했다.
+
+### 읽기 전용 확인 (`lablive verify --live`)
+
+- [x] `smu` (Keithley 2400 #1, `GPIB0::23`, `physical_id` 지정): `PASS OFF`
+- [x] `smu2` (Keithley 2400 #2, `GPIB0::24`): `PASS OFF`
+- [x] `pulser` (HP/Agilent 81110A, `GPIB0::10`): `PASS OFF/OFF`
+- [x] `scope` (Agilent DSO6104A, USB): `PASS N/A` (`--off` 비지원)
+- [x] `detector` (Newport 1936-R, `COM7`, `physical_id` 지정): 전원 투입 직후 `ECHO 1` 에코 결함 발견 → 커밋 `c614af1`에서 `Driver.idn()` 자동 복구 및 회귀 테스트(`test_newport1936_idn_recovers_from_echo_on`) 반영 후 `PASS N/A` (`--off` 비지원)
+- [x] `lcr` (Hioki 3532-50, `GPIB0::1`, `physical_id` 지정): `physical_id` 미지정 시 `MappingError` 차단 확인, 지정 후 `UNVERIFIED UNKNOWN` 정상 기준선 확인 (`--off` 비지원 — 출력 차단 릴레이 및 조회 명령 없음)
+
+### 출력 OFF 시험 (`lablive verify --live --device <alias> --off`)
+
+본체 AC 전원은 ON으로 유지한 상태에서 출력 ON → OFF 전환을 한 대씩 확인했다.
+
+- [x] `smu`: `ON -> OFF`, `PASS OFF`, `off_query_ms = 7.30 ms` (`:OUTP OFF` 1.46 ms, `:OUTP?` 5.82 ms), 전면 패널 출력 OFF 확인
+- [x] `pulser`: `ON/OFF -> OFF/OFF`, `PASS OFF/OFF`, `off_query_ms = 136.86 ms` (`:OUTP1 OFF` 1.45 ms, `:OUTP2 OFF` 1.47 ms, `:OUTP1?` 126.94 ms, `:OUTP2?` 6.97 ms)
+
+### 안전한 연결 실패 기준선
+
+- [x] 빈 GPIB 주소(`lcr_empty`, `GPIB0::29`): `FAIL UNKNOWN VisaIOError: VI_ERROR_NLISTENERS (-1073807265)`, `remaining_workers: []`
+- [x] 장비 전원 OFF 상태(`smu`/`smu2`/`pulser`): `open` 약 5.37 s 후 `FAIL UNKNOWN VisaIOError: VI_ERROR_NLISTENERS (-1073807265)`, `remaining_workers: []`
+
+### 미검증 잔여 범위
+
+- `off_query_ms`는 소프트웨어 명령·재조회 시간이며 실제 전기적 출력 차단 시간이 아니다. 오실로스코프 등 독립 계측은 미검증이다.
+- `smu2 --off`, 워크플로우 실행 중 실장비 ESTOP, 현장 재시작 절차는 미검증이다.
 
 ## 실패한 회차 처리
 

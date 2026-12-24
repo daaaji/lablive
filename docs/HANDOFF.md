@@ -1,6 +1,6 @@
 # Antigravity 개발 인계
 
-2026-12-24 · 기준 커밋 `b840b65` · **P0 모의 장비 구현·회귀 검증 완료(`90/90` 통과). 다음 작업은 연구실 현장 검증(`lablive verify --live`)과 P0 잔여 항목(`ntfy` 전송기) 또는 독립적인 P1 첫 항목이다.**
+2026-12-24 · 기준 커밋 `c614af1` · **P0 모의 회귀 검증(`91/91` 통과) 및 1차 현장 실장비 검증(읽기 전용 6대, `smu`/`pulser` ON→OFF, `lcr` 정상 기준선, `VI_ERROR_NLISTENERS` 안전 실패, Newport 1936-R `ECHO 1` 수정) 완료. 다음 작업은 현장 잔여 검증(`smu2 --off`·워크플로우 ESTOP·전기적 차단 계측) 또는 `ntfy` 로컬 전송기 / 독립적인 P1 첫 항목이다.**
 
 집에서는 모의 장비로 P0부터 P2까지 개발한다. 실장비 검색·연결·출력 명령은 실행하지 않는다. 첫 연구실 방문에서 P0부터 검증하고 결과를 집에서 재현할 테스트에 반영한다. 방문 전에도 독립적인 P1·P2 작업은 진행할 수 있다.
 
@@ -12,16 +12,16 @@
 | `ee726a8` | 물리 장비 식별(`*IDN?` 지문·수동 `physical_id`), 중복 주소·일련번호·수동 ID 차단, 동일 스텝 충돌 노드 표시 및 `independent_channels` 제어 | `tests/test_identity.py` |
 | `642a0d1` | `run_samples` 트랜잭션 기반 부분 데이터 보존, `SeriesBuffer`, 실패 그룹 경로·종료 결과 기록, `guard_cleanup` 예외 격리 및 `BEGIN IMMEDIATE` 쓰기 일관성 | `tests/test_partial_runs.py` |
 | `b840b65` | 대상 지정 진단 CLI `lablive verify` (`report.json`/`summary.csv`, 잔여 워커 보고), 커밋 후 격리 호출 `LabStore(on_failure=...)` 확장 지점 | `tests/test_verify.py` |
+| `c614af1` | Newport 1936-R 전원 투입 직후 `ECHO 1` 응답 시 `Driver.idn()`에서 `echo_off()` 후 재조회하도록 자동 복구 | `test_newport1936_idn_recovers_from_echo_on` |
 
-전체 모의 회귀 검증: `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` — 90건 수집 / 90 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`21.620s`). 실장비 검증은 대기 상태다. 세부 근거는 [안전 검증](SAFETY.md)에 있다.
+전체 모의 회귀 검증: `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` — 91건 수집 / 91 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`27.146s`). 1차 현장 실장비 검증 결과와 잔여 미검증 범위는 [안전 검증](SAFETY.md)에 있다.
 
 ## 다음 세션에서 할 일
 
 1. 저장소 루트에서 `git status --short --branch`와 `git log -1 --oneline`으로 로컬 변경과 기준 버전을 확인한다.
-2. **연구실 현장 검증 (대기)**:
-   - `lablive bench show`로 별칭·주소·실물 ID를 확인한 뒤, `lablive verify --live --device <alias>`로 읽기 전용 식별·출력 상태를 확인한다.
-   - 담당자가 허용한 장비 한 대씩 `lablive verify --live --device <alias> --off`로 OFF 명령·재조회 및 전면 패널 상태를 확인한다.
-   - Hioki 3532-50 정상 기준선과 안전한 연결 실패(전원 OFF·빈 주소) 로그, `report.json`/`summary.csv`를 확보한다(공유 전 일련번호·로컬 경로 마스킹).
+2. **연구실 현장 검증 (1차 완료, 잔여 대기)**:
+   - 1차 완료: 6대 읽기 전용 확인, `smu`/`pulser` ON→OFF 전환 확인, Hioki 3532-50 `UNVERIFIED UNKNOWN` 정상 기준선, 빈 주소·전원 OFF `VI_ERROR_NLISTENERS` 안전 실패, Newport 1936-R `ECHO 1` 수정(`c614af1`). 세부 기록은 [안전 검증](SAFETY.md).
+   - 잔여 대기: `smu2 --off` 확인, 워크플로우 실행 중 실장비 ESTOP, 전기적 출력 차단 지연 독립 계측(오실로스코프), 현장 재시작 절차 확인.
 3. **집에서 이어갈 구현**:
    - P0 잔여: `LabStore(on_failure=...)`와 연결되는 `ntfy` 로컬 설정·비동기 전송기 및 전송 실패 격리 테스트([SAFETY.md](SAFETY.md)).
    - 또는 독립적인 **P1 첫 항목**: 포트와 실행 계약, 그룹 라이브러리·인스턴스, 오프라인 검사([WORKFLOWS.md](WORKFLOWS.md)).
