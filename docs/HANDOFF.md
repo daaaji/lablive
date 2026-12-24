@@ -1,29 +1,40 @@
 # Antigravity 개발 인계
 
-2026-12-23 · 코드 검토 기준 `69276e1` · **다음 작업은 P0 첫 항목인 ESTOP 회귀 테스트와 수정**이다. 인계 시점에 P0 구현과 모의·현장 시험은 미착수 상태다.
+2026-12-24 · 기준 커밋 `b840b65` · **P0 모의 장비 구현·회귀 검증 완료(`90/90` 통과). 다음 작업은 연구실 현장 검증(`lablive verify --live`)과 P0 잔여 항목(`ntfy` 전송기) 또는 독립적인 P1 첫 항목이다.**
 
 집에서는 모의 장비로 P0부터 P2까지 개발한다. 실장비 검색·연결·출력 명령은 실행하지 않는다. 첫 연구실 방문에서 P0부터 검증하고 결과를 집에서 재현할 테스트에 반영한다. 방문 전에도 독립적인 P1·P2 작업은 진행할 수 있다.
 
-## 첫 세션에서 할 일
+## 완료된 P0 모의 구현·검증
 
-1. 저장소 루트에서 `git status --short --branch`와 `git log -1 --oneline`으로 로컬 변경과 기준 버전을 확인한다. 기존 작업을 보존하고 [P0 완료 조건](SAFETY.md)을 읽는다.
-2. `lablive/core/bus.py`의 `BusWorker.submit`, `_loop`, `emergency_cancel`과 실제 중단 호출부를 추적한다. 현재 취소 세대 검사는 POLL에만 적용된다. EMERGENCY 우선순위만으로 이미 큐에 들어간 CONTROL·BULK의 후속 실행을 막을 수 있는지 확인한다.
-3. **수정 전에 실패를 재현한다.** 가짜 I/O를 `threading.Event`로 붙잡고 별도 제출 스레드에서 CONTROL(출력 재인가 모사), BULK, POLL을 대기시킨다. 큐 진입을 확인한 뒤 ESTOP을 요청한다. 고정 sleep으로 순서를 추정하지 않는다. 대기와 join에 상한을 두고 실패해도 테스트 자원을 정리한다.
-4. 진행 중인 I/O가 정상 반환하는 경우와 전송 계층에서 타임아웃되는 경우를 각각 시험한다. 호출자의 `submit(timeout=...)` 만료만으로 실행 중인 I/O가 끝났다고 판단하지 않는다.
-5. 정지 대상에서 진행 중인 I/O 다음에 안전 종료가 시작되고, 대기 중이던 일반 명령은 이후에도 실행되지 않아야 한다. 정지 중 새 일반 명령도 차단하고 안전 종료 및 상태 확인 경로는 유지한다. 모든 제출자가 종료되는지 확인한다. 장비별 취소와 전체 중단의 범위를 구분하고 같은 버스의 다른 장비에 대한 회귀 테스트를 둔다.
-6. 기존 호출부와 호환되는 최소 수정 후 같은 테스트를 반복한다. 정지 요청·I/O 종료·OFF 시작·상태 확인 시각을 단조 시계로 기록한다. 모의 지연은 실측치와 구분한다. 첫 변경은 여기서 끊고 종료 경합은 별도 변경으로 진행한다.
+| 커밋 | 내용 | 주요 테스트 |
+| --- | --- | --- |
+| `36acee2` | ESTOP 취소·래치, 활성 워크플로우/레시피·공유 버스 직렬 종료, `close()`/`submit()` 대기자 정리, `verified_off`/`unverified`/`failed`/`passive` 상태 구분 및 Studio 미확인 유지 | `tests/test_bus_estop.py`, `test_studio_rebuild_preserves_unverified_output` |
+| `ee726a8` | 물리 장비 식별(`*IDN?` 지문·수동 `physical_id`), 중복 주소·일련번호·수동 ID 차단, 동일 스텝 충돌 노드 표시 및 `independent_channels` 제어 | `tests/test_identity.py` |
+| `642a0d1` | `run_samples` 트랜잭션 기반 부분 데이터 보존, `SeriesBuffer`, 실패 그룹 경로·종료 결과 기록, `guard_cleanup` 예외 격리 및 `BEGIN IMMEDIATE` 쓰기 일관성 | `tests/test_partial_runs.py` |
+| `b840b65` | 대상 지정 진단 CLI `lablive verify` (`report.json`/`summary.csv`, 잔여 워커 보고), 커밋 후 격리 호출 `LabStore(on_failure=...)` 확장 지점 | `tests/test_verify.py` |
 
-저장소 루트에서 테스트가 모의 장비만 사용하는지 확인한 뒤 대상 모듈과 `python -m unittest discover`를 실행한다. 0건 수집은 통과로 처리하지 않는다. 테스트명, 실행 명령, 수집·통과·실패·건너뜀 수, 수정 전후 결과와 미검증 범위를 남긴다. Codex로 교차 검토할 때는 같은 파일의 동시 편집을 피하고 커밋 전 diff의 중단 경로를 읽기 전용으로 검토한다.
+전체 모의 회귀 검증: `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` — 90건 수집 / 90 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`21.620s`). 실장비 검증은 대기 상태다. 세부 근거는 [안전 검증](SAFETY.md)에 있다.
+
+## 다음 세션에서 할 일
+
+1. 저장소 루트에서 `git status --short --branch`와 `git log -1 --oneline`으로 로컬 변경과 기준 버전을 확인한다.
+2. **연구실 현장 검증 (대기)**:
+   - `lablive bench show`로 별칭·주소·실물 ID를 확인한 뒤, `lablive verify --live --device <alias>`로 읽기 전용 식별·출력 상태를 확인한다.
+   - 담당자가 허용한 장비 한 대씩 `lablive verify --live --device <alias> --off`로 OFF 명령·재조회 및 전면 패널 상태를 확인한다.
+   - Hioki 3532-50 정상 기준선과 안전한 연결 실패(전원 OFF·빈 주소) 로그, `report.json`/`summary.csv`를 확보한다(공유 전 일련번호·로컬 경로 마스킹).
+3. **집에서 이어갈 구현**:
+   - P0 잔여: `LabStore(on_failure=...)`와 연결되는 `ntfy` 로컬 설정·비동기 전송기 및 전송 실패 격리 테스트([SAFETY.md](SAFETY.md)).
+   - 또는 독립적인 **P1 첫 항목**: 포트와 실행 계약, 그룹 라이브러리·인스턴스, 오프라인 검사([WORKFLOWS.md](WORKFLOWS.md)).
+
+저장소 루트에서 테스트가 모의 장비만 사용하는지 확인한 뒤 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v`를 실행한다. 0건 수집은 통과로 처리하지 않는다. 테스트명, 실행 명령, 수집·통과·실패·건너뜀 수, 미검증 범위를 남긴다. Antigravity와 Codex를 병행할 때는 같은 파일의 동시 편집을 피하고 커밋 전 diff를 읽기 전용으로 교차 검토한다.
 
 ## 이후 진행 순서
 
 | 단계 | 다음 변경 단위 | 완료 조건 원본 |
 | --- | --- | --- |
-| P0 | 종료와 제출 경합 → 장비별 OFF 확인 → 물리 장비 식별과 중복 점유 차단 | [안전 검증](SAFETY.md) |
+| P0 | 실장비 검증(`lablive verify --live`) → `ntfy` 로컬 전송기 → 현장 결과 회귀 반영 | [안전 검증](SAFETY.md) |
 | P1 | 포트와 실행 계약 → 기능 기반 장비 연결·그룹·오프라인 검사 → 외부 분석 → 적응형 측정과 실행 기록 | [워크플로우](WORKFLOWS.md) |
 | P2 | 모의 온도 안정화 → 복합 Sweep과 품질 기록 → 부분 기록 보존·새 회차 재시작 및 조합 대조 | [복합 실험](ROADMAP.md) |
-
-P0 두 번째 변경에서는 `close()`의 우선순위 -1 종료 작업이 대기 작업을 앞지르는 경우와 `submit()`의 종료 검사 직후 닫히는 경우를 재현한다. 그다음 `lablive/core/flow.py`, `lablive/core/recipe.py`, `lablive/cli/platform.py`의 종료 경로를 비교한다. 특히 OFF 확인 실패 뒤에도 화면에 OFF가 표시되는지 점검한다.
 
 ## 연구실에서 받을 증거
 
