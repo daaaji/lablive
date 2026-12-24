@@ -47,6 +47,14 @@ class Driver(BaseDriver):
         self.clear()
         self.raw_write("ECHO 0", pause=0.1)
 
+    def idn(self, priority: Priority = Priority.CONTROL) -> str:
+        """전원 ON 기본값(ECHO 1)에서 '*IDN?'이 에코로 돌아오면 ECHO 0 후 재조회한다."""
+        reply = super().idn(priority=priority)
+        if reply.strip().upper().startswith("*IDN?") and "NEWPORT" not in reply.upper():
+            self.echo_off()
+            reply = super().idn(priority=priority)
+        return reply
+
     def save_state(self) -> dict[str, str]:
         return {q: self.raw_query(q) for q in STATE_QUERIES}
 

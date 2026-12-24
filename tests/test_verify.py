@@ -88,3 +88,43 @@ class TestVerify(unittest.TestCase):
         store.create_run("demo", "mock")
         store.finish_run("demo", "failed", {"error": "TimeoutError: private", "shutdown": {"a": "unverified"}})
         self.assertEqual(notices, [(("demo", "run", "TimeoutError", False), "failed")])
+
+    def test_newport1936_idn_recovers_from_echo_on(self):
+        from lablive.core.driver import DriverRegistry
+
+        class EchoTransport:
+            transport = "rs232"
+            io_errors = (OSError,)
+
+            def __init__(self):
+                self.echo = True
+                self.writes = []
+                self.worker = None
+
+            def clear(self, priority=None):
+                pass
+
+            def write(self, cmd, pause=0.0, priority=None):
+                self.writes.append(cmd)
+                if cmd.strip().upper() == "ECHO 0":
+                    self.echo = False
+
+            def query(self, cmd, priority=None):
+                if self.echo:
+                    return cmd
+                return "NEWPORT 1936-R v1.2.4 (SIMULATOR)"
+
+            def close(self):
+                pass
+
+        reg = DriverRegistry().load_all()
+        spec = reg.get("newport1936")
+        tr = EchoTransport()
+        from lablive.drivers.newport1936 import Driver as N1936Driver
+
+        dev = N1936Driver(spec, "COM7", tr)
+        self.assertEqual(dev.idn(), "NEWPORT 1936-R v1.2.4 (SIMULATOR)")
+        self.assertEqual(tr.writes, ["ECHO 0"])
+        # 두 번째 조회에서는 추가 ECHO 0 전송 없음
+        self.assertEqual(dev.idn(), "NEWPORT 1936-R v1.2.4 (SIMULATOR)")
+        self.assertEqual(tr.writes, ["ECHO 0"])
