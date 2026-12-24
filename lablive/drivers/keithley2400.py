@@ -108,22 +108,24 @@ class Driver(BaseDriver):
         return bool(resp and resp.strip().endswith("1"))
 
     def safe_off(self, tries: int = 10, reason: str = "finish") -> bool:
-        """EMERGENCY 우선순위로 대기 폴링을 취소하고 OUTPUT OFF 및 레벨 0을 확인."""
-        self.transport.worker.emergency_cancel(self.device_id)
+        """EMERGENCY 우선순위로 대기 명령을 취소하고 OUTPUT OFF 및 레벨 0을 확인."""
         io_err = self.transport.io_errors
-        for _ in range(tries):
-            try:
-                self.raw_write(":OUTP OFF", pause=0.02, priority=Priority.EMERGENCY)
-                lvl_cmd = ":SOUR:VOLT:LEV 0" if self.mode == "V" else ":SOUR:CURR:LEV 0"
-                self.raw_write(lvl_cmd, pause=0.02, priority=Priority.EMERGENCY)
-                if self.raw_query(":OUTP?", priority=Priority.EMERGENCY).strip().endswith("0"):
-                    return True
-            except io_err:
-                pass
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                self.transport.reopen(priority=Priority.EMERGENCY)
-            except Exception:  # noqa: BLE001
-                time.sleep(0.5)
+        with self.transport.worker.emergency_stop(self.device_id, keep_latched=(reason == "estop")):
+            for _ in range(tries):
+                try:
+                    self.raw_write(":OUTP OFF", pause=0.02, priority=Priority.EMERGENCY)
+                    lvl_cmd = ":SOUR:VOLT:LEV 0" if self.mode == "V" else ":SOUR:CURR:LEV 0"
+                    self.raw_write(lvl_cmd, pause=0.02, priority=Priority.EMERGENCY)
+                    if self.raw_query(":OUTP?", priority=Priority.EMERGENCY).strip().endswith("0"):
+                        self.last_safe_off_status = "verified_off"
+                        return True
+                except io_err:
+                    pass
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self.transport.reopen(priority=Priority.EMERGENCY)
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.5)
+        self.last_safe_off_status = "failed"
         return False

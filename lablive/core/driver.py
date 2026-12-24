@@ -12,15 +12,92 @@ import importlib
 import importlib.util
 import os
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 
 from .bus import BaseBusTransport, BusManager, Priority, SerialBusTransport, SimBusTransport, VisaBusTransport
 
 ROLES = ("source_meter", "optical_detector", "pulse_generator", "oscilloscope", "impedance_analyzer")
+
+_SAFE_OFF_LABELS: dict[str, str] = {
+    "verified_off": "OFF 확인",
+    "unverified": "미확인",
+    "failed": "실패 (미확인)",
+    "passive": "출력 없음",
+}
+
+
+def safe_off_status_label(status: str) -> str:
+    """장비 안전 종료 상태 코드를 사용자 표시용 문자열로 변환한다."""
+    return _SAFE_OFF_LABELS.get(status, "미확인")
+
+
+def shutdown_devices_by_bus(
+    dev_items: list[tuple[str, Any]],
+    reason: str,
+    log: Callable[[str], None],
+) -> list[tuple[str, str, str, str]]:
+    """물리 버스별로 병렬, 동일 버스 내에서는 직렬로 safe_off()를 실행한다.
+
+    반환: [(alias, driver_name, address, status), ...] (입력 순서 유지)
+    """
+    if not dev_items:
+        return []
+    groups: dict[Any, list[tuple[int, str, Any]]] = {}
+    for idx, (alias, dev) in enumerate(dev_items):
+        worker = getattr(getattr(dev, "transport", None), "worker", None)
+        gkey = getattr(worker, "key", None) or id(dev)
+        groups.setdefault(gkey, []).append((idx, alias, dev))
+
+    ordered: list[tuple[str, str, str, str] | None] = [None] * len(dev_items)
+    res_lock = threading.Lock()
+
+    def _safe_log(msg: str) -> None:
+        try:
+            log(msg)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _run_group(items: list[tuple[int, str, Any]]) -> None:
+        for idx, alias, dev in items:
+            status = "failed"
+            try:
+                try:
+                    ok = bool(dev.safe_off(reason=reason))
+                except TypeError:
+                    ok = bool(dev.safe_off())
+                status = str(getattr(dev, "last_safe_off_status", "verified_off" if ok else "failed"))
+                if not ok and status == "verified_off":
+                    status = "failed"
+                if status == "failed":
+                    _safe_log(f"!! [{alias}] safe_off() 확인 실패 (미확인) — 장비 전면 패널 확인 필요 !!")
+                elif status == "unverified":
+                    _safe_log(f"!! [{alias}] safe_off() 상태 미확인 — 장비 전면 패널 확인 필요 !!")
+            except Exception as e:  # noqa: BLE001
+                status = "failed"
+                _safe_log(f"!! [{alias}] safe_off() 오류 (미확인): {e} !!")
+            finally:
+                with res_lock:
+                    ordered[idx] = (alias, dev.spec.name, dev.address, status)
+
+    if len(groups) <= 1:
+        for items in groups.values():
+            _run_group(items)
+    else:
+        threads = [
+            threading.Thread(target=_run_group, args=(items,), name=f"estop-{gkey}", daemon=True)
+            for gkey, items in groups.items()
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    return [r for r in ordered if r is not None]
 
 
 @dataclass
@@ -57,6 +134,7 @@ class BaseDriver:
         self.opc_sync = bool(spec.defaults.get("opc_sync", False))
         self.err_cmd = spec.commands.get("err_pop", ":SYST:ERR?")
         self.idn_cmd = spec.commands.get("idn", "*IDN?")
+        self.last_safe_off_status: str = "unverified"
 
     # ---- 탈출구 (raw SCPI) ----
     def raw_write(self, cmd: str, pause: float = 0.0, priority: Priority = Priority.CONTROL) -> None:
@@ -99,11 +177,15 @@ class BaseDriver:
     def safe_off(self, reason: str = "finish") -> bool:
         """비상/종료 시 출력을 안전하게 끈다 (서브클래스에서 반드시 구현 권장)."""
         try:
-            self.transport.worker.emergency_cancel(self.device_id)
-            if "output_off" in self.spec.commands:
-                self.raw_write(self.spec.commands["output_off"], priority=Priority.EMERGENCY)
-            return True
+            with self.transport.worker.emergency_stop(self.device_id, keep_latched=(reason == "estop")):
+                if "output_off" in self.spec.commands:
+                    self.raw_write(self.spec.commands["output_off"], priority=Priority.EMERGENCY)
+                    self.last_safe_off_status = "unverified"
+                else:
+                    self.last_safe_off_status = "passive"
+                return True
         except Exception:  # noqa: BLE001
+            self.last_safe_off_status = "failed"
             return False
 
     def close(self) -> None:

@@ -54,5 +54,5 @@ lablive limits log                                  # 상한 변경·경고 확�
 lablive runs list                                   # SQLite 회차 목록
 lablive runs show latest                            # 최신 회차 상세 및 하위 단계 조회
 lablive export latest -o out.xlsx --format xlsx     # 최신 회차(자식 포함) 다중 시트 내보내기
-lablive estop --sim                                 # 전체 출력 장비 비상 OFF
+lablive estop --sim                                 # 모의 Hioki의 종료 상태가 미확인이므로 종료 코드 1
 ```

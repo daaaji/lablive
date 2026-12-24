@@ -2,13 +2,100 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import yaml
 
-from .bus import BusManager
-from .driver import BaseDriver, DriverRegistry
+from .bus import BusManager, bus_key
+from .driver import BaseDriver, DriverRegistry, shutdown_devices_by_bus
+
+
+class EstopRequest(NamedTuple):
+    owned: set[str]
+    shutdown: Callable[[], list[tuple[str, str, str]]]
+    opening: tuple[tuple[threading.Event, str], ...] = ()
+
+
+def emergency_shutdown(
+    registry: DriverRegistry, sim: bool, request: EstopRequest | None,
+    warn: Callable[[str], None] | None = None,
+) -> list[tuple[str, str, str]]:
+    """활성 장비 종료와 추가 장비 탐색을 병행하고 결과 보고 전에 합친다."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def stop_bus(devices: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
+        bm = BusManager()
+        stopped = []
+        try:
+            for name, addr in devices:
+                try:
+                    dev = registry.open_driver(name, addr, bm, sim=sim)
+                    try:
+                        _, _, _, status = shutdown_devices_by_bus([(addr, dev)], "estop", lambda _: None)[0]
+                    finally:
+                        dev.close()
+                except Exception:
+                    status = "failed"
+                stopped.append((name, addr, status))
+        finally:
+            bm.close_all()
+        return stopped
+
+    seen = request.owned.copy() if request else set()
+    owned_buses = {bus_key(addr) for addr in seen}
+    busy_buses: set[str] = set()
+    results: list[tuple[str, str, str]] = []
+
+    def discover(shared: bool) -> dict[str, list[tuple[str, str]]]:
+        # Filter before opening resources: even an IDN probe can interrupt OFF.
+        def eligible(addr: str) -> bool:
+            key = bus_key(addr)
+            return key not in busy_buses and (key in owned_buses) == shared
+
+        groups: dict[str, list[tuple[str, str]]] = {}
+        try:
+            hits = scan_all_buses(registry, sim=sim, warn=warn, skip_addresses=seen.copy(), eligible=eligible)
+            for hit in hits:
+                name, addr = hit.get("driver"), hit.get("address")
+                if not name or not addr or not eligible(addr) or addr.strip().upper() in seen:
+                    continue
+                if not {"source_meter", "pulse_generator", "impedance_analyzer"}.intersection(hit.get("roles") or []):
+                    continue
+                seen.add(addr.strip().upper())
+                groups.setdefault(bus_key(addr), []).append((name, addr))
+        except Exception:
+            results.append(("장비 검색", "-", "failed"))
+        return groups
+
+    with ThreadPoolExecutor(thread_name_prefix="estop") as pool:
+        active = pool.submit(request.shutdown) if request else None
+        pending = [pool.submit(stop_bus, group) for group in discover(shared=False).values()]
+        if active is not None and request is not None:
+            try:
+                stopped = active.result()
+                if request.opening:
+                    # Registration can finish after the first shutdown snapshot.
+                    # Reuse its per-device cache before probing the shared board.
+                    for ready, key in request.opening:
+                        if not ready.wait(timeout=5.0):
+                            busy_buses.add(key)
+                            results.append(("연결 대기 시간 초과", key, "unverified"))
+                    stopped = request.shutdown()
+                results.extend(stopped)
+            except Exception:
+                results.append(("활성 장비", "-", "failed"))
+            # A driver may still be opening when the active shutdown takes its snapshot.
+            reported = {addr.strip().upper() for _, addr, _ in results}
+            for addr in sorted(request.owned - reported):
+                results.append(("활성 장비", addr, "unverified"))
+            if owned_buses - busy_buses:
+                pending.extend(pool.submit(stop_bus, group) for group in discover(shared=True).values())
+        for future in pending:
+            results.extend(future.result())
+    return results
+
 
 SIM_DEVICES = [
     {
@@ -73,6 +160,8 @@ def _scan_visa(
     registry: DriverRegistry,
     timeout_ms: int = 1500,
     warn: Callable[[str], None] | None = None,
+    skip_addresses: set[str] | None = None,
+    eligible: Callable[[str], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """GPIB 및 USBTMC 리소스를 읽기 전용(*IDN?)으로 탐색."""
     out: list[dict[str, Any]] = []
@@ -95,6 +184,10 @@ def _scan_visa(
             except Exception:  # noqa: BLE001
                 continue
             for res in sorted(resources):
+                if eligible is not None and not eligible(res):
+                    continue
+                if skip_addresses and res.strip().upper() in skip_addresses:
+                    continue
                 hit: dict[str, Any] = {
                     "address": res,
                     "transport": "usb" if res.upper().startswith("USB") else "gpib",
@@ -135,12 +228,15 @@ def _scan_visa(
     return out
 
 
-def _scan_serial(registry: DriverRegistry, skip_addresses: set[str] | None = None) -> list[dict[str, Any]]:
+def _scan_serial(
+    registry: DriverRegistry, skip_addresses: set[str] | None = None,
+    eligible: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
     """COM 포트를 읽기 전용(*IDN?)으로 탐색 (등록된 serial 드라이버의 baud 기준)."""
     out: list[dict[str, Any]] = []
     try:
         from ..newport1936 import echo_off
-        from ..serialdev import kick, scan_instruments
+        from ..serialdev import kick, list_ports_info, scan_instruments
     except Exception:  # noqa: BLE001
         return out
     probes = []
@@ -157,7 +253,13 @@ def _scan_serial(registry: DriverRegistry, skip_addresses: set[str] | None = Non
     if not probes:
         return out
     try:
-        res = scan_instruments(probes, roles={"newport1936": "pm", "keithley2400": "k"})
+        ports = [
+            (p, desc) for p, desc in list_ports_info()
+            if (not skip_addresses or p.upper() not in skip_addresses) and (eligible is None or eligible(p))
+        ]
+        if not ports:
+            return out
+        res = scan_instruments(probes, ports=ports, roles={"newport1936": "pm", "keithley2400": "k"})
     except Exception:  # noqa: BLE001
         return out
     skip = {s.upper() for s in (skip_addresses or set())}
@@ -182,11 +284,17 @@ def scan_all_buses(
     registry: DriverRegistry,
     sim: bool = False,
     warn: Callable[[str], None] | None = None,
+    skip_addresses: set[str] | None = None,
+    eligible: Callable[[str], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """전체 물리 버스(GPIB, USBTMC, RS-232)를 읽기 전용으로 스캔한다."""
     if sim:
         out = []
         for item in SIM_DEVICES:
+            if eligible is not None and not eligible(item["address"]):
+                continue
+            if skip_addresses and item["address"].upper() in skip_addresses:
+                continue
             spec = registry.match_idn(item["idn"])
             out.append(
                 {
@@ -199,8 +307,8 @@ def scan_all_buses(
                 }
             )
         return out
-    results = _scan_visa(registry, warn=warn)
-    results += _scan_serial(registry)
+    results = _scan_visa(registry, warn=warn, skip_addresses=skip_addresses, eligible=eligible)
+    results += _scan_serial(registry, skip_addresses, eligible)
     return results
 
 
@@ -221,6 +329,9 @@ def resolve_devices(
     mode: str = "auto",
     bindings: dict[str, str] | None = None,
     sim: bool = False,
+    on_open: Callable[[str, BaseDriver], None] | None = None,
+    abort_event: threading.Event | None = None,
+    abort_exc: type[BaseException] = RuntimeError,
 ) -> dict[str, BaseDriver]:
     """역할 요구사항을 실제 드라이버 인스턴스로 바인딩해 연다.
 
@@ -304,14 +415,30 @@ def resolve_devices(
     opened: dict[str, BaseDriver] = {}
     try:
         for alias, (drv_name, addr) in resolved_specs.items():
-            opened[alias] = registry.open_driver(
-                drv_name, addr, bus_manager, sim=sim, device_id=f"{alias}:{drv_name}@{addr}"
-            )
-    except Exception:
-        for d in opened.values():
+            if abort_event is not None and abort_event.is_set():
+                raise abort_exc("실행 중단 요청됨")
+            ready = threading.Event()
+            if not bus_manager.reserve_open(addr, ready):
+                raise abort_exc("실행 중단 요청됨")
             try:
-                d.close()
-            except Exception:  # noqa: BLE001
-                pass
+                dev = registry.open_driver(
+                    drv_name, addr, bus_manager, sim=sim, device_id=f"{alias}:{drv_name}@{addr}"
+                )
+                opened[alias] = dev
+                if on_open is not None:
+                    on_open(alias, dev)
+            finally:
+                bus_manager.finish_open(ready)
+    except Exception:
+        if on_open is None:
+            for d in opened.values():
+                try:
+                    d.safe_off(reason="resolve_error")
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    d.close()
+                except Exception:  # noqa: BLE001
+                    pass
         raise
     return opened

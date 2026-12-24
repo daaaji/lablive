@@ -12,8 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .bench import resolve_devices
-from .bus import BusManager
+from .bench import EstopRequest, resolve_devices
+from .bus import BusCancelledError, BusManager
 from .driver import BaseDriver, DriverRegistry
 from .safety import HardLimitError, LimitsStore, SafetyCheck, SafetyGate, WarningAckRequiredError
 from .store import LabStore
@@ -398,6 +398,81 @@ class RecipeRunner:
         self.limits = limits
         self.bench_path = bench_path
         self.log = log
+        self._active_lock = threading.Lock()
+        self._active_bus_manager: BusManager | None = None
+        self._active_devices: dict[str, BaseDriver] = {}
+        self._active_abort_event: threading.Event | None = None
+        self._estop_active: bool = False
+        self._has_completed_run = False
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_results_by_alias: dict[str, tuple[str, str, str]] = {}
+
+    def latch_emergency_stop(self) -> EstopRequest:
+        """현재 실행 중인 버스 워커에 즉시 ESTOP 래치를 적용하고 실행 중단 이벤트를 설정한다."""
+        with self._active_lock:
+            bm = self._active_bus_manager
+            if bm is not None or not self._has_completed_run:
+                self._estop_active = True
+            results = self._shutdown_results_by_alias
+            owned = {dev.address.strip().upper() for dev in self._active_devices.values()}
+            evt = self._active_abort_event
+        if evt is not None:
+            evt.set()
+        if bm is not None:
+            bm.emergency_cancel_all(latch=True)
+            owned.update(bm.reserved_addresses())
+        return EstopRequest(
+            owned, lambda: self._shutdown_active_devices("estop", expected=results),
+            bm.pending_opens() if bm is not None else (),
+        )
+
+    def _shutdown_active_devices(
+        self, reason: str, close_after: bool = False,
+        expected: dict[str, tuple[str, str, str]] | None = None,
+    ) -> list[tuple[str, str, str]]:
+        from .driver import shutdown_devices_by_bus
+
+        with self._shutdown_lock:
+            # Each execution owns a distinct result map. A delayed request can
+            # read its completed results but must never stop the next execution.
+            with self._active_lock:
+                if expected is not None and expected is not self._shutdown_results_by_alias:
+                    return list(expected.values())
+            while True:
+                with self._active_lock:
+                    pending = [
+                        (alias, dev)
+                        for alias, dev in self._active_devices.items()
+                        if alias not in self._shutdown_results_by_alias
+                    ]
+                if not pending:
+                    break
+                for alias, drv_name, addr, status in shutdown_devices_by_bus(pending, reason=reason, log=self.log):
+                    self._shutdown_results_by_alias[alias] = (drv_name, addr, status)
+                if not close_after:
+                    break
+            if close_after:
+                with self._active_lock:
+                    devs_to_close = list(self._active_devices.values())
+                    bm_to_close = self._active_bus_manager
+                    self._active_devices.clear()
+                    self._active_bus_manager = None
+                    self._has_completed_run = True
+                    self._active_abort_event = None
+                for d in devs_to_close:
+                    try:
+                        d.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if bm_to_close is not None:
+                    bm_to_close.close_all()
+                with self._active_lock:
+                    self._estop_active = False
+            return list(self._shutdown_results_by_alias.values())
+
+    def emergency_stop(self) -> list[tuple[str, str, str]]:
+        """실행 중인 레시피의 활성 버스·장비 경로로 버스별 병렬 ESTOP safe_off를 수행한다."""
+        return self.latch_emergency_stop().shutdown()
 
     def execute(
         self,
@@ -419,15 +494,29 @@ class RecipeRunner:
         step_index: int | None = None,
     ) -> tuple[str, dict[str, Any], str]:
         params = recipe.resolve_params(raw_params)
+        evt = abort_event if abort_event is not None else threading.Event()
         bus_manager = BusManager()
+        with self._shutdown_lock, self._active_lock:
+            already_estopped = self._estop_active or evt.is_set()
+            self._shutdown_results_by_alias = {}
+            self._active_bus_manager = bus_manager
+            self._active_abort_event = evt
+            if already_estopped:
+                self._estop_active = True
         devices: dict[str, BaseDriver] = {}
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19] + f"_{recipe.name}"
         status = "failed"
         summary: dict[str, Any] = {}
         run_created = False
-        evt = abort_event if abort_event is not None else threading.Event()
+
+        def _on_device_open(alias: str, dev: BaseDriver) -> None:
+            with self._active_lock:
+                self._active_devices[alias] = dev
 
         try:
+            if already_estopped:
+                bus_manager.emergency_cancel_all(latch=True)
+                raise RunAbortedError("중단 요청됨 (실행 전 ESTOP)")
             devices = resolve_devices(
                 required_roles=recipe.required_roles,
                 optional_roles=recipe.optional_roles,
@@ -437,7 +526,13 @@ class RecipeRunner:
                 mode=mode,
                 bindings=bindings,
                 sim=sim,
+                on_open=_on_device_open,
+                abort_event=evt,
+                abort_exc=RunAbortedError,
             )
+            with self._active_lock:
+                if evt.is_set() or self._estop_active:
+                    raise RunAbortedError("중단 요청됨 (장비 연결 직후 ESTOP)")
 
             # 2단계 안전 게이트 (절대 상한 차단 / 경고 시 확인 체크)
             checks = recipe.safety_checks(params, devices)
@@ -521,6 +616,9 @@ class RecipeRunner:
                 _runner=self,
                 _recipe_registry=recipe_registry,
             )
+            with self._active_lock:
+                if evt.is_set() or self._estop_active:
+                    raise RunAbortedError("중단 요청됨 (레시피 시작 직전 ESTOP)")
             res = recipe.run(ctx)
             if isinstance(res, dict):
                 ctx.summary.update(res)
@@ -531,6 +629,10 @@ class RecipeRunner:
             status = "aborted"
             summary = {"error": f"RunAbortedError: {e}"}
             raise
+        except BusCancelledError as e:
+            status = "aborted"
+            summary = {"error": f"RunAbortedError: {e}"}
+            raise RunAbortedError(f"비상 정지로 명령 취소됨: {e}") from e
         except KeyboardInterrupt:
             status = "aborted"
             summary = {"error": "KeyboardInterrupt"}
@@ -540,23 +642,10 @@ class RecipeRunner:
                 summary = {"error": f"{type(e).__name__}: {e}"}
             raise
         finally:
-            # 어떤 경로로 끝나든 모든 장비에 EMERGENCY safe_off() 수행
-            for alias, d in devices.items():
-                try:
-                    try:
-                        ok = d.safe_off(reason=status)
-                    except TypeError:
-                        ok = d.safe_off()
-                    if not ok:
-                        self.log(f"!! [{alias}] safe_off() 확인 실패 — 장비 전면 패널 확인 필요 !!")
-                except Exception as e:  # noqa: BLE001
-                    self.log(f"!! [{alias}] safe_off() 오류: {e} !!")
-            for d in devices.values():
-                try:
-                    d.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            bus_manager.close_all()
+            # 어떤 경로로 끝나든 단일 소유 safe_off() 수행 후 연결 및 워커 종료
+            with self._active_lock:
+                final_reason = "estop" if self._estop_active else status
+            self._shutdown_active_devices(reason=final_reason, close_after=True)
             if run_created:
                 try:
                     self.store.finish_run(run_id, status, summary)

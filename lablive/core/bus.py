@@ -31,6 +31,10 @@ class Priority(IntEnum):
     POLL = 30
 
 
+class BusCancelledError(RuntimeError):
+    """비상 정지(ESTOP)로 대기 중이거나 신규 제출된 일반 명령이 취소됨."""
+
+
 def bus_key(address: str) -> str:
     """장비 주소에서 물리 버스 식별자를 추출한다.
 
@@ -76,38 +80,77 @@ class BusWorker:
         self._seq = itertools.count()
         self._lock = threading.Lock()
         self._bulk_pause: dict[str, int] = {}
-        self._cancel_poll_all_gen = 0
-        self._cancel_poll_dev: dict[str, int] = {}
+        self._cancel_all_gen = 0
+        self._cancel_dev_gen: dict[str, int] = {}
+        self._estop_all_latched = False
+        self._estop_dev_latched: set[str] = set()
+        self._estop_all_active = 0
+        self._estop_dev_active: dict[str, int] = {}
         self._task_gen: dict[int, tuple[int, int]] = {}
         self._closed = False
         self._thread = threading.Thread(target=self._loop, name=f"bus-{key}", daemon=True)
         self._thread.start()
 
+    def _is_blocked_locked(self, device_id: str | None) -> bool:
+        if self._estop_all_latched or self._estop_all_active > 0:
+            return True
+        if device_id is not None and (
+            device_id in self._estop_dev_latched or self._estop_dev_active.get(device_id, 0) > 0
+        ):
+            return True
+        return False
+
+    def _drain_on_close(self) -> None:
+        while True:
+            try:
+                rem = self._q.get_nowait()
+            except queue.Empty:
+                return
+            if rem is None or rem.priority < 0:
+                continue
+            with self._lock:
+                self._task_gen.pop(rem.seq, None)
+            rem.cancelled = True
+            if rem.error is None:
+                rem.error = RuntimeError(f"버스 워커({self.key})가 종료됨")
+            rem.done.set()
+
     def _loop(self) -> None:
         while True:
             item = self._q.get()
             if item is None:
+                self._drain_on_close()
                 return
             if item.priority < 0:
                 # sentinel
+                self._drain_on_close()
                 return
             if item.cancelled:
+                with self._lock:
+                    self._task_gen.pop(item.seq, None)
                 item.done.set()
                 continue
-            if item.priority >= Priority.POLL:
+            if item.priority > Priority.EMERGENCY:
                 with self._lock:
                     gen_all, gen_dev = self._task_gen.pop(item.seq, (0, 0))
-                    paused = bool(item.device_id and self._bulk_pause.get(item.device_id, 0) > 0)
+                    paused = item.priority >= Priority.POLL and bool(
+                        item.device_id and self._bulk_pause.get(item.device_id, 0) > 0
+                    )
                     cancelled = (
-                        gen_all < self._cancel_poll_all_gen
+                        gen_all < self._cancel_all_gen
                         or (
                             item.device_id is not None
-                            and gen_dev < self._cancel_poll_dev.get(item.device_id, 0)
+                            and gen_dev < self._cancel_dev_gen.get(item.device_id, 0)
                         )
                     )
                 if paused or cancelled:
                     item.cancelled = True
-                    item.result = None
+                    if item.priority >= Priority.POLL:
+                        item.result = None
+                    else:
+                        item.error = BusCancelledError(
+                            f"버스({self.key}) 비상 정지로 명령 취소됨 (device={item.device_id})"
+                        )
                     item.done.set()
                     continue
             else:
@@ -127,19 +170,36 @@ class BusWorker:
         device_id: str | None = None,
         timeout: float | None = None,
     ) -> Any:
-        if self._closed:
-            raise RuntimeError(f"버스 워커({self.key})가 이미 닫힘")
+        pri = int(priority)
         if threading.current_thread() is self._thread:
-            return fn()
-        seq = next(self._seq)
-        task = _Task(int(priority), seq, device_id, fn)
-        if task.priority >= Priority.POLL:
             with self._lock:
-                self._task_gen[seq] = (
-                    self._cancel_poll_all_gen,
-                    self._cancel_poll_dev.get(device_id, 0) if device_id is not None else 0,
+                if self._closed:
+                    raise RuntimeError(f"버스 워커({self.key})가 이미 닫힘")
+                blocked = pri > Priority.EMERGENCY and self._is_blocked_locked(device_id)
+            if blocked:
+                if pri >= Priority.POLL:
+                    return None
+                raise BusCancelledError(
+                    f"버스({self.key}) 비상 정지 중 일반 명령 차단됨 (device={device_id})"
                 )
-        self._q.put(task)
+            return fn()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"버스 워커({self.key})가 이미 닫힘")
+            if pri > Priority.EMERGENCY and self._is_blocked_locked(device_id):
+                if pri >= Priority.POLL:
+                    return None
+                raise BusCancelledError(
+                    f"버스({self.key}) 비상 정지 중 일반 명령 차단됨 (device={device_id})"
+                )
+            seq = next(self._seq)
+            task = _Task(pri, seq, device_id, fn)
+            if pri > Priority.EMERGENCY:
+                self._task_gen[seq] = (
+                    self._cancel_all_gen,
+                    self._cancel_dev_gen.get(device_id, 0) if device_id is not None else 0,
+                )
+            self._q.put(task)
         if not task.done.wait(timeout):
             task.cancelled = True
             raise TimeoutError(f"버스({self.key}) 명령 타임아웃 ({timeout} s)")
@@ -162,20 +222,66 @@ class BusWorker:
                 else:
                     self._bulk_pause[device_id] = cnt
 
-    def emergency_cancel(self, device_id: str | None = None) -> None:
-        """대기 중인 POLL 작업을 취소 표시해 EMERGENCY 작업이 즉시 실행되게 한다."""
+    def emergency_cancel(self, device_id: str | None = None, *, latch: bool = False) -> None:
+        """대기 중인 일반 명령(CONTROL/BULK/POLL)을 취소 표시해 EMERGENCY 작업이 즉시 실행되게 한다."""
         with self._lock:
             if device_id is None:
-                self._cancel_poll_all_gen += 1
+                self._cancel_all_gen += 1
+                if latch:
+                    self._estop_all_latched = True
             else:
-                self._cancel_poll_dev[device_id] = self._cancel_poll_dev.get(device_id, 0) + 1
+                self._cancel_dev_gen[device_id] = self._cancel_dev_gen.get(device_id, 0) + 1
+                if latch:
+                    self._estop_dev_latched.add(device_id)
+
+    def clear_emergency_stop(self, device_id: str | None = None) -> None:
+        """비상 정지 래치를 해제한다."""
+        with self._lock:
+            if device_id is None:
+                self._estop_all_latched = False
+                self._estop_dev_latched.clear()
+            else:
+                self._estop_dev_latched.discard(device_id)
+
+    def is_emergency_stopped(self, device_id: str | None = None) -> bool:
+        """대상 장비 또는 전체 버스가 비상 정지 상태(진행 중 또는 래치됨)인지 반환한다."""
+        with self._lock:
+            return self._is_blocked_locked(device_id)
+
+    @contextlib.contextmanager
+    def emergency_stop(self, device_id: str | None = None, *, keep_latched: bool = False):
+        """비상 정지 구간: 대기 중인 일반 명령을 취소하고 구간 내 신규 일반 명령을 차단한다."""
+        with self._lock:
+            if device_id is None:
+                self._cancel_all_gen += 1
+                self._estop_all_active += 1
+                if keep_latched:
+                    self._estop_all_latched = True
+            else:
+                self._cancel_dev_gen[device_id] = self._cancel_dev_gen.get(device_id, 0) + 1
+                self._estop_dev_active[device_id] = self._estop_dev_active.get(device_id, 0) + 1
+                if keep_latched:
+                    self._estop_dev_latched.add(device_id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                if device_id is None:
+                    self._estop_all_active = max(0, self._estop_all_active - 1)
+                else:
+                    cnt = self._estop_dev_active.get(device_id, 1) - 1
+                    if cnt <= 0:
+                        self._estop_dev_active.pop(device_id, None)
+                    else:
+                        self._estop_dev_active[device_id] = cnt
 
     def close(self, timeout: float = 3.0) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        sentinel = _Task(-1, next(self._seq), None, lambda: None)
-        self._q.put(sentinel)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            sentinel = _Task(-1, next(self._seq), None, lambda: None)
+            self._q.put(sentinel)
         if self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout)
 
@@ -186,6 +292,9 @@ class BusManager:
     def __init__(self):
         self._lock = threading.Lock()
         self._workers: dict[str, BusWorker] = {}
+        self._estop_latched = False
+        self._reserved_addresses: set[str] = set()
+        self._opening: dict[threading.Event, str] = {}
         self._sim_shared: dict[str, Any] = {
             "high": 1.0,
             "low": 0.0,
@@ -194,18 +303,60 @@ class BusManager:
             "tran": 2e-9,
         }
 
+    def reserve_open(self, address: str, ready: threading.Event | None = None) -> bool:
+        """Reserve before opening so ESTOP discovery skips in-flight opens too."""
+        with self._lock:
+            if self._estop_latched:
+                return False
+            self._reserved_addresses.add(address.strip().upper())
+            if ready is not None:
+                self._opening[ready] = bus_key(address)
+            return True
+
+    def finish_open(self, ready: threading.Event) -> None:
+        with self._lock:
+            self._opening.pop(ready, None)
+            ready.set()
+
+    def pending_opens(self) -> tuple[tuple[threading.Event, str], ...]:
+        with self._lock:
+            return tuple(self._opening.items())
+
+    def reserved_addresses(self) -> set[str]:
+        with self._lock:
+            return self._reserved_addresses.copy()
+
     def worker_for(self, address: str) -> BusWorker:
         key = bus_key(address)
         with self._lock:
             w = self._workers.get(key)
             if w is None or w._closed:
                 w = BusWorker(key)
+                if self._estop_latched:
+                    w.emergency_cancel(None, latch=True)
                 self._workers[key] = w
             return w
 
     def workers(self) -> list[BusWorker]:
         with self._lock:
             return list(self._workers.values())
+
+    def emergency_cancel_all(self, *, latch: bool = True) -> None:
+        """관리 중인 모든 BusWorker의 일반 명령을 취소하고 선택적으로 래치한다."""
+        with self._lock:
+            if latch:
+                self._estop_latched = True
+            ws = list(self._workers.values())
+        for w in ws:
+            w.emergency_cancel(None, latch=latch)
+
+    def clear_emergency_stop_all(self) -> None:
+        """관리 중인 모든 BusWorker의 비상 정지 래치를 해제한다."""
+        with self._lock:
+            self._estop_latched = False
+            ws = list(self._workers.values())
+        for w in ws:
+            w.clear_emergency_stop(None)
 
     def close_all(self) -> None:
         with self._lock:

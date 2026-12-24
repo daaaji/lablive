@@ -20,7 +20,10 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from .bench import EstopRequest
 
 _BIN_OPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
     ast.Add: operator.add,
@@ -1394,7 +1397,7 @@ class WorkflowExecutor:
         bench_path: str | os.PathLike[str],
         log: Callable[[str], None] = print,
         status_callback: Callable[[str, str], None] | None = None,
-        output_callback: Callable[[str, bool], None] | None = None,
+        output_callback: Callable[[str, bool | None], None] | None = None,
     ):
         self.graph = graph
         self.engine = engine
@@ -1408,16 +1411,102 @@ class WorkflowExecutor:
         self.output_callback = output_callback
         self._dev_lock = threading.Lock()
         self._active_devices: dict[str, Any] = {}
+        self._active_bus_manager: Any = None
+        self._active_abort_event: threading.Event | None = None
+        self._estop_active: bool = False
+        self._has_completed_run = False
+        self._manual_control_ready: bool = False
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_results_by_alias: dict[str, tuple[str, str, str]] = {}
         self._output_state: dict[str, bool] = {}
         self._hold_nodes: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any]]] = {}
         self._free_live_nodes: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any]]] = {}
         self._paused_drivers: set[str] = set()
 
+    def latch_emergency_stop(self) -> EstopRequest:
+        """현재 실행 중인 버스 워커에 즉시 ESTOP 래치를 적용하고 수동 토글 ON과 실행 루프를 중단한다."""
+        from .bench import EstopRequest
+
+        with self._dev_lock:
+            bm = self._active_bus_manager
+            if bm is not None or not self._has_completed_run:
+                self._estop_active = True
+                self._manual_control_ready = False
+            results = self._shutdown_results_by_alias
+            owned = {dev.address.strip().upper() for dev in self._active_devices.values()}
+            evt = self._active_abort_event
+        if evt is not None:
+            evt.set()
+        if bm is not None:
+            bm.emergency_cancel_all(latch=True)
+            owned.update(bm.reserved_addresses())
+        return EstopRequest(
+            owned, lambda: self._shutdown_active_devices("estop", expected=results),
+            bm.pending_opens() if bm is not None else (),
+        )
+
+    def _shutdown_active_devices(
+        self, reason: str, close_after: bool = False,
+        expected: dict[str, tuple[str, str, str]] | None = None,
+    ) -> list[tuple[str, str, str]]:
+        from .driver import shutdown_devices_by_bus
+
+        with self._shutdown_lock:
+            # Each execution owns a distinct result map. A delayed request can
+            # read its completed results but must never stop the next execution.
+            with self._dev_lock:
+                if expected is not None and expected is not self._shutdown_results_by_alias:
+                    return list(expected.values())
+                self._manual_control_ready = False
+                bm = self._active_bus_manager
+            if bm is not None:
+                bm.emergency_cancel_all(latch=True)
+            while True:
+                with self._dev_lock:
+                    pending = [
+                        (alias, dev)
+                        for alias, dev in self._active_devices.items()
+                        if alias not in self._shutdown_results_by_alias
+                    ]
+                if not pending:
+                    break
+                for alias, drv_name, addr, status in shutdown_devices_by_bus(pending, reason=reason, log=self.log):
+                    self._shutdown_results_by_alias[alias] = (drv_name, addr, status)
+                if not close_after:
+                    break
+            if close_after:
+                with self._dev_lock:
+                    devs_to_close = list(self._active_devices.values())
+                    bm_to_close = self._active_bus_manager
+                    self._active_devices.clear()
+                    self._active_bus_manager = None
+                    self._has_completed_run = True
+                    self._active_abort_event = None
+                    self._manual_control_ready = False
+                    self._output_state.clear()
+                    self._hold_nodes.clear()
+                    self._free_live_nodes.clear()
+                    self._paused_drivers.clear()
+                for d in devs_to_close:
+                    try:
+                        d.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if bm_to_close is not None:
+                    bm_to_close.close_all()
+                with self._dev_lock:
+                    self._estop_active = False
+            return list(self._shutdown_results_by_alias.values())
+
+    def emergency_stop(self) -> list[tuple[str, str, str]]:
+        """실행 중인 워크플로우의 활성 버스·장비 경로로 버스별 병렬 ESTOP safe_off를 수행한다."""
+        return self.latch_emergency_stop().shutdown()
+
     def _set_status(self, node_id: str, text: str) -> None:
         if self.status_callback is not None:
             self.status_callback(node_id, text)
 
-    def _notify_output(self, driver_name: str, is_on: bool) -> None:
+    def _notify_output(self, driver_name: str, is_on: bool | None) -> None:
         if self.output_callback is not None:
             self.output_callback(driver_name, is_on)
 
@@ -1487,6 +1576,8 @@ class WorkflowExecutor:
         """
         drv_name = _dev_key_driver(dev_key)
         with self._dev_lock:
+            if not self._manual_control_ready or (on and self._estop_active):
+                return False
             dev = self._active_devices.get(dev_key)
             hold_entries = [
                 (nid, mode, params, meta)
@@ -1521,6 +1612,8 @@ class WorkflowExecutor:
                         restored_msg = f" (복원 {target_v:g} V)"
                 dev.output(True)
                 with self._dev_lock:
+                    if not self._manual_control_ready or self._active_devices.get(dev_key) is not dev:
+                        return False
                     self._output_state[dev_key] = True
                 self.log(f"  [토글 ON] {dev_key}{restored_msg}")
                 self._notify_output(dev_key, True)
@@ -1530,6 +1623,8 @@ class WorkflowExecutor:
 
             dev.safe_off(reason="user_toggle_off")
             with self._dev_lock:
+                if not self._manual_control_ready or self._active_devices.get(dev_key) is not dev:
+                    return False
                 self._output_state[dev_key] = False
             self.log(f"  [토글 OFF] {dev_key}")
             self._notify_output(dev_key, False)
@@ -1622,7 +1717,16 @@ class WorkflowExecutor:
                     req_roles.setdefault(alias, role)
 
         bm = BusManager()
+        with self._shutdown_lock, self._dev_lock:
+            already_estopped = self._estop_active or evt.is_set()
+            self._shutdown_results_by_alias = {}
+            self._active_bus_manager = bm
+            self._active_abort_event = evt
+            self._manual_control_ready = False
+            if already_estopped:
+                self._estop_active = True
         devices: dict[str, Any] = {}
+        opened_aliases: list[str] = []
         run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19] + "_studio"
         status = "failed"
         summary: dict[str, Any] = {"workflow": self.graph.name, "nodes_run": 0, "hold_active": [], "free_live": []}
@@ -1632,7 +1736,17 @@ class WorkflowExecutor:
         summary_lock = threading.Lock()
         store_lock = threading.Lock()
 
+        def _on_device_open(alias: str, dev: Any) -> None:
+            with self._dev_lock:
+                self._active_devices[alias] = dev
+                self._output_state[alias] = False
+                opened_aliases.append(alias)
+
         try:
+            if already_estopped:
+                bm.emergency_cancel_all(latch=True)
+                status = "aborted"
+                raise RuntimeError("실행 중단 요청됨")
             devices = resolve_devices(
                 required_roles=req_roles,
                 registry=self.drv_reg,
@@ -1641,10 +1755,14 @@ class WorkflowExecutor:
                 mode="auto",
                 bindings=bindings,
                 sim=sim,
+                on_open=_on_device_open,
+                abort_event=evt,
             )
             with self._dev_lock:
-                self._active_devices = dict(devices)
-                self._output_state = {k: False for k in devices}
+                if evt.is_set() or self._estop_active:
+                    status = "aborted"
+                    raise RuntimeError("실행 중단 요청됨")
+                self._manual_control_ready = True
                 self._hold_nodes.clear()
                 self._free_live_nodes.clear()
                 self._paused_drivers.clear()
@@ -1953,33 +2071,28 @@ class WorkflowExecutor:
             summary["error"] = str(e)
             raise
         finally:
+            with self._dev_lock:
+                self._manual_control_ready = False
+            bm.emergency_cancel_all(latch=True)
             poll_stop.set()
             if poll_thread is not None:
                 poll_thread.join(timeout=2.0)
-            # 전체 워크플로우 종료/오류/중단 시 Hold 장비 포함 모든 장비 일괄 safe_off()
-            for alias, d in devices.items():
-                try:
-                    ok = d.safe_off(reason=status)
-                    if not ok:
-                        self.log(f"!! [{alias}] safe_off() 확인 실패 !!")
-                except Exception as e:  # noqa: BLE001
-                    self.log(f"!! [{alias}] safe_off() 오류: {e} !!")
+            # 전체 워크플로우 종료/오류/중단 시 Hold 장비 포함 모든 장비 단일 소유 safe_off() 후 종료
             with self._dev_lock:
-                self._active_devices.clear()
-                self._output_state.clear()
-                self._hold_nodes.clear()
-                self._free_live_nodes.clear()
-                self._paused_drivers.clear()
-            for alias in devices:
-                self._notify_output(alias, False)
+                final_reason = "estop" if self._estop_active else status
+                hold_dev_by_nid = {nid: dkey for nid, (dkey, _, _, _) in self._hold_nodes.items()}
+            self._shutdown_active_devices(reason=final_reason, close_after=True)
+            with self._shutdown_lock:
+                status_by_alias = {
+                    alias: st for alias, (_dn, _ad, st) in self._shutdown_results_by_alias.items()
+                }
+            for alias in opened_aliases:
+                st = status_by_alias.get(alias, "unverified")
+                self._notify_output(alias, False if st in ("verified_off", "passive") else None)
             for nid in summary.get("hold_active", []):
-                self._set_status(nid, "OFF (safe_off)")
-            for d in devices.values():
-                try:
-                    d.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            bm.close_all()
+                alias = hold_dev_by_nid.get(nid)
+                st = status_by_alias.get(alias, "unverified") if alias else "unverified"
+                self._set_status(nid, "OFF (safe_off)" if st in ("verified_off", "passive") else "OFF 미확인")
             if run_created:
                 try:
                     self.store.finish_run(run_id, status, summary)

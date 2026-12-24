@@ -178,5 +178,6 @@ class Driver(BaseDriver):
 
     def safe_off(self, reason: str = "finish") -> bool:
         # 수동 검출기(출력 없음)
-        self.transport.worker.emergency_cancel(self.device_id)
-        return True
+        with self.transport.worker.emergency_stop(self.device_id, keep_latched=(reason == "estop")):
+            self.last_safe_off_status = "passive"
+            return True

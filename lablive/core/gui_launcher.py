@@ -18,9 +18,8 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
 
 from .. import __version__, config
-from .bench import SIM_DEVICES, load_bench, save_bench, scan_all_buses
-from .bus import BusManager
-from .driver import DriverRegistry
+from .bench import SIM_DEVICES, emergency_shutdown, load_bench, save_bench, scan_all_buses
+from .driver import DriverRegistry, safe_off_status_label
 from .export import export_runs
 from .recipe import Recipe, RecipeRegistry, RecipeRunner, RunAbortedError, coerce_param
 from .safety import LimitsStore, SafetyGate, SafetyReport
@@ -211,6 +210,7 @@ class RunTab(ttk.Frame):
         self._param_specs: list[Any] = []
         self._current_recipe: Recipe | None = None
         self._abort_event: threading.Event | None = None
+        self._active_runner: RecipeRunner | None = None
         self._running = False
         self._last_report = SafetyReport()
 
@@ -452,14 +452,16 @@ class RunTab(ttk.Frame):
         self.run_state_lbl.config(text="실행 중...")
         self.append_log(f"=== [{recipe.name}] 실행 시작 (sim={self.app.sim}) ===")
 
+        runner = RecipeRunner(
+            self.app.drv_reg,
+            self.app.store,
+            self.app.limits,
+            self.app.bench_path,
+            log=lambda line: self.app.post_ui(lambda s=str(line): self.append_log(s)),
+        )
+        self._active_runner = runner
+
         def _worker() -> None:
-            runner = RecipeRunner(
-                self.app.drv_reg,
-                self.app.store,
-                self.app.limits,
-                self.app.bench_path,
-                log=lambda line: self.app.post_ui(lambda s=str(line): self.append_log(s)),
-            )
             try:
                 run_id, summary, status = runner.execute(
                     recipe=recipe,
@@ -480,6 +482,8 @@ class RunTab(ttk.Frame):
                 self.app.post_ui(lambda err=e: self._on_run_done(f"[ABORTED] {err}", "aborted"))
             except Exception as e:  # noqa: BLE001
                 self.app.post_ui(lambda err=e: self._on_run_done(f"[FAILED] {type(err).__name__}: {err}", "failed"))
+            finally:
+                self._active_runner = None
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -954,33 +958,18 @@ class PlatformApp(tk.Tk):
 
     def trigger_estop(self) -> None:
         self.run_tab.stop_run()
+        runner = self.run_tab._active_runner
+        request = runner.latch_emergency_stop() if runner is not None else None
+        operator = self.run_tab.operator_var.get().strip() or "gui"
         self.run_tab.append_log("!! 비상 OFF (ESTOP) 실행 중 !!")
 
         def _worker() -> None:
-            bm = BusManager()
-            results: list[str] = []
-            ok_all = True
-            try:
-                hits = scan_all_buses(self.drv_reg, sim=self.sim)
-                for h in hits:
-                    drv_name = h.get("driver")
-                    if not drv_name:
-                        continue
-                    roles = h.get("roles") or []
-                    if not any(r in ("source_meter", "pulse_generator") for r in roles):
-                        continue
-                    d = self.drv_reg.open_driver(drv_name, h["address"], bm, sim=self.sim)
-                    try:
-                        ok = d.safe_off(reason="estop")
-                        ok_all &= ok
-                        results.append(f"{drv_name} @ {h['address']}: {'OFF 확인' if ok else '실패!'}")
-                    finally:
-                        d.close()
-            finally:
-                bm.close_all()
+            statuses = emergency_shutdown(self.drv_reg, self.sim, request)
+            ok_all = all(st in ("verified_off", "passive") for _, _, st in statuses)
+            results = [f"{name} @ {addr}: {safe_off_status_label(st)}" for name, addr, st in statuses]
             self.store.log_audit(
                 event_type="estop",
-                operator=self.run_tab.operator_var.get().strip() or "gui",
+                operator=operator,
                 target="all",
                 new_obj={"ok": ok_all},
                 reason="GUI 비상 정지",

@@ -26,9 +26,8 @@ import os
 import sys
 
 from .. import __version__, config
-from ..core.bench import load_bench, save_bench, scan_all_buses
-from ..core.bus import BusManager
-from ..core.driver import DriverRegistry
+from ..core.bench import emergency_shutdown, load_bench, save_bench, scan_all_buses
+from ..core.driver import DriverRegistry, safe_off_status_label
 from ..core.export import export_runs
 from ..core.recipe import RecipeRegistry, RecipeRunner
 from ..core.safety import LimitsStore
@@ -362,26 +361,10 @@ def main(argv=None):
         return 0
 
     if a.cmd == "estop":
-        bm = BusManager()
-        hits = scan_all_buses(drv_reg, sim=a.sim, warn=print)
-        ok_all = True
-        try:
-            for h in hits:
-                drv_name = h.get("driver")
-                if not drv_name:
-                    continue
-                roles = h.get("roles") or []
-                if not any(r in ("source_meter", "pulse_generator") for r in roles):
-                    continue
-                d = drv_reg.open_driver(drv_name, h["address"], bm, sim=a.sim)
-                try:
-                    ok = d.safe_off()
-                    print(f"  ESTOP {drv_name} @ {h['address']}: {'OFF 확인' if ok else '실패!'}")
-                    ok_all &= ok
-                finally:
-                    d.close()
-        finally:
-            bm.close_all()
+        statuses = emergency_shutdown(drv_reg, a.sim, request=None, warn=print)
+        for name, addr, status in statuses:
+            print(f"  ESTOP {name} @ {addr}: {safe_off_status_label(status)}")
+        ok_all = all(status in ("verified_off", "passive") for _, _, status in statuses)
         store.log_audit(event_type="estop", operator="cli", target="all", new_obj={"ok": ok_all}, reason="비상 정지")
         return 0 if ok_all else 1
 

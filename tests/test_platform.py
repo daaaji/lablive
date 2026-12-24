@@ -276,7 +276,13 @@ class MyRecipe(Recipe):
             ),
             0,
         )
-        self.assertEqual(cli_platform.main(h + ["estop", "--sim"]), 0)
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(cli_platform.main(h + ["estop", "--sim"]), 1)
+        self.assertRegex(output.getvalue(), r"hioki3532 @ .*: 미확인")
+        self.assertRegex(output.getvalue(), r"keithley2400 @ .*: OFF 확인")
 
         store = LabStore(self.home / "lablive.db")
         runs = store.list_runs(limit=10)

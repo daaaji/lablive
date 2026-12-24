@@ -58,9 +58,8 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__, config
-from .bench import load_bench, scan_all_buses
-from .bus import BusManager
-from .driver import DriverRegistry
+from .bench import emergency_shutdown, load_bench, scan_all_buses
+from .driver import DriverRegistry, safe_off_status_label
 from .flow import (
     FlowEdge,
     FlowEngine,
@@ -660,12 +659,12 @@ class StudioWindow(QMainWindow):
         self._observed_keys: set[str] = set()
         self._plot_queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._status_queue: queue.Queue[tuple[str, str]] = queue.Queue()
-        self._output_queue: queue.Queue[tuple[str, bool]] = queue.Queue()
+        self._output_queue: queue.Queue[tuple[str, bool | None]] = queue.Queue()
         self._warn_queue: queue.Queue[str] = queue.Queue()
         self._log_queue: queue.Queue[str] = queue.Queue()
         self._abort_event: threading.Event | None = None
         self._active_executor: WorkflowExecutor | None = None
-        self._driver_output_state: dict[str, bool] = {}
+        self._driver_output_state: dict[str, bool | None] = {}
         self._toolbar_toggles: dict[str, QPushButton] = {}
         self._insp_toggle_btn: QPushButton | None = None
         self._insp_toggle_drv: str | None = None
@@ -974,11 +973,12 @@ class StudioWindow(QMainWindow):
                 out.append(a)
         return out
 
-    def _device_toggle_label(self, dev_key: str, is_on: bool) -> str:
+    def _device_toggle_label(self, dev_key: str, is_on: bool | None) -> str:
+        state_txt = "미확인" if is_on is None else ("ON" if is_on else "OFF")
         if "@" in dev_key:
             drv, addr = dev_key.split("@", 1)
-            return f"{DRIVER_LABELS.get(drv, drv)} ({self._short_addr(addr)}) 출력: {'ON' if is_on else 'OFF'}"
-        return f"{DRIVER_LABELS.get(dev_key, dev_key)} 출력: {'ON' if is_on else 'OFF'}"
+            return f"{DRIVER_LABELS.get(drv, drv)} ({self._short_addr(addr)}) 출력: {state_txt}"
+        return f"{DRIVER_LABELS.get(dev_key, dev_key)} 출력: {state_txt}"
 
     def _node_inline_lines(self, node: FlowNode) -> tuple[str, str]:
         if node.kind in ("instrument", "control"):
@@ -1033,7 +1033,9 @@ class StudioWindow(QMainWindow):
         self._rebuild_output_toggles()
         self._rebuild_plot_widgets()
 
-    def _toggle_btn_style(self, is_on: bool) -> str:
+    def _toggle_btn_style(self, is_on: bool | None) -> str:
+        if is_on is None:
+            return "background-color:#f59e0b;color:#111111;font-weight:bold;border:1px solid #b45309;padding:3px 10px;"
         if is_on:
             return "background-color:#16a34a;color:#ffffff;font-weight:bold;border:1px solid #15803d;padding:3px 10px;"
         return "background-color:#ffffff;color:#111111;border:1px solid #111111;padding:3px 10px;"
@@ -1051,37 +1053,39 @@ class StudioWindow(QMainWindow):
                 if drv in OUTPUT_CAPABLE_DRIVERS and dev_key not in seen:
                     seen.append(dev_key)
         for dev_key in seen:
-            is_on = bool(self._driver_output_state.get(dev_key, False))
+            is_on = self._driver_output_state.get(dev_key, False)
             btn = QPushButton(self._device_toggle_label(dev_key, is_on))
             btn.setCheckable(True)
-            btn.setChecked(is_on)
+            btn.setChecked(bool(is_on))
             btn.setEnabled(self._running)
             btn.setStyleSheet(self._toggle_btn_style(is_on))
             btn.toggled.connect(lambda checked, dk=dev_key: self.toggle_driver_output(dk, checked))
             self._toggle_lay.addWidget(btn)
             self._toolbar_toggles[dev_key] = btn
 
-    def _sync_toggle_ui(self, dev_key: str, is_on: bool) -> None:
+    def _sync_toggle_ui(self, dev_key: str, is_on: bool | None) -> None:
         lbl = self._device_toggle_label(dev_key, is_on)
         style = self._toggle_btn_style(is_on)
+        checked = bool(is_on) if is_on is not None else False
         tb_btn = self._toolbar_toggles.get(dev_key)
         if tb_btn is not None:
             tb_btn.blockSignals(True)
-            tb_btn.setChecked(is_on)
+            tb_btn.setChecked(checked)
             tb_btn.setText(lbl)
             tb_btn.setStyleSheet(style)
             tb_btn.blockSignals(False)
         if self._insp_toggle_btn is not None and self._insp_toggle_drv == dev_key:
             self._insp_toggle_btn.blockSignals(True)
-            self._insp_toggle_btn.setChecked(is_on)
-            self._insp_toggle_btn.setText(f"출력: {'ON' if is_on else 'OFF'}")
+            self._insp_toggle_btn.setChecked(checked)
+            insp_txt = "미확인" if is_on is None else ("ON" if is_on else "OFF")
+            self._insp_toggle_btn.setText(f"출력: {insp_txt}")
             self._insp_toggle_btn.setStyleSheet(style)
             self._insp_toggle_btn.blockSignals(False)
 
     def toggle_driver_output(self, driver_name: str, turn_on: bool) -> None:
         ex = self._active_executor
         if ex is None:
-            self._sync_toggle_ui(driver_name, False)
+            self._sync_toggle_ui(driver_name, self._driver_output_state.get(driver_name))
             return
 
         def _do() -> None:
@@ -1089,7 +1093,8 @@ class StudioWindow(QMainWindow):
                 ex.set_device_output(driver_name, turn_on)
             except Exception as e:  # noqa: BLE001
                 self._log_queue.put(f"[토글 오류:{driver_name}] {e}")
-                self._output_queue.put((driver_name, not turn_on))
+                if ex is self._active_executor:
+                    self._output_queue.put((driver_name, None))
 
         threading.Thread(target=_do, daemon=True).start()
 
@@ -1435,10 +1440,11 @@ class StudioWindow(QMainWindow):
 
             if node.kind == "instrument" and drv in OUTPUT_CAPABLE_DRIVERS:
                 dev_key = node_device_key(node)[0]
-                is_on = bool(self._driver_output_state.get(dev_key, False))
-                tbtn = QPushButton(f"출력: {'ON' if is_on else 'OFF'}")
+                is_on = self._driver_output_state.get(dev_key, False)
+                state = "미확인" if is_on is None else ("ON" if is_on else "OFF")
+                tbtn = QPushButton(f"출력: {state}")
                 tbtn.setCheckable(True)
-                tbtn.setChecked(is_on)
+                tbtn.setChecked(bool(is_on))
                 tbtn.setEnabled(self._running)
                 tbtn.setStyleSheet(self._toggle_btn_style(is_on))
                 tbtn.toggled.connect(lambda checked, dk=dev_key: self.toggle_driver_output(dk, checked))
@@ -1655,8 +1661,11 @@ class StudioWindow(QMainWindow):
                 self.btn_run.setEnabled(True)
                 self.btn_stop.setEnabled(False)
                 for drv_k, btn in self._toolbar_toggles.items():
-                    self._driver_output_state[drv_k] = False
-                    self._sync_toggle_ui(drv_k, False)
+                    if self._driver_output_state.get(drv_k) is None:
+                        self._sync_toggle_ui(drv_k, None)
+                    else:
+                        self._driver_output_state[drv_k] = False
+                        self._sync_toggle_ui(drv_k, False)
                     btn.setEnabled(False)
                 if self._insp_toggle_btn is not None:
                     self._insp_toggle_btn.setEnabled(False)
@@ -1700,28 +1709,28 @@ class StudioWindow(QMainWindow):
         self.btn_run.setEnabled(False)
         self.btn_stop.setEnabled(True)
         for drv_k, btn in self._toolbar_toggles.items():
-            self._driver_output_state[drv_k] = False
-            self._sync_toggle_ui(drv_k, False)
+            self._sync_toggle_ui(drv_k, self._driver_output_state.setdefault(drv_k, False))
             btn.setEnabled(True)
         if self._insp_toggle_btn is not None:
             self._insp_toggle_btn.setEnabled(True)
         keep_alive_s = 0.2 if self.chk_keep_alive.isChecked() else None
         self._append_log(f"=== Studio 실행 시작: {self.graph.name} (sim={self.sim}) ===")
 
+        ex = WorkflowExecutor(
+            graph=self.graph,
+            engine=self.engine,
+            driver_registry=self.drv_reg,
+            mode_registry=self.mode_reg,
+            store=self.store,
+            limits=self.limits,
+            bench_path=self.bench_path,
+            log=lambda m: self._log_queue.put(str(m)),
+            status_callback=lambda nid, txt: self._status_queue.put((nid, txt)),
+            output_callback=lambda drv, on: self._output_queue.put((drv, on)),
+        )
+        self._active_executor = ex
+
         def _worker() -> None:
-            ex = WorkflowExecutor(
-                graph=self.graph,
-                engine=self.engine,
-                driver_registry=self.drv_reg,
-                mode_registry=self.mode_reg,
-                store=self.store,
-                limits=self.limits,
-                bench_path=self.bench_path,
-                log=lambda m: self._log_queue.put(str(m)),
-                status_callback=lambda nid, txt: self._status_queue.put((nid, txt)),
-                output_callback=lambda drv, on: self._output_queue.put((drv, on)),
-            )
-            self._active_executor = ex
             try:
                 rid, summary, status = ex.execute(
                     sim=self.sim,
@@ -1752,28 +1761,14 @@ class StudioWindow(QMainWindow):
 
     def trigger_estop(self) -> None:
         self.stop_run()
+        ex = self._active_executor
+        request = ex.latch_emergency_stop() if ex is not None else None
         self._log_queue.put("!! 비상 OFF (ESTOP) 실행 중 !!")
 
         def _worker() -> None:
-            bm = BusManager()
-            ok_all = True
-            msgs: list[str] = []
-            try:
-                hits = scan_all_buses(self.drv_reg, sim=self.sim)
-                for h in hits:
-                    drv_name = h.get("driver")
-                    roles = h.get("roles") or []
-                    if not drv_name or not any(r in ("source_meter", "pulse_generator", "impedance_analyzer") for r in roles):
-                        continue
-                    d = self.drv_reg.open_driver(drv_name, h["address"], bm, sim=self.sim)
-                    try:
-                        ok = d.safe_off(reason="estop")
-                        ok_all &= ok
-                        msgs.append(f"{drv_name}@{h['address']}: {'OFF' if ok else 'FAIL'}")
-                    finally:
-                        d.close()
-            finally:
-                bm.close_all()
+            statuses = emergency_shutdown(self.drv_reg, self.sim, request)
+            ok_all = all(st in ("verified_off", "passive") for _, _, st in statuses)
+            msgs = [f"{name} @ {addr}: {safe_off_status_label(st)}" for name, addr, st in statuses]
             self.store.log_audit(event_type="estop", operator="studio", target="all", new_obj={"ok": ok_all}, reason="Studio ESTOP")
             self._log_queue.put("ESTOP: " + (", ".join(msgs) if msgs else "대상 장비 없음"))
 

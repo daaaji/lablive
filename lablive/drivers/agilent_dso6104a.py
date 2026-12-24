@@ -123,9 +123,11 @@ class Driver(BaseDriver):
         self.raw_write(":RUN", priority=Priority.CONTROL)
 
     def safe_off(self, reason: str = "finish") -> bool:
-        self.transport.worker.emergency_cancel(self.device_id)
-        try:
-            self.raw_write(":RUN", priority=Priority.EMERGENCY)
-            return True
-        except Exception:  # noqa: BLE001
-            return False
+        with self.transport.worker.emergency_stop(self.device_id, keep_latched=(reason == "estop")):
+            try:
+                self.raw_write(":RUN", priority=Priority.EMERGENCY)
+                self.last_safe_off_status = "unverified"
+                return True
+            except Exception:  # noqa: BLE001
+                self.last_safe_off_status = "failed"
+                return False

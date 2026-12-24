@@ -110,13 +110,14 @@ class Driver(BaseDriver):
 
     def safe_off(self, reason: str = "finish") -> bool:
         """EMERGENCY 우선순위로 OUT1/OUT2를 모두 끄고 확인."""
-        self.transport.worker.emergency_cancel(self.device_id)
         ok = True
-        for ch in (1, 2):
-            try:
-                self.raw_write(f":OUTP{ch} OFF", priority=Priority.EMERGENCY)
-                if not self.raw_query(f":OUTP{ch}?", priority=Priority.EMERGENCY).strip().endswith("0"):
+        with self.transport.worker.emergency_stop(self.device_id, keep_latched=(reason == "estop")):
+            for ch in (1, 2):
+                try:
+                    self.raw_write(f":OUTP{ch} OFF", priority=Priority.EMERGENCY)
+                    if not self.raw_query(f":OUTP{ch}?", priority=Priority.EMERGENCY).strip().endswith("0"):
+                        ok = False
+                except Exception:  # noqa: BLE001
                     ok = False
-            except Exception:  # noqa: BLE001
-                ok = False
+        self.last_safe_off_status = "verified_off" if ok else "failed"
         return ok

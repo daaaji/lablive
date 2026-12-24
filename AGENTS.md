@@ -15,7 +15,7 @@
 
 ## 변경 검증
 
-- 저장소 루트에서 [개발 환경](README.md)을 준비합니다. 관련 단위 테스트는 `python -m unittest discover`로 실행해 대상 테스트가 실제로 수집됐는지 확인합니다. Studio 변경은 `lablive studio --sim`으로 재현합니다.
+- 저장소 루트에서 [개발 환경](README.md)을 준비합니다. 관련 단위 테스트는 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v`로 실행해 대상 테스트가 실제로 수집됐는지 확인합니다. Studio 변경은 `lablive studio --sim`으로 재현합니다.
 - 장비 출력과 중단 동작은 모의 장비에서 먼저 확인합니다. 시뮬레이션 결과와 실장비 검증 결과를 구분해 기록합니다.
 - 완료 조건을 검증한 항목은 해당 문서에서 체크하고 테스트 이름이나 커밋을 남깁니다. 우선순위별 목록은 한 곳에서만 관리합니다.
 - 과거의 결정이나 오류 원인이 필요하면 [개발 기록](DEVELOPMENT_LOG.md)에서 찾아봅니다. 장기 확장 항목은 [로드맵](docs/ROADMAP.md)에 둡니다.

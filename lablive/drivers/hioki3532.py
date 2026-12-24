@@ -273,12 +273,14 @@ class Driver(BaseDriver):
 
     def safe_off(self, reason: str = "finish") -> bool:
         """최소 테스트 신호(0.010 V 개방전압 모드) 및 내부 트리거로 안전 복귀."""
-        self.transport.worker.emergency_cancel(self.device_id)
-        try:
-            self.raw_write(":LEV V", priority=Priority.EMERGENCY)
-            self.raw_write(":LEV:VOLT 0.010", priority=Priority.EMERGENCY)
-            self.raw_write(":TRIG INT", priority=Priority.EMERGENCY)
-            self._trig_mode = "INT"
-            return True
-        except Exception:  # noqa: BLE001
-            return False
+        with self.transport.worker.emergency_stop(self.device_id, keep_latched=(reason == "estop")):
+            try:
+                self.raw_write(":LEV V", priority=Priority.EMERGENCY)
+                self.raw_write(":LEV:VOLT 0.010", priority=Priority.EMERGENCY)
+                self.raw_write(":TRIG INT", priority=Priority.EMERGENCY)
+                self._trig_mode = "INT"
+                self.last_safe_off_status = "unverified"
+                return True
+            except Exception:  # noqa: BLE001
+                self.last_safe_off_status = "failed"
+                return False

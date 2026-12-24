@@ -9,6 +9,19 @@
 - [ ] 같은 스텝에서 같은 물리 채널에 서로 다른 설정을 쓰는 노드 두 개를 배치한다. 명시적인 순서나 제어권 이전이 없으면 실행 전에 두 노드를 표시하고 출력을 막는다. 다른 채널은 장비가 독립 제어를 지원하는 경우에만 허용한다.
 - [ ] ESTOP 이후 이전 실행의 대기 명령과 수동 토글로 출력이 다시 켜지지 않는지 확인한다. 종료 확인 실패를 UI·로그·알림 모두에서 ‘미확인’으로 유지한다.
 
+## 모의 장비 회귀 검증 (2026-12-24)
+
+- [x] 모의 VISA에서 활성 GPIB 보드의 추가 장비 검색과 OFF는 활성 종료 후에 시작한다. 독립 보드의 OFF는 그동안 진행한다. `test_shared_bus_probes_and_off_follow_active_shutdown`
+- [x] 연결 중인 장비의 등록을 최대 5초 기다린다. 시간 초과 시 해당 버스는 추가 검색을 건너뛰고 미확인으로 기록한다. `test_open_timeout_keeps_shared_bus_unprobed`
+- [x] 외부 중단 이벤트 없이 새 러너와 워크플로우에 직접 요청한 ESTOP이 첫 실행의 장비 연결을 차단한다. `test_pre_start_estop_prevents_smu_iv_output_on_and_workflow_start`
+- [x] CLI에서도 Keithley의 OFF 확인과 Hioki의 미확인을 구분한다. `test_cli_recipes_store_and_multisheet_export`
+- [x] 다른 버스의 종료가 지연돼도 이미 OFF된 장비의 수동 ON과 진행 중이던 ON 제출을 차단한다. `test_final_shutdown_blocks_new_and_in_progress_toggles`
+- [x] 활성 버스 종료를 기다리지 않고 별도 버스의 출력 장비를 정지한다. 연결 중인 주소는 중복 제어하지 않고 결과가 없으면 미확인으로 남긴다. `test_discovery_stops_unowned_bus_while_active_shutdown_waits`
+- [x] Studio에서 실행 종료 후 툴바와 검사창을 다시 만들어도 미확인 표시를 유지한다. `test_studio_rebuild_preserves_unverified_output`
+- [x] 종료 후 도착한 ESTOP이 같은 러너의 다음 실행을 중단하지 않는다. `test_rerun_succeeds_after_estop_cleanup`
+
+실장비의 출력 차단 시간과 실제 장비 주소 매핑은 현장에서 별도로 확인한다.
+
 ## 실패한 회차 처리
 
 - [ ] 모의 통신 오류를 주입해 마지막 저장 지점·부분 데이터·실패한 그룹 경로·오류 원인·장비별 종료 확인 결과를 보존한다. 프로그램을 다시 열어도 장비 명령이 자동 실행되지 않아야 한다.

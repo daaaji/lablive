@@ -164,6 +164,31 @@ class TestFlowAndStudio(unittest.TestCase):
         eng_iv.push_source("src_iv", {"set_I_A": 0.01, "meas_V": 6.2, "meas_I_A": 0.01})
         self.assertAlmostEqual(eng_iv.sink_buffers["sink_origin"][0]["P_W"], 0.062)
 
+    def test_studio_rebuild_preserves_unverified_output(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+            from lablive.core.studio import StudioWindow, node_device_key
+        except ImportError as e:
+            self.skipTest(f"PySide6/pyqtgraph 없음: {e}")
+
+        app = QApplication.instance() or QApplication([])
+        win = StudioWindow(home=str(self.home), sim=True)
+        try:
+            node = win.graph.nodes["inst_2400"]
+            key = node_device_key(node)[0]
+            win._output_queue.put((key, None))
+            win._log_queue.put("__RUN_DONE__")
+            win._flush_queues()
+            win._rebuild_output_toggles()
+            win._rebuild_inspector(node.id)
+            for button in (win._toolbar_toggles[key], win._insp_toggle_btn):
+                self.assertIn("미확인", button.text())
+                self.assertFalse(button.isChecked())
+                self.assertEqual(button.styleSheet(), win._toggle_btn_style(None))
+        finally:
+            win.close()
+            app.processEvents()
+
     def test_studio_window_smoke(self):
         try:
             from PySide6.QtWidgets import QApplication
