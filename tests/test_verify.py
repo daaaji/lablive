@@ -31,7 +31,10 @@ class TestVerify(unittest.TestCase):
             scan.assert_not_called()
         self.assertEqual(rc, 1)
         results = {d["alias"]: d["result"] for d in devices}
-        self.assertEqual(results, dict(smu="PASS", pulser="PASS", scope="PASS", detector="PASS", lcr="UNVERIFIED"))
+        self.assertEqual(
+            results,
+            dict(smu="PASS", pulser="PASS", scope="PASS", detector="PASS", lcr="UNVERIFIED", mono="PASS"),
+        )
 
     def test_pulser_off_and_readback(self):
         rc, (dev,) = self.run_check("--device", "pulser", "--off")

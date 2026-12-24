@@ -1302,11 +1302,114 @@ def preset_iv_instrument_flow() -> FlowGraph:
     return g
 
 
+def preset_spectral_responsivity_flow() -> FlowGraph:
+    """프리셋: 광 파장/광자 주파수 의존 응답도 (Chromex 250is + 2400 + 1936-R)."""
+    g = FlowGraph("광 파장/f 의존 응답도 (Chromex + 2400 + 1936-R)")
+    g.add_node(
+        FlowNode(
+            id="inst_2400_bias",
+            kind="instrument",
+            title="Keithley 2400",
+            x=40,
+            y=40,
+            step_order=1,
+            config={
+                "driver": "keithley2400",
+                "mode": "dc_bias_hold",
+                "params": {"voltage_v": 0.0, "ilim_a": 0.01, "settle_s": 0.1},
+            },
+            outputs=["record", "set_V", "meas_V", "meas_I_A", "trip"],
+        )
+    )
+    g.add_node(
+        FlowNode(
+            id="inst_1936_pm",
+            kind="instrument",
+            title="Newport 1936-R",
+            x=40,
+            y=210,
+            step_order=2,
+            config={
+                "driver": "newport1936",
+                "mode": "live_monitor",
+                "params": {"units": "W", "lambda_nm": 550},
+            },
+            outputs=["record", "reading", "power_W", "I_pd_A", "lambda_nm", "range_idx"],
+        )
+    )
+    g.add_node(
+        FlowNode(
+            id="inst_chromex_wl",
+            kind="instrument",
+            title="NEO Chromex 250is",
+            x=40,
+            y=380,
+            step_order=3,
+            config={
+                "driver": "chromex250is",
+                "mode": "wavelength_sweep",
+                "params": {
+                    "wl_start_nm": 400.0,
+                    "wl_stop_nm": 800.0,
+                    "wl_step_nm": 20.0,
+                    "grating": 0,
+                    "entrance_slit_um": -1,
+                    "exit_slit_um": -1,
+                    "settle_s": 0.1,
+                },
+            },
+            outputs=["record", "wavelength_nm", "photon_freq_THz", "photon_energy_eV", "grating", "entrance_slit_um", "exit_slit_um"],
+        )
+    )
+    g.add_node(
+        FlowNode(
+            id="math_resp",
+            kind="math",
+            title="광응답도 연산기",
+            x=360,
+            y=260,
+            config={
+                "expr": "photon_freq_THz = 299792.458 / wavelength_nm\nphoton_energy_eV = 1239.841984 / wavelength_nm",
+                "out_name": "photon_freq_THz",
+                "window": 1,
+            },
+            inputs=["in"],
+            outputs=["record", "photon_freq_THz", "photon_energy_eV"],
+        )
+    )
+    g.add_node(
+        FlowNode(
+            id="plot_f",
+            kind="plot",
+            title="2D Plot: E(eV) vs f(THz)",
+            x=660,
+            y=120,
+            config={"mode": "2d", "x_key": "photon_freq_THz", "y_key": "photon_energy_eV", "log_x": False, "log_y": False},
+            inputs=["in"],
+        )
+    )
+    g.add_node(
+        FlowNode(
+            id="sink_origin",
+            kind="sink",
+            title="Origin 내보내기 버퍼",
+            x=660,
+            y=320,
+            inputs=["in"],
+        )
+    )
+    g.add_edge("inst_chromex_wl", "record", "math_resp", "in")
+    g.add_edge("math_resp", "record", "plot_f", "in")
+    g.add_edge("math_resp", "record", "sink_origin", "in")
+    return g
+
+
 _BUILTIN_PRESETS: dict[str, Callable[[], FlowGraph]] = {
     "3532-50 C-f Sweep": preset_cf_instrument_flow,
     "2400 DC Bias (9268) + 3532-50 C-f": preset_bias_cf_flow,
     "2400 Voltage Segment Sweep": preset_segment_sweep_flow,
     "SMU I-V + 전력 연산": preset_iv_instrument_flow,
+    "광 파장/f 의존 응답도 (Chromex + 2400 + 1936-R)": preset_spectral_responsivity_flow,
 }
 
 

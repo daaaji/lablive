@@ -13,6 +13,7 @@
 | `642a0d1` | `run_samples` 트랜잭션 기반 부분 데이터 보존, `SeriesBuffer`, 실패 그룹 경로·종료 결과 기록, `guard_cleanup` 예외 격리 및 `BEGIN IMMEDIATE` 쓰기 일관성 | `tests/test_partial_runs.py` |
 | `b840b65` | 대상 지정 진단 CLI `lablive verify` (`report.json`/`summary.csv`, 잔여 워커 보고), 커밋 후 격리 호출 `LabStore(on_failure=...)` 확장 지점 | `tests/test_verify.py` |
 | `c614af1` | Newport 1936-R 전원 투입 직후 `ECHO 1` 응답 시 `Driver.idn()`에서 `echo_off()` 후 재조회하도록 자동 복구 | `test_newport1936_idn_recovers_from_echo_on` |
+| `chromex250is` | NEO Chromex 250is 드라이버(`QM` 프레이밍, 영구/보정 명령 차단, 0 nm 미이동 `passive` 안전 종료), FT2232H 전용 탐색, `SIM-MONO`, Studio 모드 3종, `spectral_responsivity` 레시피·프리셋 | `tests/test_chromex.py` |
 
 전체 모의 회귀 검증: `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` — 91건 수집 / 91 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`27.146s`). 1차 현장 실장비 검증 결과와 잔여 미검증 범위는 [안전 검증](SAFETY.md)에 있다.
 

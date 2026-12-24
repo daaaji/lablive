@@ -21,6 +21,7 @@ MODELS = {
     "agilent_dso6104a": r"(?:AGILENT|KEYSIGHT)[^,]*,\s*(?:DSO)?6104A\s*,",
     "hioki3532": r"HIOKI[^,]*,\s*3532(?:-50|,50)(?:,|$)",
     "newport1936": r"NEWPORT[ ,]+1936(?:-R)?\b",
+    "chromex250is": r"NEO,\s*NEOCHROMEX250IS\b",
 }
 OUTPUTS = {"keithley2400": (":OUTP",), "agilent81110a": (":OUTP1", ":OUTP2")}
 

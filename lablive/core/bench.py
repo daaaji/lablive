@@ -136,6 +136,13 @@ SIM_DEVICES = [
         "transport": "gpib",
         "idn": "HIOKI,3532,50,V01.01",
     },
+    {
+        "alias": "mono",
+        "driver": "chromex250is",
+        "address": "SIM-MONO",
+        "transport": "rs232",
+        "idn": "NEO,NEOCHROMEX250IS,FW1.021",
+    },
 ]
 
 
@@ -245,6 +252,8 @@ def _scan_serial(
     probes = []
     seen_bauds: set[tuple[str, int]] = set()
     for spec in registry.list():
+        if spec.name == "chromex250is":
+            continue
         if "rs232" in spec.transports and spec.match_idn:
             baud = int(spec.defaults.get("baud", 9600))
             key = spec.match_idn[0].upper()
@@ -283,6 +292,88 @@ def _scan_serial(
     return out
 
 
+def _scan_chromex(
+    registry: DriverRegistry,
+    skip_addresses: set[str] | None = None,
+    eligible: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """FTDI FT2232H (VID 0403 / PID 6010) 포트에만 읽기 전용 QM을 보내 Chromex 250is 탐색."""
+    out: list[dict[str, Any]] = []
+    try:
+        spec = registry.get("chromex250is")
+    except KeyError:
+        return out
+    try:
+        import time
+
+        import serial
+        import serial.tools.list_ports
+
+        from ..drivers.chromex250is import (
+            FT2232H_PID,
+            FTDI_VID,
+            PROBE_MARKERS,
+            clean_prompt_response,
+            parse_qm_config,
+        )
+    except Exception:  # noqa: BLE001
+        return out
+    skip = {s.upper() for s in (skip_addresses or set())}
+    try:
+        ports = list(serial.tools.list_ports.comports())
+    except Exception:  # noqa: BLE001
+        return out
+    for p in ports:
+        if p.vid != FTDI_VID or p.pid != FT2232H_PID:
+            continue
+        dev_name = str(p.device)
+        if dev_name.upper() in skip or (eligible is not None and not eligible(dev_name)):
+            continue
+        ser = None
+        try:
+            ser = serial.Serial(dev_name, 115200, timeout=0.1, write_timeout=1.0)
+            time.sleep(0.1)
+            ser.reset_input_buffer()
+            ser.write(b"QM\r")
+            buf = b""
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 1.5:
+                chunk = ser.read(4096)
+                if chunk:
+                    buf += chunk
+                    if buf.rstrip(b"\r\n \t").endswith(b">"):
+                        break
+            text = clean_prompt_response("QM", buf.decode("ascii", "replace"))
+            up = text.upper()
+            if not any(m in up for m in PROBE_MARKERS):
+                continue
+            cfg = parse_qm_config(text)
+            model = cfg.get("Model Name", "").strip()
+            fw = cfg.get("Firmware Version", "").strip()
+            if not model:
+                continue
+            idn = f"NEO,{model},FW{fw}" if fw else f"NEO,{model}"
+            out.append(
+                {
+                    "address": dev_name,
+                    "transport": "rs232",
+                    "desc": p.description or "FT2232H",
+                    "idn": idn,
+                    "driver": spec.name,
+                    "roles": list(spec.roles),
+                }
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        finally:
+            if ser is not None:
+                try:
+                    ser.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return out
+
+
 def scan_all_buses(
     registry: DriverRegistry,
     sim: bool = False,
@@ -311,7 +402,11 @@ def scan_all_buses(
             )
         return out
     results = _scan_visa(registry, warn=warn, skip_addresses=skip_addresses, eligible=eligible)
-    results += _scan_serial(registry, skip_addresses, eligible)
+    cx_hits = _scan_chromex(registry, skip_addresses, eligible)
+    cx_addrs = {h["address"].upper() for h in cx_hits}
+    merged_skip = {s.upper() for s in (skip_addresses or set())} | cx_addrs
+    results += _scan_serial(registry, merged_skip or None, eligible)
+    results += cx_hits
     return results
 
 

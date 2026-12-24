@@ -695,6 +695,17 @@ class SimBusTransport(BaseBusTransport):
             "h_mr0": 5,
             "h_mr1": 0,
             "h_head": False,
+            "chromex": {
+                "model": "NEOCHROMEX250IS",
+                "firmware": "1.021",
+                "grating": 3,
+                "wavelength": 550.0,
+                "entrance_slit": 20,
+                "exit_slit": 20,
+                "scan_speed": 10.0,
+                "exit_mirror": "Front",
+                "max_wl": {1: 3220.0, 2: 1610.0, 3: 1610.0},
+            },
         }
 
     def clear(self, priority: Priority = Priority.CONTROL) -> None:
@@ -829,6 +840,8 @@ class SimBusTransport(BaseBusTransport):
             return self._dso6104(cmd)
         if self.kind == "hioki3532":
             return self._h3532(cmd)
+        if self.kind == "chromex250is":
+            return self._chromex(cmd)
         if cmd == "*IDN?":
             return f"SIM,{self.kind.upper()},0000,1.0"
         return ""
@@ -1229,3 +1242,121 @@ class SimBusTransport(BaseBusTransport):
             if on:
                 parts.append(f"{k} {formatted}" if st["h_head"] else formatted)
         return ",".join(parts)
+
+    def _chromex(self, c: str) -> str:
+        cx = self._state["chromex"]
+        s = (c or "").strip()
+        if not s:
+            return ""
+        parts = s.split(None, 1)
+        head = parts[0].upper()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if head == "QM":
+            return "\n".join(
+                [
+                    f" Firmware Version               :{cx['firmware']}",
+                    f" Model Name                     :{cx['model']}",
+                    " Design Angle                   :26.8",
+                    " Power Up Configuration         :User data",
+                    " Turret ID                      :1",
+                    " Grating 1 ID                   :600",
+                    " Grating 1 Blaze Wavelength     :300",
+                    " Grating 1 Default Wavelength   :0.00",
+                    " Grating 1 Maximum Wavelength   :3220.00",
+                    " Grating 1 Default Scan Speed   :10",
+                    " Grating 1 Maximum Scan Speed   :2000",
+                    " Grating 2 ID                   :1200",
+                    " Grating 2 Blaze Wavelength     :500",
+                    " Grating 2 Default Wavelength   :0.00",
+                    " Grating 2 Maximum Wavelength   :1610.00",
+                    " Grating 2 Default Scan Speed   :10",
+                    " Grating 2 Maximum Scan Speed   :1000",
+                    " Grating 3 ID                   :1200",
+                    " Grating 3 Blaze Wavelength     :750",
+                    " Grating 3 Default Wavelength   :0.00",
+                    " Grating 3 Maximum Wavelength   :1610.00",
+                    " Grating 3 Default Scan Speed   :10",
+                    " Grating 3 Maximum Scan Speed   :1000",
+                    f" Current Grating                :{cx['grating']}",
+                    " Default Grating                :3",
+                    f" Current Wavelength             :{cx['wavelength']:.2f}",
+                    f" Current Scan Speed             :{cx['scan_speed']:g}",
+                    f" Current Entrance Slit Width    :{cx['entrance_slit']}",
+                    " Default Entrance Slit Width    :20",
+                    f" Current Exit Slit Width        :{cx['exit_slit']}",
+                    " Default Exit Slit Width        :20",
+                    " Current Fliter                 :0",
+                    " Default Filter                 :0",
+                    " Exit Mirror                    :Enable",
+                    f" Exit Mirror Position           :{cx['exit_mirror']}",
+                    " Exit Mirror Default            :Front",
+                    " Entrance Mirror                :Disable",
+                    " Entrance Mirror Position       : -",
+                    " Entrance Mirror Default        : -",
+                ]
+            )
+        if head == "QW":
+            return f"   {cx['wavelength']:.2f}nm"
+        if head == "QS":
+            return f" Current Scan Speed : {cx['scan_speed']:g} nm/min"
+        if head == "QE":
+            return str(cx["entrance_slit"])
+        if head == "QX":
+            return str(cx["exit_slit"])
+        if head == "GW":
+            m = _NUM_RE.search(arg)
+            if not m:
+                return "--ERROR-- Unknown COMMAND."
+            wl = float(m.group())
+            max_wl = float(cx["max_wl"].get(cx["grating"], 1610.0))
+            if wl < 0.0 or wl > max_wl:
+                return "--ERROR-- Out of range."
+            cx["wavelength"] = wl
+            self._shared["chromex_wavelength_nm"] = wl
+            return ""
+        if head == "GS":
+            m = _NUM_RE.search(arg)
+            if not m:
+                return "--ERROR-- Unknown COMMAND."
+            g = int(float(m.group()))
+            if g not in (1, 2, 3):
+                return "--ERROR-- Out of range."
+            cx["grating"] = g
+            return ""
+        if head == "AE":
+            m = _NUM_RE.search(arg)
+            if not m:
+                return "--ERROR-- Unknown COMMAND."
+            val = int(float(m.group()))
+            if val != 0 and not (10 <= val <= 2000):
+                return "--ERROR-- Out of range."
+            cx["entrance_slit"] = val
+            return ""
+        if head == "AX":
+            m = _NUM_RE.search(arg)
+            if not m:
+                return "--ERROR-- Unknown COMMAND."
+            val = int(float(m.group()))
+            if val != 0 and not (10 <= val <= 2000):
+                return "--ERROR-- Out of range."
+            cx["exit_slit"] = val
+            return ""
+        if head == "MS":
+            m = _NUM_RE.search(arg)
+            if not m:
+                return "--ERROR-- Unknown COMMAND."
+            mode = int(float(m.group()))
+            if mode not in (1, 2):
+                return "--ERROR-- Out of range."
+            cx["exit_mirror"] = "Side" if mode == 1 else "Front"
+            return ""
+        if head == "AS":
+            m = _NUM_RE.search(arg)
+            if not m:
+                return "--ERROR-- Unknown COMMAND."
+            spd = float(m.group())
+            if spd <= 0.0:
+                return "--ERROR-- Out of range."
+            cx["scan_speed"] = spd
+            return ""
+        return "--ERROR-- Unknown COMMAND."

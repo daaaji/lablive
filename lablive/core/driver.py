@@ -21,7 +21,7 @@ import yaml
 
 from .bus import BaseBusTransport, BusManager, Priority, SerialBusTransport, SimBusTransport, VisaBusTransport
 
-ROLES = ("source_meter", "optical_detector", "pulse_generator", "oscilloscope", "impedance_analyzer")
+ROLES = ("source_meter", "optical_detector", "pulse_generator", "oscilloscope", "impedance_analyzer", "monochromator")
 
 _SAFE_OFF_LABELS: dict[str, str] = {
     "verified_off": "OFF 확인",

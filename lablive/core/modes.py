@@ -31,6 +31,7 @@ DRIVER_LABELS: dict[str, str] = {
     "newport1936": "Newport 1936-R",
     "agilent81110a": "Agilent 81110A",
     "agilent_dso6104a": "DSO6104A",
+    "chromex250is": "NEO Chromex 250is",
     "control": "제어 / 대기",
 }
 
@@ -40,6 +41,7 @@ DRIVER_ROLES: dict[str, str | None] = {
     "newport1936": "optical_detector",
     "agilent81110a": "pulse_generator",
     "agilent_dso6104a": "oscilloscope",
+    "chromex250is": "monochromator",
     "control": None,
 }
 
@@ -987,6 +989,151 @@ class Dso6104MonitorHoldMode(InstrumentMode):
         return rec
 
 
+def _chromex_record(cx: Any, wl: float, grating: int, ent: int, ext: int) -> dict[str, Any]:
+    from ..drivers.chromex250is import wavelength_to_photon_energy_ev, wavelength_to_photon_freq_thz
+
+    return {
+        "wavelength_nm": wl,
+        "photon_freq_THz": wavelength_to_photon_freq_thz(wl),
+        "photon_energy_eV": wavelength_to_photon_energy_ev(wl),
+        "grating": grating,
+        "entrance_slit_um": ent,
+        "exit_slit_um": ext,
+    }
+
+
+def _chromex_build_wavelengths(wl_start: float, wl_stop: float, wl_step: float) -> list[float]:
+    step = abs(float(wl_step))
+    if step <= 0.0:
+        return [float(wl_start)]
+    if math.isclose(wl_start, wl_stop, abs_tol=1e-9):
+        return [float(wl_start)]
+    direction = 1.0 if wl_stop >= wl_start else -1.0
+    pts: list[float] = []
+    idx = 0
+    while True:
+        val = wl_start + direction * step * idx
+        if (direction > 0 and val > wl_stop + 1e-9) or (direction < 0 and val < wl_stop - 1e-9):
+            break
+        pts.append(round(val, 6))
+        idx += 1
+        if idx > 10000:
+            raise ValueError("파장 스윕 포인트 수가 10000개를 초과합니다")
+    if not pts or not math.isclose(pts[-1], wl_stop, abs_tol=1e-6):
+        pts.append(round(float(wl_stop), 6))
+    return pts
+
+
+class ChromexHoldMode(InstrumentMode):
+    driver = "chromex250is"
+    name = "monochromator_hold"
+    label = "Wavelength Hold"
+    description = "고정 파장/그레이팅/슬릿 유지 (광 변조 f 의존 응답도 · 고정 파장 I-V/C-f 조합용)"
+    hold = True
+    params = [
+        ModeParam("wavelength_nm", float, 550.0, "목표 파장 (nm)", unit="nm", label="파장"),
+        ModeParam("grating", int, 0, "그레이팅 (0=유지, 1~3)", label="그레이팅"),
+        ModeParam("entrance_slit_um", int, -1, "입사 슬릿 (um, -1=유지, 0 또는 10~2000)", unit="um", label="입사 슬릿", advanced=True),
+        ModeParam("exit_slit_um", int, -1, "출사 슬릿 (um, -1=유지, 0 또는 10~2000)", unit="um", label="출사 슬릿", advanced=True),
+    ]
+    outputs = ["wavelength_nm", "photon_freq_THz", "photon_energy_eV", "grating", "entrance_slit_um", "exit_slit_um"]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        cx = ctx.driver
+        cfg = cx.query_config()
+        g_req = int(ctx.params.get("grating", 0))
+        grating = cx.set_grating(g_req) if g_req in (1, 2, 3) else int(float(cfg.get("Current Grating", 3)))
+        ent_req = int(ctx.params.get("entrance_slit_um", -1))
+        ext_req = int(ctx.params.get("exit_slit_um", -1))
+        ent = cx.set_entrance_slit(ent_req) if ent_req >= 0 else cx.entrance_slit()
+        ext = cx.set_exit_slit(ext_req) if ext_req >= 0 else cx.exit_slit()
+        wl = cx.set_wavelength(float(ctx.params.get("wavelength_nm", 550.0)))
+        rec = _chromex_record(cx, wl, grating, ent, ext)
+        ctx.emit(rec)
+        ctx.set_status(f"HOLD {wl:.2f} nm (G{grating}, {rec['photon_freq_THz']:.1f} THz)")
+        return {"mode": self.name, "hold": True, **rec}
+
+    def poll_once(self, ctx: ModeContext, meta: dict[str, Any], is_on: bool = True) -> dict[str, Any] | None:
+        cx = ctx.driver
+        if cx is None:
+            return None
+        wl = cx.wavelength()
+        grating = int(meta.get("grating", 0))
+        ent = int(meta.get("entrance_slit_um", 0))
+        ext = int(meta.get("exit_slit_um", 0))
+        rec = _chromex_record(cx, wl, grating, ent, ext)
+        ctx.emit(rec)
+        ctx.set_status(f"HOLD {wl:.2f} nm (G{grating})")
+        return rec
+
+
+class ChromexWavelengthSweepMode(InstrumentMode):
+    driver = "chromex250is"
+    name = "wavelength_sweep"
+    label = "Wavelength Sweep"
+    description = "파장 스윕 (광자 주파수 THz · 에너지 eV 자동 계산)"
+    hold = False
+    params = [
+        ModeParam("wl_start_nm", float, 400.0, "시작 파장 (nm)", unit="nm", label="시작"),
+        ModeParam("wl_stop_nm", float, 800.0, "끝 파장 (nm)", unit="nm", label="끝"),
+        ModeParam("wl_step_nm", float, 20.0, "파장 간격 (nm)", unit="nm", label="간격"),
+        ModeParam("grating", int, 0, "그레이팅 (0=유지, 1~3)", label="그레이팅"),
+        ModeParam("entrance_slit_um", int, -1, "입사 슬릿 (um, -1=유지, 0 또는 10~2000)", unit="um", label="입사 슬릿", advanced=True),
+        ModeParam("exit_slit_um", int, -1, "출사 슬릿 (um, -1=유지, 0 또는 10~2000)", unit="um", label="출사 슬릿", advanced=True),
+        ModeParam("settle_s", float, 0.1, "파장 이동 후 안정화 대기 (s)", unit="s", label="안정화"),
+    ]
+    outputs = ["wavelength_nm", "photon_freq_THz", "photon_energy_eV", "grating", "entrance_slit_um", "exit_slit_um"]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        cx = ctx.driver
+        cfg = cx.query_config()
+        g_req = int(ctx.params.get("grating", 0))
+        grating = cx.set_grating(g_req) if g_req in (1, 2, 3) else int(float(cfg.get("Current Grating", 3)))
+        ent_req = int(ctx.params.get("entrance_slit_um", -1))
+        ext_req = int(ctx.params.get("exit_slit_um", -1))
+        ent = cx.set_entrance_slit(ent_req) if ent_req >= 0 else cx.entrance_slit()
+        ext = cx.set_exit_slit(ext_req) if ext_req >= 0 else cx.exit_slit()
+        settle_s = max(0.0, float(ctx.params.get("settle_s", 0.1)))
+        wls = _chromex_build_wavelengths(
+            float(ctx.params.get("wl_start_nm", 400.0)),
+            float(ctx.params.get("wl_stop_nm", 800.0)),
+            float(ctx.params.get("wl_step_nm", 20.0)),
+        )
+        for idx, target_wl in enumerate(wls, start=1):
+            ctx.check_abort()
+            wl = cx.set_wavelength(target_wl)
+            if settle_s > 0:
+                ctx.wait(min(0.005, settle_s) if ctx.sim else settle_s)
+            rec = _chromex_record(cx, wl, grating, ent, ext)
+            ctx.emit(rec)
+            ctx.set_status(f"[{idx}/{len(wls)}] {wl:.2f} nm ({rec['photon_freq_THz']:.1f} THz)")
+        return {"mode": self.name, "points": len(wls), "wl_start_nm": wls[0], "wl_stop_nm": wls[-1]}
+
+
+class ChromexCheckMode(InstrumentMode):
+    driver = "chromex250is"
+    name = "mono_check"
+    label = "Status Check (RO)"
+    description = "Chromex 250is 읽기 전용 상태 점검 (QM/QW/QS/QE/QX)"
+    hold = False
+    params: list[ModeParam] = []
+    outputs = [
+        "wavelength_nm",
+        "photon_freq_THz",
+        "photon_energy_eV",
+        "grating",
+        "entrance_slit_um",
+        "exit_slit_um",
+        "scan_speed_nm_min",
+    ]
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        info = ctx.driver.status_summary()
+        ctx.emit(info)
+        ctx.set_status(f"{info['wavelength_nm']:.2f} nm (G{info['grating']})")
+        return {"mode": self.name, **info}
+
+
 class ControlWaitMode(InstrumentMode):
     driver = "control"
     name = "wait_delay"
@@ -1108,6 +1255,9 @@ _BUILTIN_MODES: tuple[type[InstrumentMode], ...] = (
     Agilent81110PulseHoldMode,
     Dso6104CaptureMode,
     Dso6104MonitorHoldMode,
+    ChromexHoldMode,
+    ChromexWavelengthSweepMode,
+    ChromexCheckMode,
     ControlWaitMode,
 )
 

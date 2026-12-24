@@ -1,0 +1,32 @@
+name: chromex250is
+model: NEO Chromex 250is Monochromator / Spectrograph
+roles:
+  - monochromator
+match_idn:
+  - "NEOCHROMEX250IS"
+  - "CHROMEX"
+transports:
+  - rs232
+defaults:
+  baud: 115200
+  timeout_s: 30.0
+  move_timeout_s: 180.0
+  arg_sep: " "
+  send_bang: false
+  opc_sync: false
+outputs:
+  - wavelength_nm
+  - photon_freq_THz
+  - photon_energy_eV
+  - grating
+  - entrance_slit_um
+  - exit_slit_um
+  - scan_speed_nm_min
+commands:
+  idn: "QM"
+  config: "QM"
+  wavelength: "QW"
+  scan_speed: "QS"
+  entrance_slit: "QE"
+  exit_slit: "QX"
+hook_class: Driver
