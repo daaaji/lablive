@@ -150,6 +150,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("studio", help="PySide6/pyqtgraph 노드형 실시간 감시 스튜디오")
     p_st.add_argument("--sim", action="store_true", help="시뮬레이터 모드")
 
+    verify = sub.add_parser("verify", allow_abbrev=False, help="지정 장비 식별·출력 상태·연결 종료 검증")
+    target = verify.add_mutually_exclusive_group(required=True)
+    target.add_argument("--sim", action="store_true", help="내장 모의 장비")
+    target.add_argument("--live", action="store_true", help="bench.yaml에 등록된 실장비")
+    verify.add_argument("--device", action="append", default=[], help="벤치 별칭 (반복 가능)")
+    verify.add_argument("--off", action="store_true", help="선택한 한 대의 출력 OFF 명령 및 상태 재조회")
+    verify.add_argument("--out", help="검증 보고서 상위 폴더")
+
     # estop
     p_es = sub.add_parser("estop", help="출력 장비 전체 비상 OFF (EMERGENCY 우선순위)")
     p_es.add_argument("--sim", action="store_true")
@@ -160,6 +168,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     ap = build_parser()
     a = ap.parse_args(argv)
+    if a.cmd == "verify":
+        from ..core.verify import verify_bench
+        if a.live and not a.device:
+            ap.error("--live에는 --device 별칭이 필요합니다")
+        if a.off and len(a.device) != 1:
+            ap.error("--off에는 --device 한 대를 지정하세요")
+        common._utf8_console()
+        if a.home:
+            config.set_home(a.home)
+        return verify_bench(sim=a.sim, aliases=a.device, off=a.off, out=a.out)
     drv_reg, rec_reg, store, limits = _init_env(a)
 
     if a.cmd == "bench":

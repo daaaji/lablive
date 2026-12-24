@@ -9,7 +9,7 @@ import sqlite3
 import zlib
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 from uuid import uuid4
 
 
@@ -58,9 +58,18 @@ def _unpack_waveform(blob: bytes) -> tuple[list[float], list[float]]:
     raise ValueError(f"알 수 없는 파형 BLOB 형식: {magic!r}")
 
 
+class FailureNotice(NamedTuple):
+    run_id: str
+    stage: str
+    reason: str
+    shutdown_verified: bool | None
+
+
 class LabStore:
-    def __init__(self, db_path: str | os.PathLike[str]):
+    def __init__(self, db_path: str | os.PathLike[str], *,
+                 on_failure: Callable[[FailureNotice], None] | None = None):
         self.db_path = Path(db_path)
+        self.on_failure = on_failure
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
@@ -224,6 +233,19 @@ class LabStore:
                 "UPDATE runs SET status=?, ended_at=?, summary_json=? WHERE id=?",
                 (status, now, json.dumps(result, ensure_ascii=False, default=str), run_id),
             )
+        # Only enqueue after the owning run has shut down and committed.
+        if status in ("failed", "aborted") and self.on_failure is not None and "shutdown" in result:
+            with guard_cleanup(run_id, "알림 이벤트 전달", log):
+                failure = result.get("failure") or {}
+                states = list(result["shutdown"].values())
+                reason = failure.get("type") or str(result.get("error", "")).partition(":")[0]
+                if not reason.isidentifier() or not reason.endswith(("Error", "Exception", "Interrupt")):
+                    reason = status
+                self.on_failure(FailureNotice(
+                    run_id, failure.get("node_id") or result.get("phase") or "run",
+                    reason,
+                    all(s in ("verified_off", "passive") for s in states) if states else None,
+                ))
         if status != "completed" and log is not None:
             try:
                 last = result.get("last_saved")

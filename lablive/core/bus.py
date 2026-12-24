@@ -275,6 +275,9 @@ class BusWorker:
                     else:
                         self._estop_dev_active[device_id] = cnt
 
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
     def close(self, timeout: float = 3.0) -> None:
         with self._lock:
             if self._closed:

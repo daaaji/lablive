@@ -39,7 +39,7 @@ def manual_ids(entries: dict[str, Any]) -> dict[tuple[str, str], str]:
     return ids
 
 
-def identity_keys(dev, manual: str, sim: bool, alias: str) -> list[str]:
+def identity_keys(dev, manual: str, sim: bool, alias: str, *, idn: str | None = None) -> list[str]:
     """수동 ID를 추가해도 장비가 보고한 일련번호의 중복 검사를 유지한다."""
     name = dev.spec.name
     keys = []
@@ -51,7 +51,7 @@ def identity_keys(dev, manual: str, sim: bool, alias: str) -> list[str]:
         "agilent_dso6104a": r"(?:DSO)?6104A",
     }
     if name in models:
-        fields = [part.strip().upper() for part in dev.idn().split(",", 3)]
+        fields = [part.strip().upper() for part in (dev.idn() if idn is None else idn).split(",", 3)]
         if len(fields) < 2 or not re.fullmatch(models[name], fields[1]):
             raise MappingError(f"{dev.address} 응답이 {name} 모델과 일치하지 않습니다.", alias)
         serial = fields[2] if len(fields) == 4 else ""

@@ -11,6 +11,7 @@
 
 ## 모의 장비 회귀 검증 (2026-12-24)
 
+- [x] [연구실 검증 도구](PLATFORM.md#연구실-검증-도구)의 기본 조회, 대상 제한, 모델 불일치 차단, 두 채널 OFF와 재조회, 비정상 응답 처리를 모의 장비와 가짜 VISA로 확인했다. `tests/test_verify.py`
 - [x] 펌웨어에 쉼표가 있어도 일련번호 지문을 유지하며 벤치와 자동 검색에서 주소 표기만 다른 후보를 하나로 묶는다. `test_firmware_commas_preserve_serial_fingerprint`, `test_role_candidates_merge_equivalent_bench_and_scan_addresses`
 - [x] 같은 모델의 두 장비는 독립 제어하고 중복 주소·일련번호·수동 ID는 차단한다. `test_dual_keithley2400_independent_addresses_and_toggles`, `test_duplicate_address_rejected_before_open`, `test_duplicate_serial_cannot_be_overridden_and_both_connections_close`, `test_manual_mapping_is_by_address_and_survives_alias_change`
 - [x] 일련번호를 확인할 수 없으면 실물 매핑을 요구하고, 식별 조회 중 ESTOP이 발생하면 열린 연결을 종료한다. `test_serial_fingerprint_and_missing_serial`, `test_estop_during_idn_keeps_driver_in_shutdown_path`
@@ -34,6 +35,7 @@
 - [x] 모의 통신 오류를 주입해 마지막 저장 지점·부분 데이터·실패한 그룹 경로·오류 원인·장비별 종료 확인 결과를 보존한다. 저장소를 다시 열어도 장비 명령을 자동 실행하지 않는다. `test_nested_workflow_timeout_preserves_path_and_samples`, `test_recipe_timeout_reopen_and_manual_restart`, `test_series_buffer_and_unverified_shutdown`
 - [x] 모의 반복 실험에서 앞선 완료 표와 실패한 반복의 행을 구분한다. 자식 회차의 부분 표를 CSV로 내보내고, Hold 폴링 오류와 사용자 중단을 구분한다. `test_repeat_preserves_completed_and_partial_iterations`, `test_child_failure_preserves_summary_and_partial_export`, `test_live_poll_failure_stops_workflow_and_saves_samples`, `test_abort_keeps_last_committed_record_before_ui_callback`
 - [ ] ntfy에는 회차 ID, 실패 단계, 중단 원인과 종료 확인 여부만 보낸다. 알림 주소와 인증 정보는 로컬에 둔다. 알림 전송 실패가 장비 정리나 로컬 기록을 막지 않는지 시험한다.
+  - 현재는 `LabStore(on_failure=...)` 확장 지점만 제공한다. 상위 회차의 실패·중단 결과를 커밋한 뒤 `FailureNotice`를 동기 호출로 전달하므로 향후 처리기는 큐에 넣고 즉시 반환한다. 외부 전송이나 인증 설정은 없다. `test_notice_hook_after_commit_and_isolated`
 - [ ] 사용자가 현장에서 배선·시료 이력·장비 상태를 확인하고 재시작하면 새 회차 ID로 첫 단계부터 실행한다. 실패 회차와 결과를 합치거나 덮어쓰지 않는다.
 
 2026-12-24 모의 검증에서 4점 I-V 스윕의 세 번째 읽기에 타임아웃을 주면 수정 전에는 저장된 행이 없었다. 수정 후 레시피와 Studio 모두 앞선 2행을 보존했다. 새 회차의 4행과 기존 실패 회차의 2행은 별도로 조회됐다. 장비 연결 중 오류는 `test_failure_during_open_saves_cleanup_results`에서 확인했다. 실제 장비의 측정 간격에 미치는 저장 지연과 현장 재시작 절차는 미검증이다.
