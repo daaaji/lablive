@@ -225,6 +225,7 @@ class ModeContext:
 
 
 class InstrumentMode:
+    read_only: bool = False
     driver: str = ""
     name: str = ""
     label: str = ""
@@ -524,6 +525,7 @@ class K2400IvSweepMode(InstrumentMode):
 
 
 class K2400StatusCheckMode(InstrumentMode):
+    read_only = True
     driver = "keithley2400"
     name = "status_check"
     label = "Status Check (읽기 전용)"
@@ -724,6 +726,7 @@ class Hioki3532SpotHoldMode(InstrumentMode):
 
 
 class Hioki3532CheckMode(InstrumentMode):
+    read_only = True
     driver = "hioki3532"
     name = "lcr_check"
     label = "Status Check (읽기 전용)"

@@ -260,14 +260,17 @@ class NodeItem(QGraphicsRectItem):
         if self._status_item is None:
             return
         self._status_item.setText(_short_text(f"● {text}", 38))
+        self._status_item.setToolTip(text)
         up = text.upper()
-        if "HOLD" in up:
+        if "충돌" in text or "오류" in text:
+            color = "#c62828"
+        elif "HOLD" in up:
             color = "#d97706"
         elif "측정" in text or "실행" in text or "대기:" in text or "설정" in text:
             color = "#1565c0"
         elif "완료" in text or up.startswith("OK"):
             color = "#1b5e20"
-        elif "오류" in text or "FAIL" in up or "TRIP" in up:
+        elif "FAIL" in up or "TRIP" in up:
             color = "#c62828"
         else:
             color = "#555555"

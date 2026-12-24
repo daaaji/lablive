@@ -115,6 +115,7 @@ class DriverSpec:
     source_path: str = ""
     hook_cls: type[BaseDriver] | None = None
     is_user: bool = False
+    independent_channels: bool = False
 
 
 class BaseDriver:
@@ -131,6 +132,7 @@ class BaseDriver:
         self.address = address
         self.transport = transport
         self.device_id = device_id or f"{spec.name}@{address}"
+        self.physical_id: str | None = None
         self.opc_sync = bool(spec.defaults.get("opc_sync", False))
         self.err_cmd = spec.commands.get("err_pop", ":SYST:ERR?")
         self.idn_cmd = spec.commands.get("idn", "*IDN?")
@@ -276,6 +278,7 @@ class DriverRegistry:
             source_path=str(yaml_path),
             hook_cls=hook_cls or BaseDriver,
             is_user=is_user,
+            independent_channels=raw.get("independent_channels") is True,
         )
         self._specs[spec.name] = spec
 

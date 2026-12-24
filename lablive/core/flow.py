@@ -1647,6 +1647,7 @@ class WorkflowExecutor:
     ) -> tuple[str, dict[str, Any], str]:
         from .bench import resolve_devices
         from .bus import BusManager
+        from .identity import MappingError
         from .modes import DRIVER_ROLES, ModeContext
         from .safety import HardLimitError, SafetyGate, WarningAckRequiredError
 
@@ -1703,9 +1704,33 @@ class WorkflowExecutor:
         # 2) 필요한 장비 역할 수집 후 공유 BusManager로 1회 오픈 (주소별 독립 dev_key)
         req_roles: dict[str, str] = {}
         bindings: dict[str, str] = {}
+        users: dict[str, list[FlowNode]] = {}
+        optional_users: list[tuple[FlowNode, str]] = []
+        writers: dict[tuple[str | None, int, str], list[tuple[str, int | None]]] = {}
+
+        def claim(node: FlowNode, key: str, channel: int | None = None) -> None:
+            group = node.group_id if node.group_id in self.graph.groups else None
+            batch = writers.setdefault((group, int(node.step_order), key), [])
+            for other, previous in batch:
+                if channel is None or previous is None or channel == previous:
+                    msg = f"제어 충돌: {key} ({other}, {node.id}) — 실행 스텝을 분리하세요."
+                    self._set_status(other, msg)
+                    self._set_status(node.id, msg)
+                    raise RuntimeError(msg)
+            batch.append((node.id, channel))
+
         for node in active_nodes:
             if node.kind == "instrument":
                 dev_key, drv, addr = node_device_key(node)
+                users.setdefault(dev_key, []).append(node)
+                mode = self.mode_reg.get(drv, str(node.config.get("mode") or ""))
+                if not getattr(mode, "read_only", False):
+                    channel = None
+                    if self.drv_reg.get(drv).independent_channels:
+                        value = mode.resolve_params(node.config.get("params")).get("channel")
+                        if type(value) is int and value > 0:
+                            channel = value
+                    claim(node, dev_key, channel)
                 role = DRIVER_ROLES.get(drv)
                 if role and dev_key not in req_roles:
                     req_roles[dev_key] = role
@@ -1714,7 +1739,19 @@ class WorkflowExecutor:
             elif node.kind == "source" and recipe_registry is not None:
                 rec = recipe_registry.create(str(node.config.get("recipe") or ""))
                 for alias, role in rec.required_roles.items():
+                    users.setdefault(alias, []).append(node)
+                    claim(node, alias)
                     req_roles.setdefault(alias, role)
+                for alias in rec.optional_roles:
+                    if alias not in rec.required_roles:
+                        optional_users.append((node, alias))
+
+        # Source recipes receive the entire resolved device map. An optional
+        # device supplied by another node is therefore also a potential writer.
+        for node, alias in optional_users:
+            if alias in req_roles:
+                users.setdefault(alias, []).append(node)
+                claim(node, alias)
 
         bm = BusManager()
         with self._shutdown_lock, self._dev_lock:
@@ -1767,7 +1804,7 @@ class WorkflowExecutor:
                 self._free_live_nodes.clear()
                 self._paused_drivers.clear()
             inst_meta = {
-                k: {"driver": d.spec.name, "model": d.spec.model, "address": d.address}
+                k: {"driver": d.spec.name, "model": d.spec.model, "address": d.address, "physical_id": d.physical_id}
                 for k, d in devices.items()
             }
             self.store.create_run(
@@ -2065,6 +2102,14 @@ class WorkflowExecutor:
 
             status = "aborted" if evt.is_set() else "completed"
             return run_id, summary, status
+        except MappingError as e:
+            for alias in e.aliases:
+                for node in users.get(alias, []):
+                    self._set_status(node.id, f"장비 매핑 오류: {e}")
+                if alias not in opened_aliases:
+                    self._notify_output(alias, None)
+            summary["error"] = str(e)
+            raise
         except Exception as e:
             if evt.is_set():
                 status = "aborted"

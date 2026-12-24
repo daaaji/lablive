@@ -11,6 +11,10 @@
 
 ## 모의 장비 회귀 검증 (2026-12-24)
 
+- [x] 펌웨어에 쉼표가 있어도 일련번호 지문을 유지하며 벤치와 자동 검색에서 주소 표기만 다른 후보를 하나로 묶는다. `test_firmware_commas_preserve_serial_fingerprint`, `test_role_candidates_merge_equivalent_bench_and_scan_addresses`
+- [x] 같은 모델의 두 장비는 독립 제어하고 중복 주소·일련번호·수동 ID는 차단한다. `test_dual_keithley2400_independent_addresses_and_toggles`, `test_duplicate_address_rejected_before_open`, `test_duplicate_serial_cannot_be_overridden_and_both_connections_close`, `test_manual_mapping_is_by_address_and_survives_alias_change`
+- [x] 일련번호를 확인할 수 없으면 실물 매핑을 요구하고, 식별 조회 중 ESTOP이 발생하면 열린 연결을 종료한다. `test_serial_fingerprint_and_missing_serial`, `test_estop_during_idn_keeps_driver_in_shutdown_path`
+- [x] Studio의 같은 스텝에서 충돌한 두 노드를 표시하고 드라이버가 지원하는 독립 채널과 순차 실행만 허용한다. `test_parallel_writers_mark_both_nodes_before_open`, `test_duplicate_physical_mapping_marks_both_nodes`, `test_parallel_channels_require_driver_capability`
 - [x] 모의 VISA에서 활성 GPIB 보드의 추가 장비 검색과 OFF는 활성 종료 후에 시작한다. 독립 보드의 OFF는 그동안 진행한다. `test_shared_bus_probes_and_off_follow_active_shutdown`
 - [x] 연결 중인 장비의 등록을 최대 5초 기다린다. 시간 초과 시 해당 버스는 추가 검색을 건너뛰고 미확인으로 기록한다. `test_open_timeout_keeps_shared_bus_unprobed`
 - [x] 외부 중단 이벤트 없이 새 러너와 워크플로우에 직접 요청한 ESTOP이 첫 실행의 장비 연결을 차단한다. `test_pre_start_estop_prevents_smu_iv_output_on_and_workflow_start`

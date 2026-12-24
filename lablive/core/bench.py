@@ -8,8 +8,9 @@ from typing import Any, Callable, NamedTuple
 
 import yaml
 
-from .bus import BusManager, bus_key
+from .bus import BusCancelledError, BusManager, bus_key
 from .driver import BaseDriver, DriverRegistry, shutdown_devices_by_bus
+from .identity import MappingError, address_key, identity_keys, manual_ids
 
 
 class EstopRequest(NamedTuple):
@@ -43,7 +44,7 @@ def emergency_shutdown(
             bm.close_all()
         return stopped
 
-    seen = request.owned.copy() if request else set()
+    seen = {address_key(addr) for addr in request.owned} if request else set()
     owned_buses = {bus_key(addr) for addr in seen}
     busy_buses: set[str] = set()
     results: list[tuple[str, str, str]] = []
@@ -51,19 +52,20 @@ def emergency_shutdown(
     def discover(shared: bool) -> dict[str, list[tuple[str, str]]]:
         # Filter before opening resources: even an IDN probe can interrupt OFF.
         def eligible(addr: str) -> bool:
-            key = bus_key(addr)
-            return key not in busy_buses and (key in owned_buses) == shared
+            normalized = address_key(addr)
+            key = bus_key(normalized)
+            return normalized not in seen and key not in busy_buses and (key in owned_buses) == shared
 
         groups: dict[str, list[tuple[str, str]]] = {}
         try:
             hits = scan_all_buses(registry, sim=sim, warn=warn, skip_addresses=seen.copy(), eligible=eligible)
             for hit in hits:
                 name, addr = hit.get("driver"), hit.get("address")
-                if not name or not addr or not eligible(addr) or addr.strip().upper() in seen:
+                if not name or not addr or not eligible(addr):
                     continue
                 if not {"source_meter", "pulse_generator", "impedance_analyzer"}.intersection(hit.get("roles") or []):
                     continue
-                seen.add(addr.strip().upper())
+                seen.add(address_key(addr))
                 groups.setdefault(bus_key(addr), []).append((name, addr))
         except Exception:
             results.append(("장비 검색", "-", "failed"))
@@ -87,9 +89,10 @@ def emergency_shutdown(
             except Exception:
                 results.append(("활성 장비", "-", "failed"))
             # A driver may still be opening when the active shutdown takes its snapshot.
-            reported = {addr.strip().upper() for _, addr, _ in results}
-            for addr in sorted(request.owned - reported):
-                results.append(("활성 장비", addr, "unverified"))
+            reported = {address_key(addr) for _, addr, _ in results}
+            for addr in sorted(request.owned):
+                if address_key(addr) not in reported:
+                    results.append(("활성 장비", addr, "unverified"))
             if owned_buses - busy_buses:
                 pending.extend(pool.submit(stop_bus, group) for group in discover(shared=True).values())
         for future in pending:
@@ -356,9 +359,17 @@ def resolve_devices(
         return scan_cache
 
     resolved_specs: dict[str, tuple[str, str]] = {}
-    used_addresses: set[str] = set()
+    used_addresses: dict[str, str] = {}
+    confirmed = manual_ids(bench_devs)
+    manual_owners: dict[str, str] = {}
 
-    for alias, role in all_roles.items():
+    # Reserve explicit addresses before role-based matching, regardless of node order.
+    def explicit(alias: str) -> bool:
+        entry = bench_devs.get(alias)
+        return alias in bindings or bool(isinstance(entry, dict) and entry.get("driver") and entry.get("address"))
+
+    for alias in sorted(all_roles, key=lambda a: not explicit(a)):
+        role = all_roles[alias]
         is_req = alias in required_roles
         found: tuple[str, str] | None = None
 
@@ -367,8 +378,8 @@ def resolve_devices(
             drv_name, addr = _parse_binding(bindings[alias])
             if drv_name is None:
                 cands = registry.by_role(role)
-                if not cands:
-                    raise RuntimeError(f"역할 '{role}'에 해당하는 드라이버가 없음")
+                if len(cands) != 1:
+                    raise MappingError(f"역할 '{role}'의 드라이버를 driver@address 형식으로 지정하세요.", alias)
                 drv_name = cands[0].name
             found = (drv_name, addr)
 
@@ -378,29 +389,37 @@ def resolve_devices(
             if entry.get("driver") and entry.get("address"):
                 found = (str(entry["driver"]), str(entry["address"]))
         if found is None:
+            # Compare normalized endpoints but retain the original transport address.
+            candidates: dict[tuple[str, str], tuple[str, str]] = {}
             for b_entry in bench_devs.values():
                 if not isinstance(b_entry, dict):
                     continue
                 drv_name = b_entry.get("driver")
                 addr = b_entry.get("address")
-                if not drv_name or not addr or addr in used_addresses:
+                if not drv_name or not addr or address_key(str(addr)) in used_addresses:
                     continue
                 try:
                     spec = registry.get(str(drv_name))
                 except KeyError:
                     continue
                 if role in spec.roles:
-                    found = (spec.name, str(addr))
-                    break
+                    candidates.setdefault((spec.name, address_key(str(addr))), (spec.name, str(addr)))
+            if len(candidates) > 1:
+                raise MappingError("벤치에 같은 역할의 장비가 여러 대입니다. 주소를 지정하세요.", alias)
+            found = next(iter(candidates.values()), None)
 
         # 3) 자동 모드 스캔
         if found is None and mode == "auto":
+            candidates = {}
             for hit in _get_scan():
-                if hit["address"] in used_addresses:
+                if address_key(hit["address"]) in used_addresses:
                     continue
                 if hit.get("driver") and role in (hit.get("roles") or []):
-                    found = (str(hit["driver"]), str(hit["address"]))
-                    break
+                    name, addr = str(hit["driver"]), str(hit["address"])
+                    candidates.setdefault((name, address_key(addr)), (name, addr))
+            if len(candidates) > 1:
+                raise MappingError("같은 역할의 장비가 여러 대입니다. 별칭과 주소를 지정하세요.", alias)
+            found = next(iter(candidates.values()), None)
 
         if found is None:
             if is_req:
@@ -409,12 +428,26 @@ def resolve_devices(
                     f"(mode={mode}). 'lablive bench scan' 또는 --bind {alias}=<driver>@<addr> 확인"
                 )
             continue
+        key = address_key(found[1])
+        if not key or role not in registry.get(found[0]).roles:
+            raise MappingError(f"주소 또는 장비 역할({role})이 일치하지 않습니다.", alias)
+        if key in used_addresses:
+            raise MappingError(f"동일 주소 중복 점유: {key}", used_addresses[key], alias)
+        physical = confirmed.get((found[0], key))
+        if physical:
+            if physical in manual_owners:
+                raise MappingError("동일 물리 장비 ID 중복 점유", manual_owners[physical], alias)
+            manual_owners[physical] = alias
         resolved_specs[alias] = found
-        used_addresses.add(found[1])
+        used_addresses[key] = alias
 
     opened: dict[str, BaseDriver] = {}
+    owners: dict[str, str] = {}
     try:
-        for alias, (drv_name, addr) in resolved_specs.items():
+        for alias in all_roles:
+            if alias not in resolved_specs:
+                continue
+            drv_name, addr = resolved_specs[alias]
             if abort_event is not None and abort_event.is_set():
                 raise abort_exc("실행 중단 요청됨")
             ready = threading.Event()
@@ -424,6 +457,24 @@ def resolve_devices(
                 dev = registry.open_driver(
                     drv_name, addr, bus_manager, sim=sim, device_id=f"{alias}:{drv_name}@{addr}"
                 )
+                try:
+                    manual = confirmed.get((drv_name, address_key(addr)), "")
+                    keys = identity_keys(dev, manual, sim, alias)
+                    for key in keys:
+                        if key in owners:
+                            raise MappingError("동일 물리 장비를 두 주소로 중복 점유했습니다.", owners[key], alias)
+                        owners[key] = alias
+                    dev.physical_id = keys[0]
+                except BusCancelledError:
+                    # ESTOP during the identification query still owns the opened transport.
+                    opened[alias] = dev
+                    if on_open is not None:
+                        on_open(alias, dev)
+                    raise
+                except Exception:
+                    # 식별되지 않은 연결에는 선택한 드라이버의 출력 명령을 보내지 않는다.
+                    dev.close()
+                    raise
                 opened[alias] = dev
                 if on_open is not None:
                     on_open(alias, dev)

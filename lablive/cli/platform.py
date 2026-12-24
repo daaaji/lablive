@@ -28,6 +28,7 @@ import sys
 from .. import __version__, config
 from ..core.bench import emergency_shutdown, load_bench, save_bench, scan_all_buses
 from ..core.driver import DriverRegistry, safe_off_status_label
+from ..core.identity import address_key, manual_ids
 from ..core.export import export_runs
 from ..core.recipe import RecipeRegistry, RecipeRunner
 from ..core.safety import LimitsStore
@@ -85,6 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb_set.add_argument("alias")
     pb_set.add_argument("driver")
     pb_set.add_argument("address")
+    pb_set.add_argument("--physical-id", help="실물 확인 후 지정한 장비 고유 ID (주소가 달라도 같은 장비에는 같은 값)")
     pb_set.add_argument("--mode", choices=("auto", "manual"), default=None)
 
     # drivers / recipes
@@ -175,6 +177,7 @@ def main(argv=None):
             if a.save:
                 bench = load_bench(bench_path)
                 devs = bench.setdefault("devices", {})
+                confirmed = manual_ids(devs)
                 # 같은 역할이 여러 대(예: 2400 2대 @ GPIB 23, 24)면 smu, smu2, ... 로 모두 저장
                 role_alias_map = {
                     "source_meter": "smu",
@@ -195,6 +198,9 @@ def main(argv=None):
                             idx += 1
                         assigned.add(alias)
                         devs[alias] = {"driver": h["driver"], "address": h["address"]}
+                        physical = confirmed.get((h["driver"], address_key(h["address"])))
+                        if physical:
+                            devs[alias]["physical_id"] = physical
                 save_bench(bench_path, bench)
                 print(f"저장됨: {bench_path}")
             return 0
@@ -207,7 +213,15 @@ def main(argv=None):
             bench = load_bench(bench_path)
             if a.mode:
                 bench["mode"] = a.mode
-            bench.setdefault("devices", {})[a.alias] = {"driver": a.driver, "address": a.address}
+            devs = bench.setdefault("devices", {})
+            entry = {"driver": a.driver, "address": a.address}
+            physical = a.physical_id
+            if physical is None:
+                physical = manual_ids(devs).get((a.driver, address_key(a.address)))
+            if physical and physical.strip():
+                entry["physical_id"] = physical.strip()
+            devs[a.alias] = entry
+            manual_ids(devs)
             save_bench(bench_path, bench)
             print(f"저장됨: {a.alias} -> {a.driver} @ {a.address} ({bench_path})")
             return 0

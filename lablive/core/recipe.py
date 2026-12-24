@@ -222,6 +222,7 @@ class RunContext:
                 "driver": d.spec.name,
                 "model": d.spec.model,
                 "address": d.address,
+                "physical_id": d.physical_id,
                 "transport": d.transport.transport,
             }
             for alias, d in sub_devices.items()
@@ -570,6 +571,7 @@ class RecipeRunner:
                     "driver": d.spec.name,
                     "model": d.spec.model,
                     "address": d.address,
+                    "physical_id": d.physical_id,
                     "transport": d.transport.transport,
                 }
                 for alias, d in devices.items()

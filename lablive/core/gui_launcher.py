@@ -20,6 +20,7 @@ from typing import Any
 from .. import __version__, config
 from .bench import SIM_DEVICES, emergency_shutdown, load_bench, save_bench, scan_all_buses
 from .driver import DriverRegistry, safe_off_status_label
+from .identity import address_key, manual_ids
 from .export import export_runs
 from .recipe import Recipe, RecipeRegistry, RecipeRunner, RunAbortedError, coerce_param
 from .safety import LimitsStore, SafetyGate, SafetyReport
@@ -53,7 +54,7 @@ class BenchTab(ttk.Frame):
         # 장비 테이블
         dev_lf = ttk.LabelFrame(self, text="벤치 장비 (bench.yaml / 스캔 결과)", padding=6)
         dev_lf.pack(fill="both", expand=True, pady=(0, 6))
-        cols = ("alias", "driver", "address", "transport", "idn")
+        cols = ("alias", "driver", "address", "transport", "idn", "physical_id")
         self.dev_tree = ttk.Treeview(dev_lf, columns=cols, show="headings", height=7)
         for c, label, w in (
             ("alias", "별칭", 90),
@@ -61,6 +62,7 @@ class BenchTab(ttk.Frame):
             ("address", "주소", 240),
             ("transport", "버스", 70),
             ("idn", "IDN / 비고", 260),
+            ("physical_id", "확인한 장비 ID", 120),
         ):
             self.dev_tree.heading(c, text=label)
             self.dev_tree.column(c, width=w, anchor="w")
@@ -82,6 +84,9 @@ class BenchTab(ttk.Frame):
         ttk.Label(edit, text="주소:").pack(side="left")
         self.addr_var = tk.StringVar()
         ttk.Entry(edit, textvariable=self.addr_var, width=28).pack(side="left", padx=(3, 8))
+        ttk.Label(edit, text="확인한 장비 ID:").pack(side="left")
+        self.physical_var = tk.StringVar()
+        ttk.Entry(edit, textvariable=self.physical_var, width=14).pack(side="left", padx=(3, 8))
         ttk.Button(edit, text="추가/수정", command=self.add_or_update).pack(side="left")
         ttk.Button(edit, text="삭제", command=self.remove_selected).pack(side="left", padx=(4, 0))
 
@@ -120,7 +125,9 @@ class BenchTab(ttk.Frame):
             if isinstance(entry, dict):
                 drv = str(entry.get("driver") or "")
                 addr = str(entry.get("address") or "")
-                self.dev_tree.insert("", "end", iid=alias, values=(alias, drv, addr, "-", "bench.yaml"))
+                self.dev_tree.insert("", "end", iid=alias, values=(
+                    alias, drv, addr, "-", "bench.yaml", entry.get("physical_id") or "",
+                ))
         self.status_lbl.config(text=f"bench.yaml 로드됨 ({len(self.dev_tree.get_children())}대)")
 
     def scan(self) -> None:
@@ -137,6 +144,7 @@ class BenchTab(ttk.Frame):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _apply_scan_hits(self, hits: list[dict[str, Any]], warns: list[str]) -> None:
+        confirmed = manual_ids(load_bench(self.app.bench_path).get("devices") or {})
         self._scan_hits.clear()
         self.dev_tree.delete(*self.dev_tree.get_children())
         for h in hits:
@@ -154,7 +162,8 @@ class BenchTab(ttk.Frame):
                 "",
                 "end",
                 iid=alias,
-                values=(alias, drv or "-", h["address"], h["transport"], h.get("idn", "")),
+                values=(alias, drv or "-", h["address"], h["transport"], h.get("idn", ""),
+                        confirmed.get((drv, address_key(h["address"])), "")),
             )
         msg = f"스캔 완료: {len(hits)}대 감지"
         if warns:
@@ -171,6 +180,7 @@ class BenchTab(ttk.Frame):
             if vals[1] and vals[1] != "-":
                 self.drv_var.set(vals[1])
             self.addr_var.set(vals[2])
+            self.physical_var.set(vals[5])
 
     def add_or_update(self) -> None:
         alias = self.alias_var.get().strip()
@@ -179,10 +189,11 @@ class BenchTab(ttk.Frame):
         if not alias or not drv or not addr:
             messagebox.showwarning("입력 부족", "별칭, 드라이버, 주소를 모두 입력하세요.", parent=self)
             return
+        values = (alias, drv, addr, "-", "수동 입력", self.physical_var.get().strip())
         if self.dev_tree.exists(alias):
-            self.dev_tree.item(alias, values=(alias, drv, addr, "-", "수동 입력"))
+            self.dev_tree.item(alias, values=values)
         else:
-            self.dev_tree.insert("", "end", iid=alias, values=(alias, drv, addr, "-", "수동 입력"))
+            self.dev_tree.insert("", "end", iid=alias, values=values)
         self.app.run_tab.evaluate_safety_preview()
 
     def remove_selected(self) -> None:
@@ -196,6 +207,13 @@ class BenchTab(ttk.Frame):
             vals = self.dev_tree.item(iid, "values")
             if vals[1] and vals[1] != "-":
                 devs[vals[0]] = {"driver": vals[1], "address": vals[2]}
+                if vals[5]:
+                    devs[vals[0]]["physical_id"] = vals[5]
+        try:
+            manual_ids(devs)
+        except RuntimeError as exc:
+            messagebox.showwarning("장비 ID 확인", str(exc), parent=self)
+            return
         data = {"mode": self.mode_var.get(), "devices": devs}
         save_bench(self.app.bench_path, data)
         self.status_lbl.config(text=f"저장됨: {self.app.bench_path}")
