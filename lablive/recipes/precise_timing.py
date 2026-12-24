@@ -155,7 +155,24 @@ class PreciseTimingRecipe(Recipe):
         if errs:
             raise RuntimeError("81110A 출력 ON 오류: " + "; ".join(errs))
 
-        rows: list[list[Any]] = []
+        rows = ctx.series_buffer(
+            "precise_timing",
+            [
+                "case",
+                "set_per_s",
+                "meas_per_s",
+                "per_dev_ppm",
+                "per_spec_ppm",
+                "set_wid_s",
+                "meas_wid_s",
+                "wid_dev_s",
+                "wid_spec_s",
+                "jitter_s",
+                "jitter_spec_s",
+                "per_verdict",
+                "wid_verdict",
+            ],
+        )
         ratios: dict[str, float] = {}
         cases_run = 0
         ok_cases = 0
@@ -259,25 +276,7 @@ class PreciseTimingRecipe(Recipe):
                     [f"VFO/PLL {name}", per, "", rel_ppm, 5000.0, "", "", "", "", "", "", verdict, ""]
                 )
 
-        ctx.add_series(
-            "precise_timing",
-            [
-                "case",
-                "set_per_s",
-                "meas_per_s",
-                "per_dev_ppm",
-                "per_spec_ppm",
-                "set_wid_s",
-                "meas_wid_s",
-                "wid_dev_s",
-                "wid_spec_s",
-                "jitter_s",
-                "jitter_spec_s",
-                "per_verdict",
-                "wid_verdict",
-            ],
-            rows,
-        )
+        rows.save()
         return {
             "cases_run": cases_run,
             "ok_cases": ok_cases,

@@ -162,7 +162,10 @@ class PulseScopeRecipe(Recipe):
         if errs:
             raise RuntimeError("81110A 출력 ON 오류: " + "; ".join(errs))
 
-        rows: list[list[Any]] = []
+        rows = ctx.series_buffer(
+            "pulse_scope",
+            ["case", "metric", "expected_SI", "measured_SI", "error_SI", "spec_SI", "scope_allow_SI", "verdict"],
+        )
         ok_count = 0
         fail_count = 0
         for case in _build_cases(high_v):
@@ -223,11 +226,7 @@ class PulseScopeRecipe(Recipe):
         except Exception as e:  # noqa: BLE001
             ctx.log(f"  [참고] 카운터 측정 생략: {e}")
 
-        ctx.add_series(
-            "pulse_scope",
-            ["case", "metric", "expected_SI", "measured_SI", "error_SI", "spec_SI", "scope_allow_SI", "verdict"],
-            rows,
-        )
+        rows.save()
         return {
             "shots": shots,
             "ok_count": ok_count,

@@ -57,6 +57,24 @@ lablive export latest -o out.xlsx --format xlsx     # 최신 회차(자식 포�
 lablive estop --sim                                 # 모의 Hioki의 종료 상태가 미확인이므로 종료 코드 1
 ```
 
+## 실패하거나 중단된 회차 조회
+
+장비 연결 단계에서 실패하면 안전 종료 대상에 등록된 장비가 한 대 이상일 때만 회차를 남긴다. 종료 DB 기록에 실패하면 회차 ID와 오류를 경고 로그에 남긴다. 이때 이미 저장한 측정값은 조회할 수 있지만 DB 상태가 `running`으로 남을 수 있다. Studio는 DB 기록 전에 장비별 종료 상태를 표시한다.
+
+실패(`failed`)와 중단(`aborted`) 로그에서 회차 ID를 확인한다. GUI의 데이터 탐색 탭에서 회차를 선택하면 요약을 볼 수 있다. 완료한 표와 파형은 기존 이름으로, 확정 전 측정값은 `partial_`로 시작하는 표로 표시한다. 하위 레시피 오류는 상위 회차의 `failed_child`에서 해당 회차를 찾는다.
+
+```powershell
+lablive runs list
+lablive runs show <회차ID>
+lablive export <회차ID> -o partial.xlsx --format xlsx
+```
+
+요약의 `last_saved`는 마지막으로 저장된 항목의 종류·이름·행 수(파형은 점 수)·시각을 나타낸다. Studio의 `failure`는 실패한 그룹 경로와 해당하는 경우 노드 ID, 스텝, 노드 실행 횟수, 반복 변수와 원인을 담는다. `shutdown`은 장비를 소유한 상위 회차에서 별칭별로 기록한다. `verified_off`만 OFF 확인이며 `unverified`와 `failed`는 미확인, `passive`는 출력 없음이다.
+
+DB 조회는 장비를 열지 않는다. 사용자가 배선·시료 이력·장비 상태를 확인한 뒤 다시 실행하면 새 ID로 처음부터 시작한다. 강제 종료로 최종 기록이 없는 회차는 `running`으로 남을 수 있다. 이 상태만으로 실제 출력 상태를 판단할 수 없다.
+
+사용자 레시피에서는 측정 직후 `ctx.emit(topic, record)`을 호출하면 화면 전달 전에 SQLite에 저장된다. 표시 없이 저장하려면 `ctx.checkpoint(name, record)` 또는 `ctx.series_buffer(name, columns)`의 `append(row)`와 `save()`를 사용한다. 최종 표를 `ctx.add_series`로 저장할 때 같은 이름의 임시 행을 대체한다. 표시 주제와 표 이름이 다르면 `emit`에 `stream=표이름`을 지정한다. 정상 완료 시 임시 행은 정리되므로 최종 결과는 별도로 저장한다. 레시피 내부 변수에만 남은 값은 복구되지 않는다.
+
 ## 장비 ID와 실행 전 점유 검사
 
 별칭은 레시피에서 장비를 부르는 이름이고 주소는 연결 경로다. 한 실행에서 같은 물리 장비를 다른 주소나 별칭으로 두 번 열려고 하면 측정을 시작하지 않는다. 같은 역할의 후보가 여러 대라면 벤치에 별칭별 주소를 지정하거나 Studio 노드에서 주소를 선택한다.

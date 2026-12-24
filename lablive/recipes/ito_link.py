@@ -173,6 +173,8 @@ class ItoLinkRecipe(Recipe):
             wf = sc.acquire_dual_channel(mode="RAW")
             for ch in (1, 2):
                 lvl[ch].append(_levels(wf[ch], 0.0))
+                base_v, top_v, sd_top = lvl[ch][-1]
+                ctx.checkpoint("ito_levels", {"channel": ch, "base_V": base_v, "top_V": top_v, "sd_top_V": sd_top})
 
         b1 = statistics.mean(x[0] for x in lvl[1])
         t1 = statistics.mean(x[1] for x in lvl[1])
@@ -211,6 +213,7 @@ class ItoLinkRecipe(Recipe):
                 later = [x for x in x2 if x > c1 - 5e-9]
                 if later:
                     ds.append(later[0] - c1)
+                    ctx.checkpoint("ito_delays", {"slope": slope, "delay_s": ds[-1]})
                 if rising:
                     for ch, (b, t) in ((1, (b1, t1)), (2, (b2, t2))):
                         rt = _rise_time(wf[ch], b, t, c1 - 20e-9)

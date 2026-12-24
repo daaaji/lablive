@@ -153,7 +153,7 @@ class CfSweepRecipe(Recipe):
                 if dc_v is not None:
                     rec["dc_bias_V"] = dc_v
                 rows.append(rec)
-                ctx.emit("cf", rec)
+                ctx.emit("cf", rec, stream="cf_sweep")
                 if idx == 1 or idx == len(freqs) or idx % max(1, len(freqs) // 5) == 0:
                     z_txt = f"{rec.get('Z', float('nan')):.4g}" if "Z" in rec else "-"
                     cp_txt = f"{rec.get('Cp', float('nan')):.4g}" if "Cp" in rec else "-"

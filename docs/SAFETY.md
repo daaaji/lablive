@@ -28,6 +28,12 @@
 
 ## 실패한 회차 처리
 
-- [ ] 모의 통신 오류를 주입해 마지막 저장 지점·부분 데이터·실패한 그룹 경로·오류 원인·장비별 종료 확인 결과를 보존한다. 프로그램을 다시 열어도 장비 명령이 자동 실행되지 않아야 한다.
+- [x] 종료 DB 기록이 실패해도 Studio의 미확인 표시와 원래의 통신 오류·사용자 중단 예외를 유지한다. `test_finish_failure_preserves_workflow_error_and_unknown_output`, `test_parent_and_child_finish_failures_preserve_abort`, `test_partial_open_create_failure_preserves_transport_error`
+- [x] 연결 단계에서 등록한 장비가 없으면 빈 회차를 만들지 않는다. 측정값·표·파형을 동시에 쓸 때 각각 즉시 쓰기 트랜잭션을 시작하고 세 항목을 모두 보존한다. `test_resolution_without_opened_devices_leaves_no_run`, `test_concurrent_sample_series_and_waveform_writes`
+
+- [x] 모의 통신 오류를 주입해 마지막 저장 지점·부분 데이터·실패한 그룹 경로·오류 원인·장비별 종료 확인 결과를 보존한다. 저장소를 다시 열어도 장비 명령을 자동 실행하지 않는다. `test_nested_workflow_timeout_preserves_path_and_samples`, `test_recipe_timeout_reopen_and_manual_restart`, `test_series_buffer_and_unverified_shutdown`
+- [x] 모의 반복 실험에서 앞선 완료 표와 실패한 반복의 행을 구분한다. 자식 회차의 부분 표를 CSV로 내보내고, Hold 폴링 오류와 사용자 중단을 구분한다. `test_repeat_preserves_completed_and_partial_iterations`, `test_child_failure_preserves_summary_and_partial_export`, `test_live_poll_failure_stops_workflow_and_saves_samples`, `test_abort_keeps_last_committed_record_before_ui_callback`
 - [ ] ntfy에는 회차 ID, 실패 단계, 중단 원인과 종료 확인 여부만 보낸다. 알림 주소와 인증 정보는 로컬에 둔다. 알림 전송 실패가 장비 정리나 로컬 기록을 막지 않는지 시험한다.
 - [ ] 사용자가 현장에서 배선·시료 이력·장비 상태를 확인하고 재시작하면 새 회차 ID로 첫 단계부터 실행한다. 실패 회차와 결과를 합치거나 덮어쓰지 않는다.
+
+2026-12-24 모의 검증에서 4점 I-V 스윕의 세 번째 읽기에 타임아웃을 주면 수정 전에는 저장된 행이 없었다. 수정 후 레시피와 Studio 모두 앞선 2행을 보존했다. 새 회차의 4행과 기존 실패 회차의 2행은 별도로 조회됐다. 장비 연결 중 오류는 `test_failure_during_open_saves_cleanup_results`에서 확인했다. 실제 장비의 측정 간격에 미치는 저장 지연과 현장 재시작 절차는 미검증이다.

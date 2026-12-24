@@ -43,7 +43,10 @@ class LoopExampleRecipe(Recipe):
         points = max(1, int(p["points"]))
         comp_v = float(p["compliance_v"])
 
-        step_rows: list[list[Any]] = []
+        step_rows = ctx.series_buffer(
+            "loop_summary",
+            ["cycle", "temp_k", "light", "child_run_id", "status", "v_max", "tripped"],
+        )
         child_ids: list[str] = []
         aborted_on_trip = False
 
@@ -113,11 +116,7 @@ class LoopExampleRecipe(Recipe):
             if c < cycles:
                 ctx.wait(settle_s, label="다음 온도 사이클 대기")
 
-        ctx.add_series(
-            "loop_summary",
-            ["cycle", "temp_k", "light", "child_run_id", "status", "v_max", "tripped"],
-            step_rows,
-        )
+        step_rows.save()
         return {
             "cycles_requested": cycles,
             "steps_executed": len(child_ids),

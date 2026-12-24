@@ -8,7 +8,6 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -16,7 +15,7 @@ from .bench import EstopRequest, resolve_devices
 from .bus import BusCancelledError, BusManager
 from .driver import BaseDriver, DriverRegistry
 from .safety import HardLimitError, LimitsStore, SafetyCheck, SafetyGate, WarningAckRequiredError
-from .store import LabStore
+from .store import LabStore, guard_cleanup, new_run_id
 
 
 @dataclass
@@ -58,6 +57,24 @@ class RunAbortedError(RuntimeError):
 
 
 @dataclass
+class SeriesBuffer:
+    """각 행을 먼저 기록하고 측정이 끝나면 하나의 결과표로 확정한다."""
+    ctx: RunContext
+    name: str
+    columns: list[str]
+    rows: list[list[Any]] = field(default_factory=list)
+
+    def append(self, row: list[Any]) -> None:
+        if len(row) != len(self.columns):
+            raise ValueError(f"{self.name}: 열 수와 측정값 수가 다릅니다.")
+        self.ctx.checkpoint(self.name, dict(zip(self.columns, row)))
+        self.rows.append(row)
+
+    def save(self) -> int:
+        return self.ctx.add_series(self.name, self.columns, self.rows)
+
+
+@dataclass
 class RunContext:
     run_id: str
     recipe: Recipe
@@ -77,9 +94,16 @@ class RunContext:
     _runner: RecipeRunner | None = None
     _recipe_registry: RecipeRegistry | None = None
     _step_counter: int = 0
+    stream_prefix: str = ""
+
+    def series_buffer(self, name: str, columns: list[str]) -> SeriesBuffer:
+        return SeriesBuffer(self, name, columns)
+
+    def checkpoint(self, name: str, data: dict[str, Any]) -> None:
+        self.store.save_sample(self.run_id, self.stream_prefix + name, data)
 
     def add_series(self, name: str, columns: list[str], rows: list[list[Any]]) -> int:
-        return self.store.add_series(self.run_id, name, columns, rows)
+        return self.store.add_series(self.run_id, name, columns, rows, stream=self.stream_prefix + name)
 
     def add_waveform(
         self,
@@ -92,8 +116,11 @@ class RunContext:
     ) -> int:
         return self.store.add_waveform(self.run_id, name, x, y, x_label=x_label, y_label=y_label, meta=meta)
 
-    def emit(self, topic: str, data: dict[str, Any]) -> None:
+    def emit(self, topic: str, data: dict[str, Any], *, stream: str | None = None,
+             already_saved: bool = False) -> None:
         """실시간 시각화/노드 파이프라인(Studio)으로 Row 또는 Frame 데이터를 전달."""
+        if not already_saved:
+            self.checkpoint(stream or topic, data)
         if self.emit_callback is not None:
             payload = dict(data)
             if self.conditions:
@@ -212,10 +239,7 @@ class RunContext:
 
         self._step_counter += 1
         step_idx = self._step_counter
-        sub_run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19] + f"_{sub_recipe.name}"
-        # 동일 밀리초 충돌 방지
-        while self.store.get_run(sub_run_id) is not None:
-            sub_run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19] + f"_{step_idx}_{sub_recipe.name}"
+        sub_run_id = new_run_id(sub_recipe.name)
 
         inst_meta = {
             alias: {
@@ -274,20 +298,15 @@ class RunContext:
                 sub_ctx.summary.update(res)
             sub_status = "completed"
             return {"run_id": sub_run_id, "summary": sub_ctx.summary, "status": sub_status}
-        except (RunAbortedError, KeyboardInterrupt) as e:
-            sub_status = "aborted"
-            if not sub_ctx.summary:
-                sub_ctx.summary = {"error": f"{type(e).__name__}: {e}"}
-            raise
-        except Exception as e:
-            if not sub_ctx.summary:
-                sub_ctx.summary = {"error": f"{type(e).__name__}: {e}"}
+        except (Exception, KeyboardInterrupt) as e:
+            if isinstance(e, (RunAbortedError, BusCancelledError, KeyboardInterrupt)):
+                sub_status = "aborted"
+            sub_ctx.summary["error"] = f"{type(e).__name__}: {e}"
+            self.summary["failed_child"] = {"run_id": sub_run_id, "recipe": recipe_name, "step": step_idx}
             raise
         finally:
-            try:
-                self.store.finish_run(sub_run_id, sub_status, sub_ctx.summary)
-            except Exception:  # noqa: BLE001
-                pass
+            with guard_cleanup(sub_run_id, "하위 회차 DB 기록", self.log):
+                self.store.finish_run(sub_run_id, sub_status, sub_ctx.summary, log=self.log)
 
 
 class Recipe:
@@ -500,15 +519,17 @@ class RecipeRunner:
         with self._shutdown_lock, self._active_lock:
             already_estopped = self._estop_active or evt.is_set()
             self._shutdown_results_by_alias = {}
+            shutdown_results = self._shutdown_results_by_alias
             self._active_bus_manager = bus_manager
             self._active_abort_event = evt
             if already_estopped:
                 self._estop_active = True
         devices: dict[str, BaseDriver] = {}
-        run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19] + f"_{recipe.name}"
+        run_id = new_run_id(recipe.name)
         status = "failed"
         summary: dict[str, Any] = {}
         run_created = False
+        resolving = False
 
         def _on_device_open(alias: str, dev: BaseDriver) -> None:
             with self._active_lock:
@@ -518,6 +539,7 @@ class RecipeRunner:
             if already_estopped:
                 bus_manager.emergency_cancel_all(latch=True)
                 raise RunAbortedError("중단 요청됨 (실행 전 ESTOP)")
+            resolving = True
             devices = resolve_devices(
                 required_roles=recipe.required_roles,
                 optional_roles=recipe.optional_roles,
@@ -531,6 +553,7 @@ class RecipeRunner:
                 abort_event=evt,
                 abort_exc=RunAbortedError,
             )
+            resolving = False
             with self._active_lock:
                 if evt.is_set() or self._estop_active:
                     raise RunAbortedError("중단 요청됨 (장비 연결 직후 ESTOP)")
@@ -602,6 +625,7 @@ class RecipeRunner:
 
             ctx = RunContext(
                 run_id=run_id,
+                summary=summary,
                 recipe=recipe,
                 devices=devices,
                 params=params,
@@ -629,27 +653,33 @@ class RecipeRunner:
             return run_id, summary, status
         except RunAbortedError as e:
             status = "aborted"
-            summary = {"error": f"RunAbortedError: {e}"}
+            summary["error"] = f"RunAbortedError: {e}"
             raise
         except BusCancelledError as e:
             status = "aborted"
-            summary = {"error": f"RunAbortedError: {e}"}
+            summary["error"] = f"RunAbortedError: {e}"
             raise RunAbortedError(f"비상 정지로 명령 취소됨: {e}") from e
         except KeyboardInterrupt:
             status = "aborted"
-            summary = {"error": "KeyboardInterrupt"}
+            summary["error"] = "KeyboardInterrupt"
             raise
         except Exception as e:
-            if not summary:
-                summary = {"error": f"{type(e).__name__}: {e}"}
+            summary["error"] = f"{type(e).__name__}: {e}"
             raise
         finally:
             # 어떤 경로로 끝나든 단일 소유 safe_off() 수행 후 연결 및 워커 종료
             with self._active_lock:
                 final_reason = "estop" if self._estop_active else status
             self._shutdown_active_devices(reason=final_reason, close_after=True)
-            if run_created:
-                try:
-                    self.store.finish_run(run_id, status, summary)
-                except Exception:  # noqa: BLE001
-                    pass
+            with guard_cleanup(run_id, "종료 DB 기록", self.log):
+                if resolving and shutdown_results:
+                    summary["phase"] = "resolve_devices"
+                    self.store.create_run(
+                        run_id=run_id, recipe=recipe.name, operator=operator, note=note, params=params,
+                        instruments={k: {"driver": v[0], "address": v[1]} for k, v in shutdown_results.items()},
+                        parent_run_id=parent_run_id, step_index=step_index, conditions=conditions,
+                    )
+                    run_created = True
+                if run_created:
+                    summary["shutdown"] = {alias: result[2] for alias, result in shutdown_results.items()}
+                    self.store.finish_run(run_id, status, summary, log=self.log)

@@ -88,8 +88,8 @@ class TdrRecipe(Recipe):
             t_ns = [x * 1e9 for x in t]
             wf_name = f"tdr_wave_{cable}_{k}"
             ctx.add_waveform(wf_name, t_ns, v, x_label="t_ns", y_label="V", meta={"cable": cable, "rep": k, **res})
-            ctx.emit("tdr_wave", {"t_ns": t_ns, "V": v, "cable": cable, "rep": k})
-            ctx.emit("tdr", {"cable": cable, "rep": k, **res})
+            ctx.emit("tdr_wave", {"t_ns": t_ns, "V": v, "cable": cable, "rep": k}, already_saved=True)
+            ctx.emit("tdr", {"cable": cable, "rep": k, **res}, stream="tdr_summary")
             rows.append(
                 [
                     cable,

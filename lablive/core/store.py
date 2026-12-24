@@ -9,7 +9,26 @@ import sqlite3
 import zlib
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from uuid import uuid4
+
+
+def new_run_id(name: str) -> str:
+    return f"{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}_{name}"
+
+
+@contextlib.contextmanager
+def guard_cleanup(run_id: str, action: str, log: Callable[[str], None]):
+    """종료 시 보조 작업과 로그의 오류가 원래 예외나 후속 정리를 가리지 않게 한다."""
+    try:
+        yield
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            log(f"[경고] 회차 {run_id} {action} 실패: {type(exc).__name__}: {exc}")
+
+
+def _table_cell(value: Any) -> Any:
+    return json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
 
 
 def _pack_waveform(x: list[float], y: list[float]) -> bytes:
@@ -87,6 +106,13 @@ class LabStore:
                     columns_json TEXT NOT NULL,
                     rows_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS run_samples (
+                    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    stream TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (run_id, stream, seq)
+                );
                 CREATE TABLE IF NOT EXISTS waveforms (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -157,25 +183,69 @@ class LabStore:
             )
         return run_id
 
-    def finish_run(self, run_id: str, status: str, summary: dict[str, Any] | None = None) -> None:
+    @staticmethod
+    def _mark_saved(conn, run_id: str, kind: str, name: str, rows: int) -> None:
+        checkpoint = {"kind": kind, "name": name, "rows": rows,
+                      "at": datetime.now().isoformat(timespec="microseconds")}
+        cur = conn.execute(
+            "UPDATE runs SET summary_json=? WHERE id=? AND status='running'",
+            (json.dumps({"last_saved": checkpoint}, ensure_ascii=False), run_id),
+        )
+        if not cur.rowcount:
+            raise RuntimeError(f"기록할 수 없는 회차: {run_id}")
+
+    def save_sample(self, run_id: str, stream: str, record: dict[str, Any]) -> None:
+        """측정값과 저장 지점을 같은 트랜잭션에서 확정한다."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            seq = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_samples WHERE run_id=? AND stream=?",
+                (run_id, stream),
+            ).fetchone()[0]
+            conn.execute("INSERT INTO run_samples VALUES (?, ?, ?, ?)",
+                         (run_id, stream, seq, json.dumps(record, ensure_ascii=False, default=str)))
+            self._mark_saved(conn, run_id, "sample", stream, seq)
+
+    def finish_run(self, run_id: str, status: str, summary: dict[str, Any] | None = None,
+                   *, log=None) -> None:
         now = datetime.now().isoformat(timespec="seconds")
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT summary_json FROM runs WHERE id=? AND status='running'", (run_id,)).fetchone()
+            if row is None:
+                raise RuntimeError(f"종료할 수 없는 회차: {run_id}")
+            result = dict(summary or {})
+            result.update(json.loads(row[0] or "{}"))
+            if status == "completed":
+                conn.execute("DELETE FROM run_samples WHERE run_id=?", (run_id,))
+                if (result.get("last_saved") or {}).get("kind") == "sample":
+                    result.pop("last_saved")
             conn.execute(
                 "UPDATE runs SET status=?, ended_at=?, summary_json=? WHERE id=?",
-                (status, now, json.dumps(summary or {}, ensure_ascii=False, default=str), run_id),
+                (status, now, json.dumps(result, ensure_ascii=False, default=str), run_id),
             )
+        if status != "completed" and log is not None:
+            try:
+                last = result.get("last_saved")
+                point = f"{last['name']} {last['rows']}행" if last else "저장된 측정값 없음"
+                log(f"[{status.upper()}] 회차 {run_id} · 마지막 저장: {point}")
+            except Exception:
+                # A closed UI must not mask the original instrument exception.
+                pass
 
-    def add_series(self, run_id: str, name: str, columns: list[str], rows: list[list[Any]]) -> int:
+    def add_series(self, run_id: str, name: str, columns: list[str], rows: list[list[Any]],
+                   *, stream: str | None = None) -> int:
+        columns_json = json.dumps(list(columns), ensure_ascii=False)
+        rows_json = json.dumps(rows, ensure_ascii=False, default=str)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
                 "INSERT INTO series (run_id, name, columns_json, rows_json) VALUES (?, ?, ?, ?)",
-                (
-                    run_id,
-                    name,
-                    json.dumps(list(columns), ensure_ascii=False),
-                    json.dumps(rows, ensure_ascii=False, default=str),
-                ),
+                (run_id, name, columns_json, rows_json),
             )
+            if stream is not None:
+                conn.execute("DELETE FROM run_samples WHERE run_id=? AND stream=?", (run_id, stream))
+            self._mark_saved(conn, run_id, "series", name, len(rows))
             return int(cur.lastrowid)
 
     def add_waveform(
@@ -189,12 +259,15 @@ class LabStore:
         meta: dict[str, Any] | None = None,
     ) -> int:
         blob = _pack_waveform(x, y)
+        meta_json = json.dumps(meta or {}, ensure_ascii=False)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
                 """INSERT INTO waveforms (run_id, name, x_label, y_label, n_points, meta_json, data_blob)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (run_id, name, x_label, y_label, len(x), json.dumps(meta or {}, ensure_ascii=False), blob),
+                (run_id, name, x_label, y_label, len(x), meta_json, blob),
             )
+            self._mark_saved(conn, run_id, "waveform", name, len(x))
             return int(cur.lastrowid)
 
     def log_audit(
@@ -266,7 +339,11 @@ class LabStore:
 
     def get_series(self, run_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
+            conn.execute("BEGIN")
             rows = conn.execute("SELECT * FROM series WHERE run_id=? ORDER BY id", (run_id,)).fetchall()
+            pending = conn.execute(
+                "SELECT stream, payload FROM run_samples WHERE run_id=? ORDER BY stream, seq", (run_id,)
+            ).fetchall()
         out = []
         for r in rows:
             out.append(
@@ -278,6 +355,13 @@ class LabStore:
                     "rows": json.loads(r["rows_json"]),
                 }
             )
+        partial: dict[str, list[dict[str, Any]]] = {}
+        for sample in pending:
+            partial.setdefault(sample["stream"], []).append(json.loads(sample["payload"]))
+        for index, (stream, samples) in enumerate(partial.items(), 1):
+            columns = list(dict.fromkeys(key for sample in samples for key in sample))
+            out.append({"id": -index, "run_id": run_id, "name": f"partial_{stream}",
+                        "columns": columns, "rows": [[_table_cell(s.get(k)) for k in columns] for s in samples]})
         return out
 
     def get_waveforms(self, run_id: str, include_data: bool = True) -> list[dict[str, Any]]:
