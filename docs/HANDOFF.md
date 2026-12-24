@@ -1,6 +1,6 @@
 # Antigravity 개발 인계
 
-2026-12-24 · 기준 커밋 `c614af1` · **P0 모의 회귀 검증(`91/91` 통과) 및 1차 현장 실장비 검증(읽기 전용 6대, `smu`/`pulser` ON→OFF, `lcr` 정상 기준선, `VI_ERROR_NLISTENERS` 안전 실패, Newport 1936-R `ECHO 1` 수정) 완료. 다음 작업은 현장 잔여 검증(`smu2 --off`·워크플로우 ESTOP·전기적 차단 계측) 또는 `ntfy` 로컬 전송기 / 독립적인 P1 첫 항목이다.**
+2026-12-24 · 기준 커밋 `c614af1` · **P0 모의 회귀 검증(`91/91` 통과) 및 1차 현장 실장비 검증(읽기 전용 6대, `smu`/`smu2`/`pulser` `--off`, `lcr` 정상 기준선, `VI_ERROR_NLISTENERS` 안전 실패, Newport 1936-R `ECHO 1` 수정) 완료. 다음 작업은 현장 잔여 검증(워크플로우 ESTOP·전기적 차단 파형 계측) 또는 `ntfy` 로컬 전송기 / 독립적인 P1 첫 항목이다.**
 
 집에서는 모의 장비로 P0부터 P2까지 개발한다. 실장비 검색·연결·출력 명령은 실행하지 않는다. 첫 연구실 방문에서 P0부터 검증하고 결과를 집에서 재현할 테스트에 반영한다. 방문 전에도 독립적인 P1·P2 작업은 진행할 수 있다.
 
@@ -20,8 +20,8 @@
 
 1. 저장소 루트에서 `git status --short --branch`와 `git log -1 --oneline`으로 로컬 변경과 기준 버전을 확인한다.
 2. **연구실 현장 검증 (1차 완료, 잔여 대기)**:
-   - 1차 완료: 6대 읽기 전용 확인, `smu`/`pulser` ON→OFF 전환 확인, Hioki 3532-50 `UNVERIFIED UNKNOWN` 정상 기준선, 빈 주소·전원 OFF `VI_ERROR_NLISTENERS` 안전 실패, Newport 1936-R `ECHO 1` 수정(`c614af1`). 세부 기록은 [안전 검증](SAFETY.md).
-   - 잔여 대기: `smu2 --off` 확인, 워크플로우 실행 중 실장비 ESTOP, 전기적 출력 차단 지연 독립 계측(오실로스코프), 현장 재시작 절차 확인.
+   - 1차 완료: 6대 읽기 전용 확인, `smu`/`pulser` ON→OFF 및 `smu2` OFF→OFF 확인, Hioki 3532-50 `UNVERIFIED UNKNOWN` 정상 기준선, 빈 주소·전원 OFF `VI_ERROR_NLISTENERS` 안전 실패, Newport 1936-R `ECHO 1` 수정(`c614af1`). 세부 기록은 [안전 검증](SAFETY.md).
+   - 잔여 대기: 워크플로우 실행 중 실장비 ESTOP, 출력 장비(`smu`/`smu2`/`pulser`)의 실제 전기적 차단 파형 계측, 현장 재시작 절차 확인.
 3. **집에서 이어갈 구현**:
    - P0 잔여: `LabStore(on_failure=...)`와 연결되는 `ntfy` 로컬 설정·비동기 전송기 및 전송 실패 격리 테스트([SAFETY.md](SAFETY.md)).
    - 또는 독립적인 **P1 첫 항목**: 포트와 실행 계약, 그룹 라이브러리·인스턴스, 오프라인 검사([WORKFLOWS.md](WORKFLOWS.md)).

@@ -34,7 +34,7 @@
 - [x] `smu` (Keithley 2400 #1, `GPIB0::23`, `physical_id` 지정): `PASS OFF`
 - [x] `smu2` (Keithley 2400 #2, `GPIB0::24`): `PASS OFF`
 - [x] `pulser` (HP/Agilent 81110A, `GPIB0::10`): `PASS OFF/OFF`
-- [x] `scope` (Agilent DSO6104A, USB): `PASS N/A` (`--off` 비지원)
+- [x] `scope` (Agilent DSO6104A, USB): `PASS N/A` (`--off` 비지원 — 측정 전용, 출력 없음)
 - [x] `detector` (Newport 1936-R, `COM7`, `physical_id` 지정): 전원 투입 직후 `ECHO 1` 에코 결함 발견 → 커밋 `c614af1`에서 `Driver.idn()` 자동 복구 및 회귀 테스트(`test_newport1936_idn_recovers_from_echo_on`) 반영 후 `PASS N/A` (`--off` 비지원)
 - [x] `lcr` (Hioki 3532-50, `GPIB0::1`, `physical_id` 지정): `physical_id` 미지정 시 `MappingError` 차단 확인, 지정 후 `UNVERIFIED UNKNOWN` 정상 기준선 확인 (`--off` 비지원 — 출력 차단 릴레이 및 조회 명령 없음)
 
@@ -43,6 +43,7 @@
 본체 AC 전원은 ON으로 유지한 상태에서 출력 ON → OFF 전환을 한 대씩 확인했다.
 
 - [x] `smu`: `ON -> OFF`, `PASS OFF`, `off_query_ms = 7.30 ms` (`:OUTP OFF` 1.46 ms, `:OUTP?` 5.82 ms), 전면 패널 출력 OFF 확인
+- [x] `smu2`: `OFF -> OFF`, `PASS OFF`, `off_query_ms = 6.54 ms` (`:OUTP OFF` 1.54 ms, `:OUTP?` 4.98 ms)
 - [x] `pulser`: `ON/OFF -> OFF/OFF`, `PASS OFF/OFF`, `off_query_ms = 136.86 ms` (`:OUTP1 OFF` 1.45 ms, `:OUTP2 OFF` 1.47 ms, `:OUTP1?` 126.94 ms, `:OUTP2?` 6.97 ms)
 
 ### 안전한 연결 실패 기준선
@@ -52,8 +53,8 @@
 
 ### 미검증 잔여 범위
 
-- `off_query_ms`는 소프트웨어 명령·재조회 시간이며 실제 전기적 출력 차단 시간이 아니다. 오실로스코프 등 독립 계측은 미검증이다.
-- `smu2 --off`, 워크플로우 실행 중 실장비 ESTOP, 현장 재시작 절차는 미검증이다.
+- `off_query_ms`는 소프트웨어 명령·재조회 시간이며 실제 전기적 출력 차단 시간이 아니다. 출력 장비(`smu`/`smu2`/`pulser`)의 실제 전기적 차단 파형 계측은 미검증이다.
+- `smu2`의 `ON -> OFF` 전환, 워크플로우 실행 중 실장비 ESTOP, 현장 재시작 절차는 미검증이다.
 
 ## 실패한 회차 처리
 
