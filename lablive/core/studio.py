@@ -623,12 +623,13 @@ class PlanPreviewDialog(QDialog):
         self.refresh()
 
     def refresh(self) -> None:
-        info = self.graph.describe_plan(self.mode_reg)
+        info = self.graph.describe_plan(self.mode_reg, hybrid_live=True)
+        self.execution_plan = info["execution_plan"]
         self.plan_txt.setPlainText("\n".join(info["lines"]) or "(실행할 노드 없음)")
         self.run_button.setEnabled(not info["errors"])
         if info["errors"]:
             self.warn_lbl.setVisible(True)
-            self.warn_lbl.setText("실행 전 연결 오류\n• " + "\n• ".join(info["errors"]))
+            self.warn_lbl.setText("실행 계획 오류\n• " + "\n• ".join(info["errors"]))
         elif info["warnings"]:
             self.warn_lbl.setVisible(True)
             self.warn_lbl.setText("⚠ 주의:\n• " + "\n• ".join(info["warnings"]))
@@ -1701,15 +1702,17 @@ class StudioWindow(QMainWindow):
             dlg = PlanPreviewDialog(self, self.graph, self.mode_reg)
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return
+            expected_plan = dlg.execution_plan
             if dlg.order_changed:
                 self.rebuild_scene()
             if dlg.chk_skip.isChecked():
                 self._skip_plan_hash = self.graph.structure_hash()
         else:
-            errors = self.graph.port_errors()
-            if errors:
-                QMessageBox.warning(self, "실행 전 연결 오류", "\n".join(errors))
+            info = self.graph.describe_plan(self.mode_reg, hybrid_live=True)
+            if info["errors"]:
+                QMessageBox.warning(self, "실행 계획 오류", "\n".join(info["errors"]))
                 return
+            expected_plan = info["execution_plan"]
         for pw in self._plot_widgets.values():
             pw.clear_data()
         for ni in self._node_items.values():
@@ -1750,6 +1753,7 @@ class StudioWindow(QMainWindow):
                     recipe_registry=self.rec_reg,
                     keep_alive_poll_s=keep_alive_s,
                     hybrid_live=True,
+                    expected_plan=expected_plan,
                 )
                 self._log_queue.put(f"[{status.upper()}] {rid} -> {summary}")
             except HardLimitError as e:

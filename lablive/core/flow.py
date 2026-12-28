@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -324,6 +324,51 @@ def _dev_key_driver(dev_key: str) -> str:
     return dev_key.split("@", 1)[0]
 
 
+@dataclass
+class PlanBlock:
+    """One group body (before loop expansion), or the free-node phase."""
+    group: FlowGroup | None
+    items: list[PlanBlock | list[FlowNode]] = field(default_factory=list)
+
+    def batches(self):
+        for item in self.items:
+            if isinstance(item, PlanBlock):
+                yield from item.batches()
+            else:
+                yield self.group, item
+
+    def snapshot(self) -> dict[str, Any]:
+        g = self.group
+        return {
+            "group": g.id if g else None,
+            "loop": None if not g else {
+                "mode": g.loop_mode, "repeat": int(g.repeat), "settle_s": float(g.settle_s),
+                "while_expr": g.while_expr, "max_iters": int(g.max_iters),
+                "for_var": g.for_var, "for_values": g.for_values,
+            },
+            "items": [
+                item.snapshot() if isinstance(item, PlanBlock) else
+                {"step": int(item[0].step_order), "nodes": [n.id for n in item]}
+                for item in self.items
+            ],
+        }
+
+
+@dataclass
+class ExecutionPlan:
+    blocks: list[PlanBlock]
+    live_ids: set[str]
+    hybrid_live: bool
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "hybrid_live": self.hybrid_live,
+            "free_live": [n.id for block in self.blocks if block.group is None
+                          for _, batch in block.batches() for n in batch if n.id in self.live_ids],
+            "blocks": [block.snapshot() for block in self.blocks],
+        }
+
+
 class FlowGraph:
     def __init__(self, name: str = "untitled"):
         self.name = name
@@ -402,6 +447,7 @@ class FlowGraph:
                         "order": int(g.order),
                         "loop_mode": g.loop_mode,
                         "repeat": int(g.repeat),
+                        "settle_s": float(g.settle_s),
                         "while_expr": g.while_expr,
                         "max_iters": int(g.max_iters),
                         "for_var": g.for_var,
@@ -462,53 +508,60 @@ class FlowGraph:
             errors.append("순환 연결: " + " → ".join(exc.args[1]))
         return errors
 
-    def describe_plan(self, mode_registry: Any = None) -> dict[str, Any]:
-        """사전 실행 계획 요약 + 동일 장비/공유 GPIB 버스 충돌 경고 생성."""
-        runnable_kinds = {"instrument", "control", "source"}
+    def compile_plan(self, mode_registry: Any = None, *, hybrid_live: bool = False) -> ExecutionPlan:
+        parents = TopologicalSorter()
+        for group in self.groups.values():
+            if group.parent_group_id in self.groups:
+                parents.add(group.id, group.parent_group_id)
+        try:
+            parents.prepare()
+        except CycleError as exc:
+            raise ValueError("그룹 순환 참조: " + " → ".join(exc.args[1])) from exc
+
+        steps: dict[str | None, dict[int, list[FlowNode]]] = {}
+        for node in sorted(self.nodes.values(), key=lambda n: n.id):
+            if node.kind in ("source", "instrument", "control"):
+                owner = node.group_id if node.group_id in self.groups else None
+                steps.setdefault(owner, {}).setdefault(int(node.step_order), []).append(node)
+
+        def build(g: FlowGroup, depth: int) -> PlanBlock:
+            if depth > 12:
+                raise ValueError(f"그룹 중첩 깊이 제한 초과: {g.title}")
+            # Stable sort puts a parallel batch before children with the same order.
+            entries: list[tuple[int, PlanBlock | list[FlowNode]]] = list(steps.get(g.id, {}).items())
+            for child in self.child_groups(g.id):
+                if not child.muted:
+                    entries.append((int(child.order), build(child, depth + 1)))
+            return PlanBlock(replace(g), [item for _, item in sorted(entries, key=lambda pair: pair[0])])
+
+        blocks = [build(g, 0) for g in self.child_groups(None) if not g.muted]
+        free = PlanBlock(None)
+        live_ids = set()
+        for _, batch in sorted(steps.get(None, {}).items()):
+            free.items.append(batch)
+            for n in batch:
+                if n.kind == "instrument" and mode_registry is not None:
+                    try:
+                        if mode_registry.get(n.config.get("driver"), n.config.get("mode")).hold:
+                            live_ids.add(n.id)
+                    except KeyError:
+                        pass  # Unknown modes are diagnosed during device preflight.
+        if free.items:
+            blocks.insert(0 if hybrid_live else len(blocks), free)
+        return ExecutionPlan(blocks, live_ids, hybrid_live)
+
+    def describe_plan(self, mode_registry: Any = None, *, hybrid_live: bool = False) -> dict[str, Any]:
+        try:
+            plan = self.compile_plan(mode_registry, hybrid_live=hybrid_live)
+        except ValueError as exc:
+            return {"errors": [str(exc), *self.port_errors()], "lines": [], "warnings": [],
+                    "execution_plan": None, "free_live": [], "free_oneshot": []}
         free_live: list[FlowNode] = []
         free_oneshot: list[FlowNode] = []
         free_live_keys: set[str] = set()
         group_keys: set[str] = set()
         group_sweep_keys: set[str] = set()
-
-        def _is_hold(node: FlowNode) -> bool:
-            if node.kind != "instrument" or mode_registry is None:
-                return False
-            drv = str(node.config.get("driver") or "")
-            mname = str(node.config.get("mode") or "")
-            try:
-                return bool(mode_registry.get(drv, mname).hold)
-            except KeyError:
-                return False
-
-        for n in sorted(self.nodes.values(), key=lambda x: (int(x.step_order), x.id)):
-            if n.kind not in runnable_kinds:
-                continue
-            if not n.group_id or n.group_id not in self.groups:
-                if _is_hold(n):
-                    free_live.append(n)
-                    dk, _drv, _addr = node_device_key(n)
-                    free_live_keys.add(dk)
-                else:
-                    free_oneshot.append(n)
-
         lines: list[str] = []
-        if free_live:
-            lines.append("[자유 상시 노드 — 중단(■) 전까지 유지]")
-            for n in free_live:
-                dk, drv, addr = node_device_key(n)
-                at = f"@{addr}" if addr else ""
-                lines.append(f"  • [#{n.step_order}] {n.title} ({drv}{at}:{n.config.get('mode')})")
-        if free_oneshot:
-            lines.append("[자유 1회 노드 — 완료 후 대기]")
-            for n in free_oneshot:
-                if n.kind == "source":
-                    tag = str(n.config.get("recipe"))
-                else:
-                    _dk, drv, addr = node_device_key(n)
-                    at = f"@{addr}" if addr else ""
-                    tag = f"{drv}{at}:{n.config.get('mode')}"
-                lines.append(f"  • [#{n.step_order}] {n.title} ({tag})")
 
         def _loop_label(g: FlowGroup) -> str:
             if g.loop_mode == "for":
@@ -517,37 +570,49 @@ class FlowGraph:
                 return f"While ({g.while_expr}) max={g.max_iters}"
             return f"Repeat {g.repeat}x"
 
-        def _walk_group(g: FlowGroup, depth: int) -> None:
+        def render(block: PlanBlock, depth: int) -> None:
             pad = "  " * depth
-            if g.muted:
-                lines.append(f"{pad}[MUTE] 그룹 #{g.order} {g.title}")
-                return
-            lines.append(f"{pad}그룹 #{g.order} {g.title} — {_loop_label(g)}")
-            members = [n for n in self.nodes.values() if n.group_id == g.id and n.kind in runnable_kinds]
-            by_step: dict[int, list[FlowNode]] = {}
-            for m in members:
-                by_step.setdefault(int(m.step_order), []).append(m)
-                if m.kind == "instrument":
-                    dk, _drv, _addr = node_device_key(m)
-                    group_keys.add(dk)
-                    if not _is_hold(m):
-                        group_sweep_keys.add(dk)
-            for step_k in sorted(by_step):
-                batch = by_step[step_k]
-                if len(batch) > 1:
-                    names = ", ".join(f"{b.title}" for b in batch)
-                    lines.append(f"{pad}  ├─ [#{step_k} 병렬] {names}")
-                else:
-                    b = batch[0]
-                    lines.append(f"{pad}  ├─ [#{step_k}] {b.title} ({b.config.get('mode') or b.config.get('recipe')})")
-            for child in self.child_groups(g.id):
-                _walk_group(child, depth + 1)
+            g = block.group
+            if g:
+                lines.append(f"{pad}그룹 #{g.order} {g.title} — {_loop_label(g)}")
+            else:
+                lines.append("[자유 노드]")
+            for item in block.items:
+                if isinstance(item, PlanBlock):
+                    render(item, depth + 1)
+                    continue
+                labels = []
+                for n in item:
+                    dk, drv, addr = node_device_key(n)
+                    tag = n.config.get("recipe") if n.kind == "source" else (
+                        f"{drv}{'@' + addr if addr else ''}:{n.config.get('mode')}"
+                    )
+                    kind = ""
+                    if not g:
+                        if n.id in plan.live_ids:
+                            free_live.append(n)
+                            free_live_keys.add(dk)
+                            kind = "상시 "
+                        else:
+                            free_oneshot.append(n)
+                            kind = "1회 "
+                    elif n.kind == "instrument":
+                        group_keys.add(dk)
+                        try:
+                            hold = mode_registry and mode_registry.get(drv, n.config.get("mode")).hold
+                        except KeyError:
+                            hold = False
+                        if not hold:
+                            group_sweep_keys.add(dk)
+                    labels.append(f"{kind}{n.title} ({tag})")
+                parallel = " 병렬" if len(item) > 1 else ""
+                lines.append(f"{pad}  ├─ [#{item[0].step_order}{parallel}] " + ", ".join(labels))
 
-        roots = self.child_groups(None)
-        if roots:
-            lines.append("[그룹 시퀀스]")
-            for r in roots:
-                _walk_group(r, 1)
+        for block in plan.blocks:
+            render(block, 0)
+        for g in self.groups.values():
+            if g.muted:
+                lines.append(f"[MUTE] 그룹 #{g.order} {g.title}")
 
         warnings: list[str] = []
         for dk in sorted(free_live_keys & group_keys):
@@ -558,6 +623,7 @@ class FlowGraph:
             for dk in sorted(free_gpib - group_keys):
                 warnings.append(f"공유 GPIB 버스({dk}): 스윕/시퀀스 중 같은 버스 자유 폴링이 일시정지됩니다.")
         return {
+            "execution_plan": plan.snapshot(),
             "free_live": [n.id for n in free_live],
             "free_oneshot": [n.id for n in free_oneshot],
             "warnings": warnings,
@@ -617,38 +683,16 @@ class FlowGraph:
                 keys.append(tk)
         return keys
 
-    def execution_plan(self) -> list[tuple[FlowGroup | None, list[list[FlowNode]]]]:
-        """실행 가능한(muted=False) 그룹별 step_order 병렬 배치 계획 반환."""
-        runnable_kinds = {"instrument", "control", "source"}
-        plan: list[tuple[FlowGroup | None, list[list[FlowNode]]]] = []
-        ordered_groups = sorted(self.groups.values(), key=lambda g: (g.order, g.id))
-        grouped_ids: set[str] = set()
-
-        for grp in ordered_groups:
-            members = [n for n in self.nodes.values() if n.group_id == grp.id and n.kind in runnable_kinds]
-            grouped_ids.update(n.id for n in members)
-            if grp.muted or not members:
-                continue
-            by_step: dict[int, list[FlowNode]] = {}
-            for m in members:
-                by_step.setdefault(int(m.step_order), []).append(m)
-            batches = [by_step[k] for k in sorted(by_step)]
-            plan.append((grp, batches))
-
-        # 그룹에 속하지 않은 실행 노드들
-        ungrouped = [
-            n
-            for n in self.nodes.values()
-            if (not n.group_id or n.group_id not in self.groups)
-            and n.id not in grouped_ids
-            and n.kind in runnable_kinds
-        ]
-        if ungrouped:
-            by_step_u: dict[int, list[FlowNode]] = {}
-            for m in ungrouped:
-                by_step_u.setdefault(int(m.step_order), []).append(m)
-            plan.append((None, [by_step_u[k] for k in sorted(by_step_u)]))
-        return plan
+    def execution_plan(self, *, hybrid_live: bool = False) -> list[tuple[FlowGroup | None, list[list[FlowNode]]]]:
+        """Legacy batch view. A parent can resume after a nested group."""
+        result = []
+        for block in self.compile_plan(hybrid_live=hybrid_live).blocks:
+            for group, batch in block.batches():
+                group = self.groups[group.id] if group else None
+                if not result or result[-1][0] is not group:
+                    result.append((group, []))
+                result[-1][1].append(batch)
+        return result
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1831,6 +1875,7 @@ class WorkflowExecutor:
         recipe_registry: Any = None,
         keep_alive_poll_s: float | None = None,
         hybrid_live: bool = False,
+        expected_plan: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any], str]:
         from .bench import resolve_devices
         from .bus import BusManager
@@ -1843,34 +1888,16 @@ class WorkflowExecutor:
         if errors:
             raise ValueError("\n".join(errors))
         evt = abort_event if abort_event is not None else threading.Event()
-        runnable_kinds = {"instrument", "control", "source"}
-
-        # 1) 모든 활성 노드 수집 (중첩 그룹 포함 + 그룹 밖 자유 노드)
-        active_nodes: list[FlowNode] = []
-
-        def _collect_group_nodes(grp: FlowGroup) -> None:
-            if grp.muted:
-                return
-            for n in self.graph.nodes.values():
-                if n.group_id == grp.id and n.kind in runnable_kinds:
-                    active_nodes.append(n)
-            for child in self.graph.child_groups(grp.id):
-                _collect_group_nodes(child)
-
-        root_groups = self.graph.child_groups(None)
-        for rg in root_groups:
-            _collect_group_nodes(rg)
-
-        ungrouped_nodes = sorted(
-            [
-                n
-                for n in self.graph.nodes.values()
-                if (not n.group_id or n.group_id not in self.graph.groups) and n.kind in runnable_kinds
-            ],
-            key=lambda x: (int(x.step_order), x.id),
-        )
-        active_nodes.extend(ungrouped_nodes)
-
+        plan = self.graph.compile_plan(self.mode_reg, hybrid_live=hybrid_live)
+        snapshot = plan.snapshot()
+        if expected_plan is not None and snapshot != expected_plan:
+            raise ValueError("미리보기 이후 실행 계획이 변경되었습니다. 계획을 다시 확인하세요.")
+        active_nodes = [n for block in plan.blocks for _, batch in block.batches() for n in batch]
+        run_params = {
+            "groups": sum(b.group is not None for b in plan.blocks),
+            "hybrid_live": hybrid_live,
+            "execution_plan": snapshot,
+        }
         if not active_nodes:
             raise RuntimeError("실행할 활성 노드가 없습니다 (모든 그룹이 Mute되었거나 노드 없음).")
 
@@ -1959,6 +1986,7 @@ class WorkflowExecutor:
         run_id = new_run_id("studio")
         status = "failed"
         summary: dict[str, Any] = {"workflow": self.graph.name, "nodes_run": 0, "hold_active": [], "free_live": []}
+        summary["started_batches"] = []
         run_created = False
         resolving = False
         poll_stop = threading.Event()
@@ -2033,7 +2061,7 @@ class WorkflowExecutor:
                 recipe="studio_flow",
                 operator=operator,
                 note=self.graph.name,
-                params={"groups": len(root_groups), "hybrid_live": bool(hybrid_live)},
+                params=run_params,
                 instruments=inst_meta,
             )
             run_created = True
@@ -2124,6 +2152,7 @@ class WorkflowExecutor:
             def _run_batch(batch: list[FlowNode], loop_vars: dict[str, Any] | None = None, is_free: bool = False) -> None:
                 if evt.is_set():
                     raise RuntimeError("실행 중단 요청됨")
+                summary["started_batches"].append([n.id for n in batch])
                 pause_set: set[str] = set()
                 if not is_free:
                     for n in batch:
@@ -2195,9 +2224,11 @@ class WorkflowExecutor:
                             return
                         raise
 
-            def _exec_group(grp: FlowGroup, loop_vars: dict[str, Any], depth: int = 0) -> None:
+            def _exec_group(block: PlanBlock, loop_vars: dict[str, Any]) -> None:
+                grp = block.group
+                assert grp is not None
                 try:
-                    _run_group(grp, loop_vars, depth)
+                    _run_group(block, loop_vars)
                 except Exception as exc:
                     if not failures and not evt.is_set():
                         failure = summary.setdefault("failure", {
@@ -2207,33 +2238,20 @@ class WorkflowExecutor:
                         failure["group_path"].insert(0, grp.id)
                     raise
 
-            def _run_group(grp: FlowGroup, loop_vars: dict[str, Any], depth: int) -> None:
-                if grp.muted:
-                    return
-                if depth > 12:
-                    raise RuntimeError(f"그룹 중첩 깊이 제한 초과: {grp.title}")
-                members = [n for n in self.graph.nodes.values() if n.group_id == grp.id and n.kind in runnable_kinds]
-                by_step: dict[int, list[FlowNode]] = {}
-                for m in members:
-                    by_step.setdefault(int(m.step_order), []).append(m)
-                children = [c for c in self.graph.child_groups(grp.id) if not c.muted]
-                if not by_step and not children:
+            def _run_group(block: PlanBlock, loop_vars: dict[str, Any]) -> None:
+                grp = block.group
+                assert grp is not None
+                if not block.items:
                     return
 
                 def _run_body(cur_vars: dict[str, Any]) -> None:
-                    # 직속 멤버 배치와 직속 자식 그룹을 order/step_order 기준으로 정렬 실행
-                    items: list[tuple[int, int, str, Any]] = []
-                    for sk, batch in by_step.items():
-                        items.append((sk, 0, f"b_{sk}", batch))
-                    for ch in children:
-                        items.append((int(ch.order), 1, ch.id, ch))
-                    for _, kind_flag, _, obj in sorted(items, key=lambda x: (x[0], x[1], x[2])):
+                    for item in block.items:
                         if evt.is_set():
                             raise RuntimeError("실행 중단 요청됨")
-                        if kind_flag == 0:
-                            _run_batch(obj, loop_vars=cur_vars, is_free=False)
+                        if isinstance(item, PlanBlock):
+                            _exec_group(item, cur_vars)
                         else:
-                            _exec_group(obj, cur_vars, depth + 1)
+                            _run_batch(item, loop_vars=cur_vars)
 
                 mode_l = str(grp.loop_mode or "repeat").lower()
                 if mode_l == "for":
@@ -2279,18 +2297,15 @@ class WorkflowExecutor:
             # 3) 기준 시계 시작 (elapsed_s = 0s 고정)
             self.engine.start_run_clock()
 
-            if hybrid_live:
-                # 3a) 자유 노드 먼저 시작 (Hold 노드는 _free_live_nodes에 등록)
-                if ungrouped_nodes:
-                    by_step_u: dict[int, list[FlowNode]] = {}
-                    for m in ungrouped_nodes:
-                        by_step_u.setdefault(int(m.step_order), []).append(m)
-                    for sk in sorted(by_step_u):
-                        _run_batch(by_step_u[sk], is_free=True)
+            live_poll_dt = max(0.01, float(keep_alive_poll_s if keep_alive_poll_s is not None else 0.2))
+            for block in plan.blocks:
+                if block.group is not None:
+                    _exec_group(block, {})
+                    continue
+                for _, batch in block.batches():
+                    _run_batch(batch, is_free=True)
 
-                # 3b) 자유 상시 노드 백그라운드 폴링 시작
-                live_poll_dt = max(0.01, float(keep_alive_poll_s if keep_alive_poll_s is not None else 0.2))
-                if self._free_live_nodes and not evt.is_set():
+                if hybrid_live and self._free_live_nodes and not evt.is_set():
                     def _bg_poll() -> None:
                         while not evt.is_set() and not poll_stop.is_set():
                             if evt.wait(timeout=live_poll_dt):
@@ -2304,10 +2319,7 @@ class WorkflowExecutor:
                     poll_thread = threading.Thread(target=_bg_poll, daemon=True)
                     poll_thread.start()
 
-                # 3c) 루트 그룹 시퀀스 실행 (중첩 For/While/Repeat 지원)
-                for rg in root_groups:
-                    _exec_group(rg, {}, 0)
-
+            if hybrid_live:
                 # 3d) 그룹 완료 후 자유 상시 노드 또는 수동 유지가 있으면 중단까지 계속 유지
                 stay_alive = bool(self._free_live_nodes) or (
                     keep_alive_poll_s is not None and keep_alive_poll_s > 0 and bool(self._hold_nodes)
@@ -2328,15 +2340,6 @@ class WorkflowExecutor:
                             if grp_hold:
                                 _poll_once_dict(grp_hold)
             else:
-                for rg in root_groups:
-                    _exec_group(rg, {}, 0)
-                if ungrouped_nodes:
-                    by_step_u = {}
-                    for m in ungrouped_nodes:
-                        by_step_u.setdefault(int(m.step_order), []).append(m)
-                    for sk in sorted(by_step_u):
-                        _run_batch(by_step_u[sk], is_free=True)
-
                 if keep_alive_poll_s is not None and keep_alive_poll_s > 0 and self._hold_nodes and not evt.is_set():
                     poll_dt = max(0.01, float(keep_alive_poll_s))
                     self.log("[수동 유지] 중단(■) 전까지 실시간 모니터링 및 출력 토글 활성")
@@ -2403,7 +2406,7 @@ class WorkflowExecutor:
                     summary["phase"] = "resolve_devices"
                     self.store.create_run(
                         run_id=run_id, recipe="studio_flow", operator=operator, note=self.graph.name,
-                        params={"groups": len(root_groups), "hybrid_live": hybrid_live},
+                        params=run_params,
                         instruments={k: {"driver": v[0], "address": v[1]} for k, v in shutdown_results.items()},
                     )
                     run_created = True

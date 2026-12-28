@@ -8,7 +8,7 @@
 - [x] 간선과 포트 선언에 같은 방향 규칙을 적용한다. math·plot·sink만 입력을 받고 source·instrument·control·math만 출력한다. `test_specs_respect_node_direction_without_edges`
 - [x] Mute는 그룹 실행을 건너뛰지만 다른 그룹에서 들어오는 데이터 전달은 차단하지 않는다. 따라서 그래프 전체를 검사하며 Mute 그룹의 필수 입력 미연결도 실행을 차단한다. `test_muted_group_still_requires_valid_wiring`
 - [x] Studio 미리보기에서 오류가 있으면 실행 버튼을 비활성화하고, 미리보기를 건너뛰어도 버퍼 초기화 전에 차단한다. `test_studio_preview_and_skip_preview_block_invalid_ports`
-- [ ] 중첩 그룹, Mute, 자유 상시·1회 노드의 실행 순서를 한 계획에서 계산하고 미리보기·실행·회차 기록을 대조한다.
+- [x] 중첩 그룹, Mute, 자유 상시·1회 노드의 실행 순서를 한 계획에서 계산하고 미리보기·실행·회차 기록을 대조한다. `test_preview_execution_and_stored_nested_plan`, `test_nested_for_while_groups_and_hybrid_live_and_plan_preview`
 
 `FlowNode.inputs`와 `outputs`에 포트 이름을 두고 `input_specs`와 `output_specs`에 이름별로 `PortSpec`을 선언한다. 예를 들어 `default_iv_flow()`의 `src_iv.meas_V`는 `PortSpec("number", "V", description="측정 전압")`이다. 수신 노드의 `input_specs["in"] = PortSpec("number", "V", required=True)`는 전압으로 선언한 개별 출력만 받는다.
 
@@ -31,7 +31,16 @@
 
 ## 실행 순서와 이식성
 
-- [ ] 미리보기·실행·기록이 같은 계획을 사용한다. 부모의 1번·3번 노드 사이에 2번 자식 그룹을 넣고 세 곳 모두 1 → 2 → 3인지 검증한다. 조건에 따라 달라지는 경로는 예정과 실제 선택을 구분한다.
+- [x] 루트를 깊이 0으로 두고 12까지 허용한다. 13부터 장비 연결 전에 차단한다. `test_group_depth_limit_before_device_resolution`
+- [x] Studio에서 그룹·노드 순서를 바꾸면 미리보기 텍스트와 계획이 즉시 갱신된다. `test_preview_refreshes_after_group_and_node_order_changes`
+
+- [x] 부모 1번 → 자식 2번 → 부모 3번 순서를 미리보기·실제 노드 시작·SQLite 기록에서 대조했다. While 조건이 거짓인 그룹은 예정에만 남는다. `test_preview_execution_and_stored_nested_plan`
+- [x] 병렬 배치의 표시·기록 순서는 노드 ID순이다. 같은 순번이면 직속 노드 병렬 배치를 먼저 실행하고 자식 그룹은 ID 순으로 실행한다. 미리보기 이후 반복 횟수 변경과 그룹 순환 참조를 장비 연결 전에 차단한다. `test_parallel_batch_precedes_equal_order_children_and_repeats`
+
+`FlowGraph.compile_plan()`은 Mute 그룹과 그 하위 그룹을 제외한다. Studio(`hybrid_live=True`)는 자유 노드를 스텝 순으로 먼저 시작하고 상시 노드를 폴링하면서 그룹을 실행한다. 일반 실행(`False`)은 그룹 후 자유 노드를 실행한다. 미리보기에도 같은 옵션을 전달한다. Studio에서 미리보기와 실행 직전 계획이 다르면 다시 확인해야 한다.
+
+`LabStore.get_run(id)`의 `params.execution_plan.blocks`는 반복을 펼치기 전 그룹과 배치 목록이다. `group`이 null이면 자유 노드다. `summary.started_batches`는 실제 시작한 배치별 노드 ID를 반복 순서대로 담는다. 한 배치 안의 ID 순서는 병렬 작업의 완료 순서를 뜻하지 않는다. 백그라운드 폴링은 별도 배치로 세지 않는다.
+
 - [ ] 다른 제조사의 장비로 역할을 다시 연결해도 그룹·조건식·반복 구조를 보존한다. 포트의 물리량·단위·설정값과 측정값·스칼라와 배열을 비교하고 사라진 포트는 표시한다. 필수 연결을 복구하기 전에는 실행을 막는다.
 - [ ] 워크플로우에 형식 버전을 저장한다. 공개 스키마·노드 입출력 목록·예제 JSON으로 외부 도구가 만든 초안을 열고, 미지원 버전이나 누락된 포트를 조용히 삭제하지 않는지 검사한다.
 - [ ] While 조건 충족과 반복 한도 소진을 구분한다. 안정화에 실패해 한도에 도달하면 `LIMIT_REACHED`를 상위 그룹에 전달하고 성공 경로로 넘어가지 않는다.

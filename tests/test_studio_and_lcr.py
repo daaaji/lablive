@@ -962,7 +962,8 @@ class TestFlowAndStudio(unittest.TestCase):
         gh.nodes["free_k"].step_order = 2
         self.assertNotEqual(h1, gh.structure_hash())
 
-        plan_info = gh.describe_plan(mreg)
+        plan_info = gh.describe_plan(mreg, hybrid_live=True)
+        self.assertEqual(plan_info["free_live"], ["free_pm", "free_k"])
         self.assertTrue(any("GPIB" in w for w in plan_info["warnings"]))
 
         # 4) hybrid_live keeps free nodes alive after group finishes + update_node_params works live
@@ -978,7 +979,9 @@ class TestFlowAndStudio(unittest.TestCase):
 
         def _run_h():
             try:
-                ex_h.execute(sim=True, abort_event=evt, keep_alive_poll_s=0.02, hybrid_live=True)
+                rid, _, _ = ex_h.execute(sim=True, abort_event=evt, keep_alive_poll_s=0.02,
+                                         hybrid_live=True, expected_plan=plan_info["execution_plan"])
+                err_box["rid"] = rid
             except BaseException as e:  # noqa: BLE001
                 err_box["err"] = e
 
@@ -1004,12 +1007,16 @@ class TestFlowAndStudio(unittest.TestCase):
         self.assertNotIn("err", err_box)
 
         # 5) PlanPreviewDialog smoke test
+        saved = store.get_run(err_box["rid"])
+        self.assertEqual(saved["params"]["execution_plan"], plan_info["execution_plan"])
+        self.assertEqual(saved["summary"]["started_batches"], [["free_pm"], ["free_k"], ["grp_lcr"]])
         try:
             from PySide6.QtWidgets import QApplication
             from lablive.core.studio import PlanPreviewDialog
 
             app = QApplication.instance() or QApplication([])
             dlg = PlanPreviewDialog(None, gh, mreg)
+            self.assertEqual(dlg.execution_plan, saved["params"]["execution_plan"])
             self.assertTrue(dlg.warn_lbl.isVisible() or bool(plan_info["warnings"]))
             self.assertIn("GPIB", dlg.warn_lbl.text())
             self.assertFalse(dlg.chk_skip.isChecked())
@@ -1017,6 +1024,39 @@ class TestFlowAndStudio(unittest.TestCase):
             app.processEvents()
         except ImportError:
             pass
+
+    def test_preview_refreshes_after_group_and_node_order_changes(self):
+        from lablive.core.flow import FlowGroup, FlowNode
+        try:
+            from PySide6.QtWidgets import QApplication
+            from lablive.core.studio import PlanPreviewDialog
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        app = QApplication.instance() or QApplication([])
+        graph = FlowGraph("order")
+        graph.add_group(FlowGroup("parent", "Parent"))
+        child = graph.add_group(FlowGroup("child", "Child", order=2, parent_group_id="parent"))
+        graph.add_node(FlowNode("first", "control", "First", group_id="parent"))
+        last = graph.add_node(FlowNode("last", "control", "Last", group_id="parent", step_order=3))
+        graph.add_node(FlowNode("middle", "control", "Middle", group_id="child"))
+        dlg = PlanPreviewDialog(None, graph, ModeRegistry().load_all())
+
+        def check_order(expected):
+            items = dlg.execution_plan["blocks"][0]["items"]
+            self.assertEqual([i["group"] if "group" in i else i["nodes"][0] for i in items], expected)
+            lines = dlg.plan_txt.toPlainText()
+            self.assertEqual(sorted(expected, key=lambda key: lines.index(key.title())), expected)
+
+        try:
+            check_order(["first", "child", "last"])
+            dlg._on_group_order(child, 4)
+            check_order(["first", "last", "child"])
+            dlg._on_node_order(last, 5)
+            check_order(["first", "child", "last"])
+            self.assertEqual(dlg.execution_plan["blocks"][0]["items"][-1]["step"], 5)
+        finally:
+            dlg.close()
+            app.processEvents()
 
     def test_studio_plot_apply_independent_and_preserves_history(self):
         try:

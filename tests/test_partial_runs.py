@@ -30,6 +30,96 @@ class TestPartialRuns(unittest.TestCase):
         self.recipe = RecipeRegistry().load_all().create("smu_iv")
         self.params = {"points": 4, "dwell_s": 0}
 
+    def test_preview_execution_and_stored_nested_plan(self):
+        graph = FlowGraph("nested")
+        graph.add_group(FlowGroup("parent", "Parent"))
+        graph.add_group(FlowGroup("child", "Child", order=2, parent_group_id="parent"))
+        graph.add_group(FlowGroup("muted", "Muted", muted=True))
+        graph.add_group(FlowGroup("hidden", "Hidden", parent_group_id="muted"))
+        graph.add_group(FlowGroup("conditional", "Conditional", order=4, parent_group_id="parent",
+                                  loop_mode="while", while_expr="iter_idx < 1"))
+        for nid, owner, step in (("third", "parent", 3), ("first", "parent", 1),
+                                 ("second", "child", 1), ("disabled", "hidden", 1),
+                                 ("skipped", "conditional", 1), ("free", None, 1)):
+            graph.add_node(FlowNode(nid, "control", nid, group_id=owner, step_order=step,
+                                    config={"driver": "control", "mode": "wait_delay",
+                                            "params": {"seconds": 0.01}}))
+        modes = ModeRegistry().load_all()
+        for hybrid in (False, True):
+            with self.subTest(hybrid=hybrid):
+                preview = graph.describe_plan(modes, hybrid_live=hybrid)
+                expected = ["first", "second", "third"]
+                expected.insert(0 if hybrid else len(expected), "free")
+                lines = "\n".join(preview["lines"])
+                self.assertNotIn("disabled", lines)
+                self.assertIn("skipped", lines)
+                self.assertEqual(sorted(expected, key=lines.index), expected)
+                engine = FlowEngine(graph)
+                executor = WorkflowExecutor(graph, engine, self.reg, modes, self.store, self.limits,
+                                            self.bench, log=lambda _: None)
+                with patch.object(engine, "mark_node_start", wraps=engine.mark_node_start) as starts:
+                    rid, _, status = executor.execute(sim=True, hybrid_live=hybrid,
+                                                      expected_plan=preview["execution_plan"])
+                self.assertEqual(status, "completed")
+                self.assertEqual([call.args[0] for call in starts.call_args_list], expected)
+                saved = self.store.get_run(rid)
+                self.assertEqual(saved["params"]["execution_plan"], preview["execution_plan"])
+                self.assertEqual(saved["summary"]["started_batches"], [[nid] for nid in expected])
+
+    def test_parallel_batch_precedes_equal_order_children_and_repeats(self):
+        graph = FlowGraph("tie")
+        graph.add_group(FlowGroup("root", "Root", repeat=2))
+        for key in ("z", "a"):
+            graph.add_group(FlowGroup(key, key, parent_group_id="root"))
+        for key, owner in (("right", "root"), ("left", "root"), ("Z", "z"), ("A", "a")):
+            graph.add_node(FlowNode(key, "control", key, group_id=owner,
+                                    config={"driver": "control", "mode": "wait_delay",
+                                            "params": {"seconds": 0.01}}))
+        batches = [["left", "right"], ["A"], ["Z"]]
+        data = graph.to_dict()
+        data["nodes"].reverse()
+        restored = FlowGraph.from_dict(data)
+        self.assertEqual(graph.structure_hash(), restored.structure_hash())
+        self.assertEqual(graph.describe_plan(), restored.describe_plan())
+        self.assertEqual(graph.execution_plan(), restored.execution_plan())
+        self.assertEqual([[n.id for n in batch] for _, group in graph.execution_plan()
+                          for batch in group], batches)
+        modes = ModeRegistry().load_all()
+        executor = WorkflowExecutor(graph, FlowEngine(graph), self.reg, modes, self.store,
+                                    self.limits, self.bench, log=lambda _: None)
+        preview = graph.describe_plan(modes)["execution_plan"]
+        rid, _, _ = executor.execute(sim=True, expected_plan=preview)
+        self.assertEqual(self.store.get_run(rid)["summary"]["started_batches"], batches * 2)
+        graph.groups["root"].repeat = 3
+        with patch("lablive.core.bench.resolve_devices") as resolve:
+            with self.assertRaisesRegex(ValueError, "계획이 변경"):
+                executor.execute(sim=True, expected_plan=preview)
+            resolve.assert_not_called()
+        graph.groups["root"].parent_group_id = "a"
+        self.assertIn("순환 참조", graph.describe_plan(modes)["errors"][0])
+        with self.assertRaisesRegex(ValueError, "순환 참조"):
+            executor.execute(sim=True)
+
+    def test_group_depth_limit_before_device_resolution(self):
+        graph = FlowGraph("depth")
+        parent = None
+        for depth in range(13):
+            key = f"g{depth}"
+            graph.add_group(FlowGroup(key, key, parent_group_id=parent))
+            parent = key
+        graph.add_node(FlowNode("wait", "control", "Wait", group_id=parent))
+        self.assertEqual(graph.describe_plan()["errors"], [])
+        self.assertEqual(graph.execution_plan()[0][0].id, "g12")
+        graph.add_group(FlowGroup("g13", "g13", parent_group_id=parent))
+        graph.nodes["wait"].group_id = "g13"
+        self.assertIn("깊이 제한 초과: g13", graph.describe_plan()["errors"][0])
+        executor = WorkflowExecutor(graph, FlowEngine(graph), self.reg, ModeRegistry().load_all(),
+                                    self.store, self.limits, self.bench)
+        with patch("lablive.core.bench.resolve_devices") as resolve:
+            with self.assertRaisesRegex(ValueError, "깊이 제한 초과: g13"):
+                executor.execute(sim=True)
+            resolve.assert_not_called()
+
     def fail_third_read(self):
         return patch.object(self.reg.get("keithley2400").hook_cls, "read",
                             side_effect=[(1.5, .001), (2.5, .002), TimeoutError("mock transport timeout")])
