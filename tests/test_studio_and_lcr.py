@@ -1303,6 +1303,92 @@ class TestFlowAndStudio(unittest.TestCase):
         self.assertEqual(saved["smu"]["address"], "GPIB0::23::INSTR")
         self.assertEqual(saved["smu2"]["address"], "GPIB0::24::INSTR")
 
+    def test_studio_canvas_reset_view_and_zoom_bounds(self):
+        try:
+            from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+            from PySide6.QtGui import QKeyEvent, QWheelEvent
+            from PySide6.QtWidgets import QApplication
+            from lablive.core.studio import FlowCanvas, StudioWindow
+        except ImportError as e:
+            self.skipTest(f"PySide6/pyqtgraph 없음: {e}")
+
+        app = QApplication.instance() or QApplication([])
+        win = StudioWindow(home=str(self.home), sim=True)
+        try:
+            win.show()
+            app.processEvents()
+
+            canvas = win.canvas
+            vp = canvas.viewport().rect()
+            init_center = canvas.mapToScene(vp.center())
+            self.assertAlmostEqual(canvas.current_zoom(), 1.0, places=4)
+            self.assertIn("100%", canvas.btn_reset_view.text())
+            self.assertTrue(canvas.btn_reset_view.isVisible())
+            self.assertLessEqual(canvas.btn_reset_view.geometry().right(), vp.right())
+            self.assertLessEqual(canvas.btn_reset_view.geometry().bottom(), vp.bottom())
+
+            def _wheel(dy: int) -> None:
+                ev = QWheelEvent(
+                    QPointF(vp.center()),
+                    QPointF(vp.center()),
+                    QPoint(0, 0),
+                    QPoint(0, dy),
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                    Qt.ScrollPhase.NoScrollPhase,
+                    False,
+                )
+                canvas.wheelEvent(ev)
+
+            # Excessive zoom-out is clamped to MIN_ZOOM and panning away can be reset via button
+            for _ in range(30):
+                _wheel(-120)
+            self.assertAlmostEqual(canvas.current_zoom(), FlowCanvas.MIN_ZOOM, places=4)
+            self.assertIn("20%", canvas.btn_reset_view.text())
+
+            canvas.centerOn(-3000, -3000)
+            app.processEvents()
+            far_center = canvas.mapToScene(vp.center())
+            self.assertGreater(abs(far_center.x() - init_center.x()), 1000.0)
+
+            canvas.btn_reset_view.click()
+            app.processEvents()
+            reset_center = canvas.mapToScene(vp.center())
+            self.assertAlmostEqual(canvas.current_zoom(), 1.0, places=4)
+            self.assertIn("100%", canvas.btn_reset_view.text())
+            self.assertAlmostEqual(reset_center.x(), init_center.x(), delta=2.0)
+            self.assertAlmostEqual(reset_center.y(), init_center.y(), delta=2.0)
+
+            # Excessive zoom-in is clamped to MAX_ZOOM and Ctrl+0 resets view
+            for _ in range(30):
+                _wheel(120)
+            self.assertAlmostEqual(canvas.current_zoom(), FlowCanvas.MAX_ZOOM, places=4)
+            self.assertIn("300%", canvas.btn_reset_view.text())
+            canvas.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_0, Qt.KeyboardModifier.ControlModifier))
+            app.processEvents()
+            self.assertAlmostEqual(canvas.current_zoom(), 1.0, places=4)
+
+            # Loading another preset resets zoom and records that preset's initial position
+            _wheel(-120)
+            self.assertLess(canvas.current_zoom(), 1.0)
+            win.load_graph(preset_segment_sweep_flow())
+            app.processEvents()
+            seg_init = canvas.mapToScene(vp.center())
+            self.assertAlmostEqual(canvas.current_zoom(), 1.0, places=4)
+
+            _wheel(-120)
+            canvas.centerOn(2500, 2500)
+            app.processEvents()
+            canvas.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Home, Qt.KeyboardModifier.NoModifier))
+            app.processEvents()
+            seg_reset = canvas.mapToScene(vp.center())
+            self.assertAlmostEqual(canvas.current_zoom(), 1.0, places=4)
+            self.assertAlmostEqual(seg_reset.x(), seg_init.x(), delta=2.0)
+            self.assertAlmostEqual(seg_reset.y(), seg_init.y(), delta=2.0)
+        finally:
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

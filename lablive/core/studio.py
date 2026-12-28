@@ -302,6 +302,10 @@ class NodeItem(QGraphicsRectItem):
 
 
 class FlowCanvas(QGraphicsView):
+    MIN_ZOOM = 0.2
+    MAX_ZOOM = 3.0
+    DEFAULT_VIEW_CENTER = QPointF(350.0, 260.0)
+
     def __init__(self, studio: StudioWindow):
         super().__init__()
         self.studio = studio
@@ -317,6 +321,71 @@ class FlowCanvas(QGraphicsView):
         self._temp_line: QGraphicsPathItem | None = None
         self._panning: bool = False
         self._pan_last_pos: Any = None
+        self._initial_center: QPointF = QPointF(self.DEFAULT_VIEW_CENTER)
+        self._initial_zoom: float = 1.0
+        self._initial_view_applied: bool = False
+
+        self.btn_reset_view = QPushButton("위치·배율 초기화 (100%)", self.viewport())
+        self.btn_reset_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_reset_view.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_view.setToolTip("캔버스를 최초 위치와 100% 배율로 되돌립니다 (Ctrl+0 / Home)")
+        self.btn_reset_view.setStyleSheet(
+            "QPushButton {"
+            "background-color: rgba(255, 255, 255, 235);"
+            "color: #111111;"
+            "border: 1px solid #111111;"
+            "border-radius: 4px;"
+            "padding: 4px 10px;"
+            "font-weight: bold;"
+            "}"
+            "QPushButton:hover { background-color: #f1f5f9; }"
+            "QPushButton:pressed { background-color: #e2e8f0; }"
+        )
+        self.btn_reset_view.clicked.connect(self.reset_view)
+        self._update_view_controls()
+
+    def current_zoom(self) -> float:
+        return float(self.transform().m11())
+
+    def set_initial_view(self, center: QPointF | None = None, zoom: float = 1.0) -> None:
+        if center is None:
+            rect = self.scene_obj.itemsBoundingRect()
+            center = rect.center() if not rect.isEmpty() else QPointF(self.DEFAULT_VIEW_CENTER)
+        self._initial_center = QPointF(center)
+        self._initial_zoom = max(self.MIN_ZOOM, min(self.MAX_ZOOM, float(zoom)))
+        self.reset_view()
+
+    def reset_view(self) -> None:
+        self.resetTransform()
+        if abs(self._initial_zoom - 1.0) > 1e-6:
+            self.scale(self._initial_zoom, self._initial_zoom)
+        self.centerOn(self._initial_center)
+        self._update_view_controls()
+
+    def _update_view_controls(self) -> None:
+        pct = max(1, round(self.current_zoom() * 100))
+        self.btn_reset_view.setText(f"위치·배율 초기화 ({pct}%)")
+        self.btn_reset_view.adjustSize()
+        self._position_overlay_controls()
+
+    def _position_overlay_controls(self) -> None:
+        margin = 12
+        vp = self.viewport().rect()
+        x = max(margin, vp.width() - self.btn_reset_view.width() - margin)
+        y = max(margin, vp.height() - self.btn_reset_view.height() - margin)
+        self.btn_reset_view.move(x, y)
+        self.btn_reset_view.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_overlay_controls()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._position_overlay_controls()
+        if not self._initial_view_applied:
+            self._initial_view_applied = True
+            self.reset_view()
 
     def mousePressEvent(self, event) -> None:
         if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
@@ -377,12 +446,27 @@ class FlowCanvas(QGraphicsView):
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
-        self.scale(factor, factor)
+        delta_y = event.angleDelta().y()
+        if delta_y == 0:
+            return
+        cur = self.current_zoom()
+        step = 1.15 if delta_y > 0 else 1.0 / 1.15
+        target = max(self.MIN_ZOOM, min(self.MAX_ZOOM, cur * step))
+        if cur > 0 and abs(target - cur) > 1e-6:
+            factor = target / cur
+            self.scale(factor, factor)
+            self._update_view_controls()
+        event.accept()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.studio.delete_selected()
+            return
+        if event.key() == Qt.Key.Key_Home or (
+            event.key() == Qt.Key.Key_0 and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        ):
+            self.reset_view()
+            event.accept()
             return
         super().keyPressEvent(event)
 
@@ -754,6 +838,7 @@ class StudioWindow(QMainWindow):
         self.refresh_preset_list()
         self.refresh_mode_tree()
         self.rebuild_scene()
+        self.canvas.set_initial_view()
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._flush_queues)
@@ -1127,7 +1212,7 @@ class StudioWindow(QMainWindow):
         self._selected_group_id = None
         self._clear_all_plot_widgets()
         self.rebuild_scene()
-        self.canvas.centerOn(350, 260)
+        self.canvas.set_initial_view()
 
     def rebuild_scene(self) -> None:
         self.canvas.scene_obj.clear()
