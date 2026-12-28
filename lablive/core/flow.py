@@ -127,7 +127,7 @@ class FlowGroup:
     settle_s: float = 0.0
     muted: bool = False
     parent_group_id: str | None = None
-    loop_mode: str = "repeat"  # "repeat" | "while" | "for"
+    loop_mode: str = "repeat"  # repeat, while, for, if, else
     while_expr: str = ""
     max_iters: int = 50
     for_var: str = ""
@@ -141,6 +141,8 @@ class FlowGroup:
 
     @property
     def iteration_limit(self) -> int:
+        if self.loop_kind in ("if", "else"):
+            return 1
         if self.loop_kind == "while":
             return max(1, int(self.max_iters or 50))
         if self.loop_kind == "for":
@@ -526,6 +528,10 @@ class FlowGraph:
         lines: list[str] = []
 
         def _loop_label(g: FlowGroup) -> str:
+            if g.loop_kind == "if":
+                return f"If ({g.while_expr})"
+            if g.loop_kind == "else":
+                return "Else"
             if g.loop_kind == "for":
                 return f"For {g.for_var}=[{g.for_values}]"
             if g.loop_kind == "while":
@@ -849,13 +855,19 @@ class FlowEngine:
                     continue
             self._process_node(dst, forwarded, callbacks, depth + 1, live=live)
 
-    def finish_step(self, event, loop_vars):
+    def finish_step(self, event, loop_vars, *, skipped_sources=()):
         with self._delivery() as callbacks:
-            self._finish_step(event, loop_vars, callbacks)
+            self._finish_step(event, loop_vars, callbacks, skipped_sources)
 
-    def _finish_step(self, event, loop_vars, callbacks):
+    def _finish_step(self, event, loop_vars, callbacks, skipped_sources=()):
         self.loop_vars = loop_vars
+        unavailable = set(skipped_sources)
         for key in self.references.after.get(event, ()):
+            # Exit events also schedule parent Math in dependency order.
+            if unavailable and not unavailable.isdisjoint(self.references.snapshot[key]["sources"]):
+                unavailable.add(key)
+                self.invalidate({key})
+                continue
             node = self.graph.nodes[key]
             data = {}
             try:
@@ -2391,14 +2403,43 @@ class WorkflowExecutor:
                             return
                         raise
 
+            verdicts = {}
+
+            def _selected(grp, loop_vars):
+                if grp.loop_kind == "else":
+                    return verdicts.pop(plan.references.else_sources[grp.id]) == "FAIL"
+                if grp.loop_kind != "if":
+                    return True
+                env = _expression_vars(loop_vars)
+                result = {"group_id": grp.id, "expression": grp.while_expr, "loop_vars": env}
+                summary.setdefault("branch_results", []).append(result)
+                try:
+                    value = self.engine.variables.evaluate(grp.while_expr.strip(), env)
+                    result["verdict"] = "PASS" if value else "FAIL"
+                except VariableError as exc:
+                    result.update(verdict="PENDING" if exc.code == "MISSING" else exc.code, reason=str(exc))
+                    if exc.code != "MISSING":
+                        raise
+                verdicts[grp.id] = result["verdict"]
+                self.log(f"[If] {grp.title}: {result['verdict']}")
+                return result["verdict"] == "PASS"
+
             def _exec_group(block: PlanBlock, loop_vars: dict[str, Any]) -> None:
                 grp = block.group
                 assert grp is not None
                 try:
                     self.engine.invalidate(plan.references.owned[grp.id])
-                    _run_group(block, loop_vars)
+                    if evt.is_set():
+                        raise RuntimeError("실행 중단 요청됨")
+                    selected = _selected(grp, loop_vars)
+                    if selected:
+                        _run_group(block, loop_vars)
+                    else:
+                        summary.setdefault("skipped_groups", []).append(grp.id)
+                        self.log(f"[건너뜀] {grp.title}")
                     if not evt.is_set():
-                        self.engine.finish_step(("exit", grp.id), _expression_vars(loop_vars))
+                        self.engine.finish_step(("exit", grp.id), _expression_vars(loop_vars),
+                                                skipped_sources=() if selected else plan.references.owned[grp.id])
                 except Exception as exc:
                     if not failures:
                         key = "cancellation" if evt.is_set() else "failure"

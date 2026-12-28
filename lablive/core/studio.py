@@ -163,7 +163,9 @@ class GroupItem(QGraphicsRectItem):
         self._header_rect.setPen(QPen(QColor("#111111"), 1.0))
 
         mute_txt = " [MUTE]" if group.muted else ""
-        label = f"#{group.order}  {group.title}  |  ×{group.repeat}  |  {group.settle_s:g}s{mute_txt}"
+        mode = (group.loop_kind.title() if group.loop_kind in ("if", "else")
+                else f"×{group.repeat}  |  {group.settle_s:g}s")
+        label = f"#{group.order}  {group.title}  |  {mode}{mute_txt}"
         if group.library_name:
             label += f"  |  {group.library_name} v{group.library_version} · {group.id}"
         self._title_item = QGraphicsSimpleTextItem(label, self)
@@ -1435,8 +1437,8 @@ class StudioWindow(QMainWindow):
             parent_cb.setCurrentIndex(p_idx)
 
         loop_cb = QComboBox()
-        loop_cb.addItems(["repeat", "while", "for"])
-        loop_cb.setCurrentText(str(grp.loop_mode or "repeat"))
+        loop_cb.addItems(["repeat", "while", "for", "if", "else"])
+        loop_cb.setCurrentText(grp.loop_kind)
 
         rep_sp = QSpinBox()
         rep_sp.setRange(1, 999)
@@ -1459,9 +1461,23 @@ class StudioWindow(QMainWindow):
         fl.addRow("그룹 이름:", title_ed)
         fl.addRow("상위 그룹:", parent_cb)
         fl.addRow("실행 순서:", ord_sp)
-        fl.addRow("루프 모드:", loop_cb)
+        fl.addRow("실행 모드:", loop_cb)
         fl.addRow("반복 횟수:", rep_sp)
-        fl.addRow("While 조건:", while_ed)
+        fl.addRow("While / If 조건:", while_ed)
+        hint = QLabel("If 예시  analysis.found > 0\nElse는 같은 레벨의 If 바로 다음 순서에 배치합니다.\n데이터 부족 시 두 그룹 모두 건너뜁니다.")
+        fl.addRow(hint)
+
+        def update_condition(mode):
+            hint.setVisible(mode in ("if", "else"))
+            while_ed.setEnabled(mode in ("while", "if"))
+            rep_sp.setEnabled(mode == "repeat")
+            max_sp.setEnabled(mode == "while")
+            fvar_ed.setEnabled(mode == "for")
+            fvals_ed.setEnabled(mode == "for")
+            settle_sp.setEnabled(mode not in ("if", "else"))
+
+        loop_cb.currentTextChanged.connect(update_condition)
+        update_condition(loop_cb.currentText())
         fl.addRow("While 최대회수:", max_sp)
         fl.addRow("For 변수명:", fvar_ed)
         fl.addRow("For 값목록:", fvals_ed)

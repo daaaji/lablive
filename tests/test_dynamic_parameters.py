@@ -59,6 +59,19 @@ class TestDynamicParameters(unittest.TestCase):
                                      config={"driver": driver, "mode": mode, "params": fixed,
                                              "param_bindings": {key: "analysis.v"}}))
 
+    def test_branch_blocks_dynamic_sweep(self):
+        from lablive.core.flow import FlowGroup
+        self.graph.add_group(FlowGroup("gate", "Sweep", order=2, loop_mode="if",
+                                       while_expr="analysis.abs_V > 0"))
+        self.graph.nodes["sweep"].group_id = "gate"
+        for sample, verdict in [(0, "FAIL"), (None, "PENDING"), (0.5, "PASS")]:
+            with self.subTest(sample=sample), patch.object(self.iv, "run", side_effect=self.samples(sample)), \
+                    patch.object(self.sweep, "run", return_value={}) as run:
+                _, summary, status = self.executor().execute(sim=True, ack_warnings=True)
+                self.assertEqual(status, "completed")
+                self.assertEqual(summary["branch_results"][0]["verdict"], verdict)
+                self.assertEqual(run.call_count, int(verdict == "PASS"))
+
     def test_spot_invalid_dynamic_values_never_start_driver(self):
         mode = self.modes.get("hioki3532", "spot_measure")
         for key, value, unit, message in [

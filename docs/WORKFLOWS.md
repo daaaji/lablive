@@ -79,7 +79,7 @@ While 식은 **계속 반복할 조건**이다. 마지막 허용 반복 후에�
 
 1. [x] **공통 변수 참조 및 스코프 관리** — While과 Math에 적용했다. 모의 검증은 `tests/test_variables.py` 참조.
 2. [x] **동적 장비 파라미터 바인딩** — 실행 직전에 확정된 값을 읽고 포트 단위·허용 범위·안전 한도를 검사한다. 검사를 통과한 실제 설정을 기록한다. 모의 검증은 `tests/test_dynamic_parameters.py` 참조.
-3. [ ] **If/Else 및 판정 기반 분기** — 실행 성공과 측정 판정을 분리하고 데이터 부족·판정 실패 시 출력 경로를 차단한다.
+3. [x] **If/Else 및 판정 기반 분기** — 모의 Sweep 차단과 SQLite 판정 기록을 확인했다. `test_branch_blocks_dynamic_sweep`, `test_branch_verdict_and_sqlite`
 4. [ ] **분광 응답도 프리셋으로 통합 검증** — 암전류 기준, 파장 이동, Power Meter와 SMU 측정, 응답도·EQE 계산과 분기를 하나의 Studio 워크플로우로 검증한다. 기존 분광 레시피와 결과를 대조한다.
 5. [ ] **HTTP 외부 분석 연동** — 같은 변수 조회와 오류 처리를 재사용한다. 아래의 외부 분석 노드 검증 기준을 적용한다.
 
@@ -141,7 +141,12 @@ While 조건과 Math 수식에서 `node_id.field`로 선언된 수치 출력을 
 
 ## 적응형 측정과 재현성
 
-- [ ] 실행 상태와 측정 판정을 분리한다. 접촉 검사에서 실행 성공과 판정 실패가 동시에 가능해야 한다. 데이터 부족은 판정 보류로 구분한다. 분석이 정상 종료해도 V*를 찾지 못하면 판정 실패를 기록하고 후속 Sweep을 건너뛴다.
+- [x] 실행 상태와 측정 판정을 분리했다. `test_branch_missing_skips_both`, `test_branch_preflight`, `test_branch_blocks_dynamic_sweep`
+  - Studio에서 예비 측정과 분석을 먼저 실행한다. 후속 Sweep을 별도 그룹으로 옮겨 **실행 모드**를 `if`로 지정하고 **While / If 조건**에 `analysis.found > 0`처럼 앞선 노드의 출력 필드를 입력한다. V* 탐색 여부를 나타내는 `found`는 분석에서 직접 정의한다. 저장 시 If 조건은 기존 `while_expr` 필드를 사용한다.
+  - 참이면 PASS로 If만 실행한다. 거짓이면 FAIL로 If를 건너뛰고 선택 사항인 `else`를 실행한다. Else는 같은 부모 아래 If 바로 다음 실행 순서에 둔다. Else 내부의 장비·레시피는 사전 검사에서 차단한다.
+  - 참조 표본이 없을 때만 PENDING으로 두 그룹을 건너뛴다. 계산 오류는 실행 실패로 처리하고 판정에 오류 코드(`ANALYSIS_FAILED`, `NAN`, `INFINITE` 등)를 기록한다. SQLite의 `summary.branch_results`와 `summary.skipped_groups`에서 판정과 생략 그룹을 확인한다. `test_branch_errors_are_not_pending`, `test_branch_in_loops`
+  - 건너뛴 그룹의 종료 시점에 배정된 상위 Math 중 생략된 입력에 의존하는 계산은 제외하고 독립적인 계산은 실행한다. `test_branch_skipped_exit_runs_independent_parent_math`
+  - 분기 밖의 후속 그룹은 계속 실행되며 기존 Hold도 유지된다. 판정에 따라 차단할 출력은 모두 If 안에 둔다.
 - [x] V*와 폭 ΔV로 계산한 양 끝점, 간격, 포인트 수를 명령 전 검증했다. 단위 불일치·NaN·무한대·역전 범위·장비 또는 시료 한도 초과 시 후속 Sweep 및 같은 배치의 병렬 장비가 시작되지 않는다. `test_invalid_design_before_open`, `test_invalid_results_block_entire_output_batch`, `test_runtime_step_and_local_limits`, `test_adaptive_sweep_per_iteration_and_sqlite`
 - [ ] 워크플로우 전체와 그룹·드라이버 버전, 장비 매핑, 원본 데이터 참조, 분석값, 실제 적용한 파라미터를 실행별로 저장한다. 라이브러리 변경 후에도 과거 실행 조건을 조회할 수 있어야 한다.
 - [ ] 스텝 원본을 저장한 뒤 후처리 그룹을 실행한다. 분석 중에도 필요한 Hold 감시와 중단 요청이 동작하고 분석 실패 후 원본을 다시 읽을 수 있어야 한다.

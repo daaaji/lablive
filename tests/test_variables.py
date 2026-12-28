@@ -66,6 +66,100 @@ class TestVariables(unittest.TestCase):
         return WorkflowExecutor(self.g, FlowEngine(self.g), self.drivers, self.modes, self.store,
                                 LimitsStore(self.home / "limits.json"), self.home / "bench.yaml", log=lambda _: None)
 
+    def branch_graph(self, expr):
+        self.g.add_group(FlowGroup("check", "Check"))
+        self.g.add_group(FlowGroup("yes", "Sweep", order=2, loop_mode="if", while_expr=expr))
+        self.g.add_group(FlowGroup("no", "Fallback", order=3, loop_mode="else"))
+        delay(self.g, "contact", "check")
+        delay(self.g, "output", "yes")
+        delay(self.g, "report", "no")
+
+    def test_branch_verdict_and_sqlite(self):
+        self.branch_graph("contact.waited_s >= 0")
+        for expr, verdict, selected in [("contact.waited_s >= 0", "PASS", "output"),
+                                        ("contact.waited_s < 0", "FAIL", "report")]:
+            self.g.groups["yes"].while_expr = expr
+            rid, summary, status = self.executor().execute(sim=True)
+            self.assertEqual(status, "completed")
+            self.assertEqual(summary["started_batches"], [["contact"], [selected]])
+            self.assertEqual(summary["skipped_groups"], ["no" if verdict == "PASS" else "yes"])
+            self.assertEqual(self.store.get_run(rid)["summary"]["branch_results"][0]["verdict"], verdict)
+
+    def test_branch_missing_skips_both(self):
+        self.branch_graph("contact.waited_s >= 0")
+        self.g.groups["check"].loop_mode = "while"
+        self.g.groups["check"].while_expr = "0"
+        _, summary, status = self.executor().execute(sim=True)
+        self.assertEqual(status, "completed")
+        self.assertEqual(summary["started_batches"], [])
+        self.assertEqual(summary["branch_results"][0]["verdict"], "PENDING")
+        self.assertEqual(summary["skipped_groups"], ["yes", "no"])
+
+    def test_branch_errors_are_not_pending(self):
+        self.branch_graph("1 / contact.waited_s > 0")
+        for value, code in [(0, "ANALYSIS_FAILED"), (float("nan"), "NAN"), (float("inf"), "INFINITE")]:
+            def emit(ctx):
+                ctx.emit({"waited_s": value})
+                return {}
+            with self.subTest(code=code), patch.object(self.modes.get("control", "wait_delay"), "run",
+                                                      side_effect=emit) as run:
+                with self.assertRaisesRegex(RuntimeError, code):
+                    self.executor().execute(sim=True)
+                self.assertEqual(run.call_count, 1)
+        for row in self.store.list_runs():
+            self.assertEqual(row["status"], "failed")
+            summary = row["summary"]
+            self.assertEqual(summary["branch_results"][0]["verdict"], summary["failure"]["code"])
+
+    def test_branch_skipped_exit_runs_independent_parent_math(self):
+        self.branch_graph("0")
+        self.g.add_group(FlowGroup("parent", "Parent"))
+        for gid in ("check", "yes", "no"):
+            self.g.groups[gid].parent_group_id = "parent"
+        formula(self.g, "dependent", "y = output.waited_s", "parent", 3)
+        formula(self.g, "independent", "y = contact.waited_s", "parent", 3)
+        formula(self.g, "after_else", "y = independent.y", "parent", 4)
+        delay(self.g, "next", "parent", 5, "after_else")
+        for expr in ("0", "1"):
+            self.g.groups["yes"].while_expr = expr
+            _, summary, status = self.executor().execute(sim=True)
+            self.assertEqual(status, "completed")
+            self.assertEqual(summary["started_batches"][-1], ["next"])
+
+    def test_branch_in_loops(self):
+        self.branch_graph("0")
+        parent = self.g.add_group(FlowGroup("parent", "Parent", repeat=2, for_var="x", for_values="1,2",
+                                            while_expr="iter_idx <= 2"))
+        for gid in ("check", "yes", "no"):
+            self.g.groups[gid].parent_group_id = "parent"
+        for mode, expr in [("for", "x == 1"), ("while", "iter_idx == 1"), ("repeat", "1")]:
+            parent.loop_mode = mode
+            self.g.groups["yes"].while_expr = expr
+            _, summary, status = self.executor().execute(sim=True)
+            self.assertEqual(status, "completed")
+            self.assertEqual(summary["skipped_groups"], ["no", "no" if mode == "repeat" else "yes"])
+
+    def test_branch_else_preflight(self):
+        self.branch_graph("1")
+        for kind in ("instrument", "source"):
+            self.g.nodes["report"].kind = kind
+            self.assertIn("Else에서는", str(self.g.describe_plan()["errors"]))
+        self.g.nodes["report"].kind = "control"
+        self.g.groups["no"].order = 2
+        self.assertIn("Else 바로", str(self.g.describe_plan()["errors"]))
+        self.g.groups["no"].order = 4
+        self.g.add_group(FlowGroup("middle", "Middle", order=3))
+        self.assertIn("Else 바로", str(self.g.describe_plan()["errors"]))
+
+    def test_branch_preflight(self):
+        self.branch_graph("output.waited_s")
+        for expr in ("", "output.waited_s", "contact.typo", "bad()", "report.waited_s", "waited_s > 0"):
+            self.g.groups["yes"].while_expr = expr
+            with self.subTest(expr=expr):
+                self.assertTrue(self.g.describe_plan()["errors"])
+        self.g.groups["yes"].loop_mode = "repeat"
+        self.assertIn("Else", str(self.g.describe_plan()["errors"]))
+
     def test_dark_baseline_and_wavelength_joins(self):
         self.g = spectral_example()
         ex = self.executor()

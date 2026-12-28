@@ -29,6 +29,7 @@ class ReferencePlan:
         self.loops = {}
         self.positions = {}
         self.groups = {}
+        self.else_sources = {}
         self.boundaries = defaultdict(list)
         self.stream_outputs = defaultdict(set)
         self.fields = {}
@@ -190,6 +191,31 @@ class ReferencePlan:
             if gid is None:
                 continue
             g = graph.groups[gid]
+            if g.loop_kind == "else":
+                for key in sorted(self.owned[gid]):
+                    if graph.nodes[key].kind in ("instrument", "source"):
+                        self.errors.append(f"{gid}: Else에서는 장비나 레시피를 실행할 수 없습니다 ({key})")
+                prev = self.events[start - 1] if start else None
+                src = graph.groups.get(prev[1]) if prev and prev[0] == "exit" else None
+                if (not src or src.loop_kind != "if" or src.parent_group_id != g.parent_group_id
+                        or src.order >= g.order):
+                    self.errors.append(f"{gid}: Else 바로 앞에 순서가 다른 같은 레벨의 If 그룹이 필요합니다.")
+                else:
+                    self.else_sources[gid] = src.id
+                continue
+            if g.loop_kind == "if":
+                try:
+                    pairs, bare, _ = inspect_expression(g.while_expr.strip())
+                except (SyntaxError, ValueError) as exc:
+                    self.errors.append(f"{gid}: If 수식 오류 ({exc})")
+                    continue
+                check(gid, pairs)
+                for key, field in sorted(pairs):
+                    if self.positions.get(key, -1) >= start:
+                        self.errors.append(f"{gid}: If 이전에 완료해야 합니다 ({key}.{field})")
+                for name in sorted(bare - self.loops[self.events[start]]):
+                    self.errors.append(f"{gid}: If 변수 {name}에 node_id.field 필요")
+                continue
             if g.loop_kind != "while" or not g.while_expr.strip():
                 continue
             try:
