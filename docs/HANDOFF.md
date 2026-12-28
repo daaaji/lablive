@@ -1,6 +1,6 @@
 # Antigravity 개발 인계
 
-2026-12-28 · 기준 커밋 `df86023` + 작업 트리 · **P1 역할·기능 기반 장비 연결과 오프라인 검사 구현. 전체 모의 회귀 133/133 통과. 다음은 Wait Until 안정화 조건이다. ntfy는 보류한다.**
+2026-12-28 · 기준 커밋 `d23a21e` + 작업 트리 · **P1 Wait Until과 While 한도 처리 구현. 전체 모의 회귀 145/145 통과. 다음은 외부 분석 연동이다. ntfy는 보류한다.**
 
 집에서는 모의 장비로 P0부터 P2까지 개발한다. 실장비 검색·연결·출력 명령은 실행하지 않는다. 첫 연구실 방문에서 P0부터 검증하고 결과를 집에서 재현할 테스트에 반영한다. 방문 전에도 독립적인 P1·P2 작업은 진행할 수 있다.
 
@@ -15,7 +15,7 @@
 | `c614af1` | Newport 1936-R 전원 투입 직후 `ECHO 1` 응답 시 `Driver.idn()`에서 `echo_off()` 후 재조회하도록 자동 복구 | `test_newport1936_idn_recovers_from_echo_on` |
 | `19b06db` | NEO Chromex 250is 드라이버(`QM` 프레이밍, 영구/보정 명령 차단, 0 nm 미이동 `passive` 안전 종료), FT2232H 전용 탐색, `SIM-MONO`, Studio 모드 3종, `spectral_responsivity` 레시피·프리셋 | `tests/test_chromex.py` |
 
-전체 모의 회귀 검증: `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` — 기능 기반 연결 전 121건 통과, 리뷰 반영 후 133건 수집 / 133 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`24.117s`). 1차 현장 실장비 검증 결과와 잔여 미검증 범위는 [안전 검증](SAFETY.md)에 있다.
+전체 모의 회귀 검증: `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` — 안정화 검사 추가 후 145건 수집 / 145 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`26.833s`). 1차 현장 실장비 검증 결과와 잔여 미검증 범위는 [안전 검증](SAFETY.md)에 있다.
 
 ## 다음 세션에서 할 일
 
@@ -25,7 +25,8 @@
    - 잔여 대기: 워크플로우 실행 중 실장비 ESTOP, 출력 장비(`smu`/`smu2`/`pulser`)의 실제 전기적 차단 파형 계측, 현장 재시작 절차 확인. Chromex 통신·분광 응답 통합은 모의 검증만 완료.
 3. **집에서 이어갈 구현**:
    - P0 보류: `LabStore(on_failure=...)`와 연결되는 `ntfy` 로컬 설정·비동기 전송기 및 전송 실패 격리 테스트([SAFETY.md](SAFETY.md)).
-   - P1 오프라인 설계와 실행 전 검사 구현. `tests/test_offline_binding.py` 11건과 `test_preflight_driver_cannot_be_replaced_by_bench_alias` 통과. 버스별 폴링 분리, 반복 Hold 점유와 레시피 충돌 검사를 보강했다. Studio `--sim`에서 null 설정을 포함한 미연결 실행 차단 → 두 역할 노드에 드라이버 지정 → 예비 I-V와 분석 후 Sweep 순서를 SQLite에서 확인했다. 실장비 매핑·채널·출력은 현장 검증 대기. 다음은 Wait Until의 허용 오차·연속 유지 시간·타임아웃이다. [워크플로우 검증](WORKFLOWS.md) 참조.
+   - P1 오프라인 설계와 실행 전 검사 구현. `tests/test_offline_binding.py` 11건과 `test_preflight_driver_cannot_be_replaced_by_bench_alias` 통과. 버스별 폴링 분리, 반복 Hold 점유와 레시피 충돌 검사를 보강했다. Studio `--sim`에서 null 설정을 포함한 미연결 실행 차단 → 두 역할 노드에 드라이버 지정 → 예비 I-V와 분석 후 Sweep 순서를 SQLite에서 확인했다. 실장비 매핑·채널·출력은 현장 검증 대기.
+   - P1 Wait Until과 While 종료 처리. `tests/test_stability.py` 12건 통과. 폴링 불가 Hold 제외와 YAML 기반 모드 폴링 위임을 검증했다. Studio `--sim`에서 같은 GPIB0 보드의 bias → [lcr, wait] → next 순서와 `CONDITION_MET`을 SQLite에서 확인했다. 모의 무응답과 한도 소진 시 각각 `TIMEOUT`과 `LIMIT_REACHED`로 상위 성공 경로가 차단되고 모의 장비가 `verified_off`임을 확인했다. 실장비 공유 버스의 폴링 재개와 정상 표본 간격과 통신 단절 시 출력 종료는 현장 검증 대기. [워크플로우 검증](WORKFLOWS.md) 참조.
 
 저장소 루트에서 테스트가 모의 장비만 사용하는지 확인한 뒤 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v`를 실행한다. 0건 수집은 통과로 처리하지 않는다. 테스트명, 실행 명령, 수집·통과·실패·건너뜀 수, 미검증 범위를 남긴다. Antigravity와 Codex를 병행할 때는 같은 파일의 동시 편집을 피하고 커밋 전 diff를 읽기 전용으로 교차 검토한다.
 
@@ -34,7 +35,7 @@
 | 단계 | 다음 변경 단위 | 완료 조건 원본 |
 | --- | --- | --- |
 | P0 | 실장비 검증(`lablive verify --live`) → 현장 결과 회귀 반영 | [안전 검증](SAFETY.md) |
-| P1 | Wait Until 안정화 조건 → 외부 분석 → 적응형 측정과 실행 기록 | [워크플로우](WORKFLOWS.md) |
+| P1 | 외부 분석 → 적응형 측정과 실행 기록 | [워크플로우](WORKFLOWS.md) |
 | P2 | 모의 온도 안정화 → 복합 Sweep과 품질 기록 → 부분 기록 보존·새 회차 재시작 및 조합 대조 | [복합 실험](ROADMAP.md) |
 
 ## 연구실에서 받을 증거

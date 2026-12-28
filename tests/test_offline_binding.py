@@ -129,7 +129,7 @@ class TestOfflineBinding(unittest.TestCase):
         parent = self.graph.groups["measure"]
         parent.loop_mode, parent.for_var, parent.for_values = "for", "cycle", "1,2"
         self.graph.add_group(FlowGroup("pre", "Pre", parent_group_id="measure", loop_mode="while",
-                                       while_expr="cycle == 1", max_iters=1))
+                                       while_expr="cycle == 1 and iter_idx == 1", max_iters=1))
         self.graph.nodes["iv"].group_id = "pre"
         ex = self.executor()
         mode = self.modes.get("keithley2400", "voltage_segment_sweep")

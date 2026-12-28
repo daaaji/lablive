@@ -181,6 +181,10 @@ class GroupLibrary:
             n.id, n.group_id = nids[n.id], gids[n.group_id]
             if n.config.get("depends_on") in nids:
                 n.config["depends_on"] = nids[n.config["depends_on"]]
+            if n.kind == "control" and n.config.get("mode") == "wait_until":
+                params = n.config.get("params") or {}
+                if params.get("source_id") in nids:
+                    params["source_id"] = nids[params["source_id"]]
             n.x += dx
             n.y += dy
             graph.add_node(n)

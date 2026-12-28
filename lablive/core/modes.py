@@ -16,7 +16,7 @@ import re
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -198,6 +198,7 @@ class ModeContext:
     abort_event: threading.Event = field(default_factory=threading.Event)
     log: Callable[[str], None] = print
     sim: bool = False
+    wait_for_stability: Callable | None = None
 
     def check_abort(self) -> None:
         if self.abort_event.is_set():
@@ -259,6 +260,10 @@ class InstrumentMode:
 
     def run(self, ctx: ModeContext) -> dict[str, Any]:
         raise NotImplementedError
+
+    @property
+    def supports_poll(self) -> bool:
+        return type(self).poll_once is not InstrumentMode.poll_once
 
     def poll_once(self, ctx: ModeContext, meta: dict[str, Any], is_on: bool = True) -> dict[str, Any] | None:
         """수동 유지(keep_alive_poll_s) 모드에서 주기적으로 1회 폴링하여 스트림에 내보낸다."""
@@ -1173,6 +1178,39 @@ class ChromexCheckMode(InstrumentMode):
         return {"mode": self.name, **info}
 
 
+class ControlWaitUntilMode(InstrumentMode):
+    driver = "control"
+    name = "wait_until"
+    label = "Wait Until · 안정화 대기"
+    description = "앞 단계 Hold 노드의 새 표본이 목표 범위 안에 연속으로 유지될 때까지 대기"
+    params = [
+        ModeParam("source_id", str, "", "선행 Hold 노드 ID", label="센서 노드"),
+        ModeParam("field", str, "", "감시할 수치 출력 키", label="측정값"),
+        ModeParam("target", float, 0.0, "측정값과 같은 단위", label="목표값"),
+        ModeParam("tolerance", float, 0.1, "목표값 기준 ± 절대 오차", label="허용 오차"),
+        ModeParam("stable_s", float, 1.0, unit="s", label="연속 유지"),
+        ModeParam("timeout_s", float, 30.0, unit="s", label="전체 제한 시간"),
+        ModeParam("max_gap_s", float, 1.0, "표본 간격 초과 시 유지 시간 초기화", unit="s", label="최대 표본 간격"),
+    ]
+    outputs = ["value", "stable_s", "waited_s"]
+
+    def safety_checks(self, params, driver_name):
+        if params["tolerance"] < 0 or params["stable_s"] < 0:
+            raise ValueError("허용 오차와 유지 시간은 0 이상이어야 합니다.")
+        if params["timeout_s"] <= params["stable_s"] or params["max_gap_s"] <= 0:
+            raise ValueError("제한 시간은 유지 시간보다 길고 최대 표본 간격은 양수여야 합니다.")
+        return []
+
+    def run(self, ctx):
+        if ctx.wait_for_stability is None:
+            raise RuntimeError("Wait Until 센서 연결 없음")
+        ctx.set_status(f"안정화 대기 · {ctx.params['source_id']}.{ctx.params['field']}")
+        result = ctx.wait_for_stability(ctx)
+        ctx.emit(result)
+        ctx.set_status(f"안정화 완료 ({result['stable_s']:.2f}s)")
+        return result
+
+
 class ControlWaitMode(InstrumentMode):
     driver = "control"
     name = "wait_delay"
@@ -1255,21 +1293,21 @@ class CustomYamlMode(InstrumentMode):
             return self._base_mode.safety_checks(merged, driver_name)
         return []
 
+    @property
+    def supports_poll(self) -> bool:
+        return self._base_mode is not None and self._base_mode.supports_poll
+
+    def _base_context(self, ctx: ModeContext) -> ModeContext:
+        return replace(ctx, params={**self._param_overrides, **ctx.params})
+
+    def poll_once(self, ctx, meta, is_on=True):
+        if self.supports_poll:
+            return self._base_mode.poll_once(self._base_context(ctx), meta, is_on=is_on)
+        return None
+
     def run(self, ctx: ModeContext) -> dict[str, Any]:
         if self._base_mode is not None:
-            merged = dict(self._param_overrides)
-            merged.update(ctx.params)
-            sub_ctx = ModeContext(
-                node_id=ctx.node_id,
-                driver=ctx.driver,
-                params=merged,
-                emit=ctx.emit,
-                set_status=ctx.set_status,
-                abort_event=ctx.abort_event,
-                log=ctx.log,
-                sim=ctx.sim,
-            )
-            return self._base_mode.run(sub_ctx)
+            return self._base_mode.run(self._base_context(ctx))
         # 직접 SCPI 시퀀스 실행
         last: dict[str, Any] = {}
         for cmd_tpl in self._scpi_sequence:
@@ -1306,6 +1344,7 @@ _BUILTIN_MODES: tuple[type[InstrumentMode], ...] = (
     ChromexWavelengthSweepMode,
     ChromexCheckMode,
     ControlWaitMode,
+    ControlWaitUntilMode,
 )
 
 

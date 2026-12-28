@@ -46,7 +46,7 @@
 - [x] 그룹 작업 중 열린 장비 주소의 `bus_key()`가 같은 장비만 자유 폴링을 멈춘다. 미리보기는 지정된 GPIB 보드를 비교한다. 주소가 없을 때만 드라이버 선언으로 공유 가능성을 표시하며, 주소와 선언이 모두 없으면 보드를 추정하지 않는다. `test_preview_and_runtime_pause_only_same_gpib_board`
 - [x] Hold 점유 검사와 실행기가 반복 모드의 대소문자와 While 반복 한도 기본값을 동일하게 처리한다. `test_loop_defaults_match_executor_for_hold_claims`
 - [x] Studio에서 미연결 역할의 null 값을 빈 설정으로 표시한다. 레시피의 필수 장비 및 다른 노드가 제공하는 선택 장비의 점유 충돌을 미리보기·건너뛰기·실행 경로에서 검사한다. `test_studio_unbound_design_and_binding`, `test_optional_recipe_claim_matches_executor_regardless_of_order`
-- [ ] Wait Until에 허용 오차·연속 유지 시간·타임아웃을 둔다. 범위를 잠시 벗어나면 유지 시간이 초기화되고 센서 응답이 끊기면 무한 대기하지 않아야 한다.
+- [x] Wait Until에서 허용 범위를 벗어나거나 표본 간격이 길어지면 연속 유지 시간을 초기화한다. 센서 무응답은 타임아웃으로 종료한다. `test_window_resets_on_excursion_missing_and_gap`, `test_silent_sensor_timeout_does_not_reuse_initial_hold_value`, `test_wait_cancel`
 
 ## 실행 순서와 이식성
 
@@ -62,7 +62,18 @@
 
 - [ ] 다른 제조사의 장비로 역할을 다시 연결해도 그룹·조건식·반복 구조를 보존한다. 포트의 물리량·단위·설정값과 측정값·스칼라와 배열을 비교하고 사라진 포트는 표시한다. 필수 연결을 복구하기 전에는 실행을 막는다.
 - [ ] 워크플로우에 형식 버전을 저장한다. 공개 스키마·노드 입출력 목록·예제 JSON으로 외부 도구가 만든 초안을 열고, 미지원 버전이나 누락된 포트를 조용히 삭제하지 않는지 검사한다.
-- [ ] While 조건 충족과 반복 한도 소진을 구분한다. 안정화에 실패해 한도에 도달하면 `LIMIT_REACHED`를 상위 그룹에 전달하고 성공 경로로 넘어가지 않는다.
+- [x] While 조건 충족과 반복 한도 소진을 구분한다. 안정화에 실패해 한도에 도달하면 `LIMIT_REACHED`를 상위 그룹에 전달하고 성공 경로로 넘어가지 않는다. `test_condition_met_on_last_iteration`, `test_limit_reached_propagates_without_success_path`, `test_wait_result_decides_final_while_check`
+
+### 안정화 대기와 While 종료
+
+- [x] 같은 물리 버스에서 병렬 장비가 모두 끝나면 Wait Until이 실행 중이어도 센서 폴링을 재개한다. Studio `--sim`에서 GPIB0의 bias → [lcr, wait] → next 완료를 확인했다. `test_same_bus_wait_resumes_after_last_instrument`
+- [x] 폴링을 지원하는 Hold만 센서로 선택할 수 있다. YAML 모드는 기반 모드의 폴링을 위임받는다. `test_pulse_hold_rejected_before_open`, `test_yaml_hold_delegates_poll_to_base`, `test_studio_sensor_and_field_selection`
+
+Studio에서 선행 Hold 장비 뒤의 별도 스텝에 제어 모드 **Wait Until**을 추가한다. 센서 노드와 수치 출력 키를 선택하고 측정값과 같은 단위로 목표값과 절대 허용 오차를 지정한다. 예를 들어 `bias.meas_V`에 목표 1 V, 오차 0.05 V를 지정하면 0.95~1.05 V 양 끝값을 포함한다.
+
+대기 시작 후 새로 읽은 표본만 사용한다. 값 누락·비정상 수치·범위 이탈·최대 표본 간격(`max_gap_s`) 초과 시 연속 시간을 다시 잰다. 최대 간격은 폴링 대기와 장비 응답 시간을 합친 정상 표본 간격보다 길게 잡는다. `stable_s` 이상 유지한 것을 새 표본으로 확인하면 `value`, `stable_s`, `waited_s`를 출력한다. 전체 제한 시간(`timeout_s`)은 유지 시간보다 길어야 하며 초기화되지 않는다. 시간 초과 시 실행이 실패하고 `summary.failure.code`에 `TIMEOUT`이 남는다.
+
+While 식은 **계속 반복할 조건**이다. 마지막 허용 반복 후에도 다음 `iter_idx`로 식만 다시 평가한다. 거짓이면 `CONDITION_MET`, 참이면 `LIMIT_REACHED`다. 빈 식은 항상 참이므로 고정 횟수 실행에는 Repeat를 사용한다. 예를 들어 `iter_idx == 1 or value > 2`는 첫 반복을 실행하고 이후 Wait Until의 값이 2를 넘으면 반복한다. SQLite의 `summary.while_results`에 그룹 ID·실행 횟수·결과를 기록한다. 한도 소진 시 `summary.failure`에 코드와 그룹 경로가 남는다.
 
 ## 적응형 측정과 재현성
 

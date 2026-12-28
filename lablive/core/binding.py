@@ -117,6 +117,18 @@ def _check_node(graph, node, drivers, modes, limits, sim, result):
         if "channel" in raw and (type(raw["channel"]) is not int or raw["channel"] <= 0):
             raise ValueError("채널은 양의 정수여야 합니다.")
         params = mode.resolve_params(raw)
+        if node.kind == "control" and operation == "wait_until":
+            source = graph.nodes.get(params["source_id"])
+            if (not source or source.kind != "instrument"
+                    or result.positions.get(source.id, math.inf) >= result.positions[node.id]):
+                raise ValueError("이전 스텝의 활성 Hold 센서를 선택하세요.")
+            sensor = modes.get(source.config.get("driver"), source.config.get("mode"))
+            if not sensor.hold:
+                raise ValueError(f"{source.id}: Hold 모드가 필요합니다.")
+            if not sensor.supports_poll:
+                raise ValueError(f"{source.id}: 폴링을 지원하지 않는 Hold 모드입니다.")
+            if params["field"] not in sensor.outputs or not source.has_output(params["field"]):
+                raise ValueError(f"{source.id}: 센서 출력 없음 ({params['field']})")
         if "channel" in raw and "channel" not in params:
             raise ValueError(f"{operation} 채널 지정 미지원")
         if "channel" in params and (type(params["channel"]) is not int or params["channel"] <= 0):

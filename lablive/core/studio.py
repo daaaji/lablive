@@ -1572,7 +1572,37 @@ class StudioWindow(QMainWindow):
             def _add_param_row(target_fl: QFormLayout, p: Any) -> None:
                 val = cur_params.get(p.name, p.default)
                 label = f"{p.label or p.name}" + (f" ({p.unit})" if p.unit else "") + ":"
-                if p.type is bool:
+                if cur_mode.name == "wait_until" and p.name == "source_id":
+                    w = QComboBox()
+                    w.addItem("")
+                    for candidate in self.graph.nodes.values():
+                        if candidate.kind != "instrument":
+                            continue
+                        try:
+                            sensor = self.mode_reg.get(candidate.config.get("driver"), candidate.config.get("mode"))
+                        except KeyError:
+                            continue
+                        if sensor.hold and sensor.supports_poll:
+                            w.addItem(candidate.id)
+                            w.setItemData(w.count() - 1, candidate.title, Qt.ItemDataRole.ToolTipRole)
+                    w.setCurrentText(str(val or ""))
+                elif cur_mode.name == "wait_until" and p.name == "field":
+                    w = QComboBox()
+                    source_box = param_widgets["source_id"][0]
+
+                    def refresh_fields(nid):
+                        w.clear()
+                        w.addItem("")
+                        source = self.graph.nodes.get(nid)
+                        if source:
+                            w.addItems([key for key in source.output_keys() if key != "record"])
+
+                    source_box.currentTextChanged.connect(refresh_fields)
+                    refresh_fields(source_box.currentText())
+                    if val and w.findText(str(val)) < 0:
+                        w.addItem(str(val))
+                    w.setCurrentText(str(val or ""))
+                elif p.type is bool:
                     w = QCheckBox()
                     w.setChecked(bool(val))
                 elif p.choices:

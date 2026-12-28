@@ -16,13 +16,14 @@ import os
 import re
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import asdict, dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .bus import bus_key
+from .stability import StabilityMonitor, WhileLimitReached
 
 if TYPE_CHECKING:
     from .bench import EstopRequest
@@ -393,6 +394,9 @@ class ExecutionPlan:
             "free_live": [n.id for block in self.blocks if block.group is None
                           for _, batch in block.batches() for n in batch if n.id in self.live_ids],
             "blocks": [block.snapshot() for block in self.blocks],
+            "wait_until": {n.id: dict(n.config.get("params") or {})
+                           for block in self.blocks for _, batch in block.batches() for n in batch
+                           if n.kind == "control" and n.config.get("mode") == "wait_until"},
             "requirements": {
                 n.id: {
                     "role": n.config.get("required_role"), "mode": n.config.get("mode"),
@@ -470,6 +474,7 @@ class FlowGraph:
                         "required_role": n.config.get("required_role"),
                         "depends_on": n.config.get("depends_on"),
                         "channel": (n.config.get("params") or {}).get("channel"),
+                        "wait_until": n.config.get("params") if n.config.get("mode") == "wait_until" else None,
                         "recipe": n.config.get("recipe"),
                         **n.port_contract(),
                         "step_order": int(n.step_order),
@@ -558,6 +563,15 @@ class FlowGraph:
             for _, batch in block.batches():
                 for node in batch:
                     cfg = node.config
+                    if node.kind == "control" and cfg.get("mode") == "wait_until":
+                        params = cfg.get("params") or {}
+                        source_id = str(params.get("source_id") or "")
+                        sensor = self.nodes.get(source_id)
+                        field = params.get("field")
+                        if source_id not in earlier or sensor.kind != "instrument":
+                            errors.append(f"{node.id}: 이전 스텝의 활성 Hold 센서를 지정하세요 ({source_id})")
+                        elif not field or field == "record" or not sensor.has_output(field):
+                            errors.append(f"{node.id}: 센서 출력 없음 ({source_id}.{field})")
                     if "required_role" in cfg and (not cfg["required_role"] or not cfg.get("mode")):
                         errors.append(f"{node.id}: 역할과 요구 기능을 지정하세요.")
                     dep = cfg.get("depends_on")
@@ -683,6 +697,10 @@ class FlowGraph:
                         tag = f"{n.config['required_role']} / {n.config.get('mode')} · {n.config.get('driver') or '미연결'}{('@' + addr) if addr else ''}"
                     if n.config.get("depends_on"):
                         tag += f" · {n.config['depends_on']} 분석 후"
+                    if n.kind == "control" and n.config.get("mode") == "wait_until":
+                        p = n.config.get("params") or {}
+                        tag = (f"{p.get('source_id')}.{p.get('field')} · {p.get('target', 0)} ± {p.get('tolerance', 0.1)}"
+                               f" · {p.get('stable_s', 1)}s 유지 / {p.get('timeout_s', 30)}s 제한")
                     labels.append(f"{kind}{n.title} ({tag})")
                 parallel = " 병렬" if len(item) > 1 else ""
                 lines.append(f"{pad}  ├─ [#{item[0].step_order}{parallel}] " + ", ".join(labels))
@@ -1784,7 +1802,7 @@ class WorkflowExecutor:
         self._output_state: dict[str, bool] = {}
         self._hold_nodes: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any]]] = {}
         self._free_live_nodes: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any]]] = {}
-        self._paused_drivers: set[str] = set()
+        self._paused_drivers: Counter[str] = Counter()
 
     def latch_emergency_stop(self) -> EstopRequest:
         """현재 실행 중인 버스 워커에 즉시 ESTOP 래치를 적용하고 수동 토글 ON과 실행 루프를 중단한다."""
@@ -1930,7 +1948,7 @@ class WorkflowExecutor:
             hold_nids = [e[0] for e in hold_entries]
             if dev is None:
                 return False
-            self._paused_drivers.add(dev_key)
+            self._paused_drivers[dev_key] += 1
             if not on:
                 self._output_state[dev_key] = False
 
@@ -1963,7 +1981,7 @@ class WorkflowExecutor:
             return False
         finally:
             with self._dev_lock:
-                self._paused_drivers.discard(dev_key)
+                self._paused_drivers -= Counter([dev_key])
 
     def execute(
         self,
@@ -2046,6 +2064,7 @@ class WorkflowExecutor:
         run_created = False
         resolving = False
         poll_stop = threading.Event()
+        stability = StabilityMonitor()
         poll_thread: threading.Thread | None = None
         summary_lock = threading.Lock()
         store_lock = threading.Lock()
@@ -2066,6 +2085,8 @@ class WorkflowExecutor:
                     "attempt": attempts.get(node.id, 1),
                     "loop_vars": dict(loop_vars or {}), "type": type(exc).__name__, "message": str(exc),
                 }
+                if getattr(exc, "code", None):
+                    detail["code"] = exc.code
                 if evt.is_set():
                     summary["cancellation"] = detail
                     return
@@ -2080,6 +2101,13 @@ class WorkflowExecutor:
         def _emit(nid: str, record: dict[str, Any]) -> None:
             self.store.save_sample(run_id, nid, record)
             self.engine.push_source(nid, record)
+
+        def _wait_for_stability(ctx):
+            source = ctx.params["source_id"]
+            with self._dev_lock:
+                if source not in self._hold_nodes:
+                    raise RuntimeError(f"활성 Hold 센서 없음: {source}")
+            return stability.wait(ctx)
 
         def _on_device_open(alias: str, dev: Any) -> None:
             with self._dev_lock:
@@ -2168,6 +2196,7 @@ class WorkflowExecutor:
                         driver=dev_obj,
                         params=params,
                         emit=lambda rec, nid=n.id: _emit(nid, rec),
+                        wait_for_stability=_wait_for_stability,
                         set_status=lambda txt, nid=n.id: self._set_status(nid, txt),
                         abort_event=evt,
                         log=self.log,
@@ -2223,13 +2252,29 @@ class WorkflowExecutor:
                 if evt.is_set():
                     raise RuntimeError("실행 중단 요청됨")
                 summary["started_batches"].append([n.id for n in batch])
-                pause_set: set[str] = set()
-                if not is_free:
-                    keys = {node_device_key(n)[0] for n in batch if n.kind == "instrument"}
-                    buses = {bus_key(devices[k].address) for k in keys if k in devices}
+                # Reserve before launching peers so a fast waiter cannot poll between starts.
+                pauses = {}
+                with self._dev_lock:
+                    for node in batch:
+                        if node.kind != "instrument":
+                            continue
+                        dev = devices.get(node_device_key(node)[0])
+                        if dev is None:
+                            continue
+                        bus = bus_key(dev.address)
+                        pauses[node.id] = Counter(k for k, d in self._active_devices.items()
+                                                  if bus_key(d.address) == bus)
+                        self._paused_drivers.update(pauses[node.id])
+
+                def _release(node_id):
                     with self._dev_lock:
-                        pause_set = {k for k, dev in self._active_devices.items() if bus_key(dev.address) in buses}
-                        self._paused_drivers.update(pause_set)
+                        held = pauses.pop(node_id, None)
+                        if held:
+                            self._paused_drivers -= held
+                            if any(key in held and key not in self._paused_drivers
+                                   for key, *_ in self._hold_nodes.values()):
+                                stability.wake.set()
+
                 try:
                     errors: list[tuple[str, BaseException]] = []
 
@@ -2240,6 +2285,8 @@ class WorkflowExecutor:
                             _record_failure(node, e, loop_vars)
                             errors.append((node.id, e))
                             self._set_status(node.id, f"오류: {e}")
+                        finally:
+                            _release(node.id)
 
                     if len(batch) == 1:
                         _wrap(batch[0])
@@ -2255,9 +2302,9 @@ class WorkflowExecutor:
                             raise RuntimeError(f"노드 '{nid}' 실행 중단: {exc}") from exc
                         raise RuntimeError(f"노드 '{nid}' 실패: {exc}") from exc
                 finally:
-                    if pause_set:
-                        with self._dev_lock:
-                            self._paused_drivers.difference_update(pause_set)
+                    # Also release reservations if a worker could not be started.
+                    for node_id in list(pauses):
+                        _release(node_id)
 
             def _poll_once_dict(items_dict: list[tuple[str, tuple[str, Any, dict[str, Any], dict[str, Any]]]]) -> None:
                 for nid, (drv_name, mode, params, meta) in items_dict:
@@ -2270,11 +2317,18 @@ class WorkflowExecutor:
                         is_on = self._output_state.get(drv_name, False)
                     if dev is None:
                         continue
+                    listeners = stability.listeners(nid)
+
+                    def emit_poll(record, _nid=nid, callbacks=listeners, enabled=is_on):
+                        _emit(_nid, record)
+                        for notify in callbacks:
+                            notify(record if enabled else {})
+
                     poll_ctx = ModeContext(
                         node_id=nid,
                         driver=dev,
                         params=params,
-                        emit=lambda rec, _nid=nid: _emit(_nid, rec),
+                        emit=emit_poll,
                         set_status=lambda txt, _nid=nid: self._set_status(_nid, txt),
                         abort_event=evt,
                         log=self.log,
@@ -2303,6 +2357,8 @@ class WorkflowExecutor:
                         # Node exceptions already carry the complete owner path.
                         if "node_id" not in detail:
                             detail["group_path"].insert(0, grp.id)
+                            if isinstance(exc, WhileLimitReached):
+                                detail["code"] = exc.code
                     raise
 
             def _run_group(block: PlanBlock, loop_vars: dict[str, Any]) -> None:
@@ -2343,15 +2399,21 @@ class WorkflowExecutor:
                 elif mode_l == "while":
                     expr = str(grp.while_expr or "").strip()
                     max_it = grp.iteration_limit
-                    for idx in range(1, max_it + 1):
+                    # The final condition check decides whether another body was needed.
+                    for idx in range(1, max_it + 2):
                         if evt.is_set():
                             raise RuntimeError("실행 중단 요청됨")
                         env = {**self.engine._latest_vars, **loop_vars, "iter_idx": float(idx)}
-                        if expr:
-                            cond = bool(eval_math_expr(expr, env))
-                            if not cond:
-                                self.log(f"  [While 종료] {grp.title}: ({expr}) == False (iter {idx})")
-                                break
+                        continuing = not expr or bool(eval_math_expr(expr, env))
+                        if not continuing or idx > max_it:
+                            outcome = "LIMIT_REACHED" if continuing else "CONDITION_MET"
+                            summary.setdefault("while_results", []).append({
+                                "group_id": grp.id, "iterations": idx - 1, "outcome": outcome,
+                            })
+                            if continuing:
+                                raise WhileLimitReached(f"LIMIT_REACHED: {grp.title} · {max_it}회 후에도 반복 조건 참")
+                            self.log(f"  [While 종료] {grp.title}: CONDITION_MET ({idx - 1}회)")
+                            break
                         self.log(f"\n=== 그룹 [{grp.title}] While ({idx}/{max_it}) ===")
                         _run_body(dict(loop_vars))
                         if grp.settle_s > 0 and idx < max_it:
@@ -2370,6 +2432,25 @@ class WorkflowExecutor:
             self.engine.start_run_clock()
 
             live_poll_dt = max(0.01, float(keep_alive_poll_s if keep_alive_poll_s is not None else 0.2))
+            poll_free = threading.Event()
+
+            def _bg_poll() -> None:
+                while not poll_stop.is_set() and not evt.is_set():
+                    stability.wake.wait(live_poll_dt)
+                    stability.wake.clear()
+                    if poll_stop.is_set() or evt.is_set():
+                        break
+                    sources = stability.sources()
+                    with self._dev_lock:
+                        if poll_free.is_set():
+                            sources.update(self._free_live_nodes)
+                        items = [(nid, entry) for nid, entry in self._hold_nodes.items() if nid in sources]
+                    _poll_once_dict(items)
+
+            if snapshot["wait_until"]:
+                poll_thread = threading.Thread(target=_bg_poll, daemon=True)
+                poll_thread.start()
+
             for block in plan.blocks:
                 if block.group is not None:
                     _exec_group(block, {})
@@ -2378,18 +2459,10 @@ class WorkflowExecutor:
                     _run_batch(batch, is_free=True)
 
                 if hybrid_live and self._free_live_nodes and not evt.is_set():
-                    def _bg_poll() -> None:
-                        while not evt.is_set() and not poll_stop.is_set():
-                            if evt.wait(timeout=live_poll_dt):
-                                break
-                            if poll_stop.is_set():
-                                break
-                            with self._dev_lock:
-                                fl_items = list(self._free_live_nodes.items())
-                            _poll_once_dict(fl_items)
-
-                    poll_thread = threading.Thread(target=_bg_poll, daemon=True)
-                    poll_thread.start()
+                    poll_free.set()
+                    if poll_thread is None:
+                        poll_thread = threading.Thread(target=_bg_poll, daemon=True)
+                        poll_thread.start()
 
             if hybrid_live:
                 # 3d) 그룹 완료 후 자유 상시 노드 또는 수동 유지가 있으면 중단까지 계속 유지
@@ -2453,6 +2526,7 @@ class WorkflowExecutor:
                 self._manual_control_ready = False
             bm.emergency_cancel_all(latch=True)
             poll_stop.set()
+            stability.wake.set()
             if poll_thread is not None:
                 poll_thread.join(timeout=2.0)
             # 전체 워크플로우 종료/오류/중단 시 Hold 장비 포함 모든 장비 단일 소유 safe_off() 후 종료
