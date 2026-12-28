@@ -24,6 +24,7 @@ from typing import Any, Callable
 import yaml
 
 from .recipe import coerce_param
+from .parameters import MAX_POINTS
 from .safety import SafetyCheck
 from .stability import WAIT_UNTIL_OUTPUTS
 
@@ -138,12 +139,16 @@ def build_freq_sweep(
         else:
             freqs = [f0 + (f1 - f0) * i / (n - 1) for i in range(n)]
 
+    _validate_3532_frequencies(freqs)
+    return freqs
+
+
+def _validate_3532_frequencies(freqs):
     if not freqs:
         raise ValueError("생성된 주파수 스윕 포인트가 없습니다")
     for f in freqs:
         if not (42.0 <= f <= 5.0e6):
             raise ValueError(f"Hioki 3532-50 주파수 범위는 42 Hz ~ 5 MHz (입력: {f:g} Hz)")
-    return freqs
 
 
 def validate_3532_level(
@@ -154,6 +159,7 @@ def validate_3532_level(
     driver_name: str,
 ) -> list[SafetyCheck]:
     """Hioki 3532-50 매뉴얼(p.70–72) 기준 AC 신호 레벨 범위 검증 및 SafetyCheck 생성."""
+    _validate_3532_frequencies(freqs)
     mode_u = str(level_mode or "V").strip().upper()
     if mode_u not in ("V", "CV", "CC"):
         raise ValueError(f"level_mode는 V/CV/CC 중 하나여야 함: {level_mode!r}")
@@ -221,6 +227,7 @@ class ModeContext:
 
 
 class InstrumentMode:
+    unresolved_setpoints: dict[str, Any] = {}
     output_units: dict[str, str] = {}
     output_types: dict[str, str] = {}
 
@@ -275,6 +282,9 @@ class InstrumentMode:
 
 # ---- Keithley 2400 내장 모드 ----
 class K2400DcBiasHoldMode(InstrumentMode):
+    unresolved_setpoints = {"voltage_v": 0.0, "ilim_a": 0.0}
+    output_units = {"set_V": "V", "meas_V": "V", "meas_I_A": "A"}
+
     def update_live(self, dev, params, meta):
         dev.set_voltage(float(params["voltage_v"]))
         meta["set_V"] = float(params["voltage_v"])
@@ -348,6 +358,9 @@ class K2400DcBiasHoldMode(InstrumentMode):
 
 
 class K2400CcHoldMode(InstrumentMode):
+    unresolved_setpoints = {"current_a": 0.0, "compliance_v": 0.0}
+    output_units = {"set_I_A": "A", "meas_V": "V", "meas_I_A": "A"}
+
     def update_live(self, dev, params, meta):
         dev.set_current(float(params["current_a"]))
         meta["set_I_A"] = float(params["current_a"])
@@ -417,7 +430,13 @@ class K2400CcHoldMode(InstrumentMode):
         return rec
 
 
+# Strictly positive inputs use a lower bound for offline checks only.
+# These placeholders never enter the parameters passed to a driver.
+_PENDING_POSITIVE = sys.float_info.min
+
+
 class K2400VoltageSegmentSweepMode(InstrumentMode):
+    unresolved_setpoints = {"segments": "0", "ilim_a": _PENDING_POSITIVE}
     output_units = {"set_V": "V", "meas_V": "V", "meas_I_A": "A"}
     driver = "keithley2400"
     name = "voltage_segment_sweep"
@@ -493,6 +512,7 @@ class K2400VoltageSegmentSweepMode(InstrumentMode):
 
 
 class K2400IvSweepMode(InstrumentMode):
+    unresolved_setpoints = dict.fromkeys(("i_start", "i_stop", "compliance_v"), _PENDING_POSITIVE)
     output_units = {"set_I_A": "A", "meas_V": "V", "meas_I_A": "A"}
     driver = "keithley2400"
     name = "iv_sweep"
@@ -584,7 +604,13 @@ class K2400StatusCheckMode(InstrumentMode):
 
 
 # ---- Hioki 3532-50 내장 모드 ----
+_SPOT_UNITS = {"freq_Hz": "Hz", "Z": "Ω", "phase_deg": "deg", "Cp": "F"}
+_PENDING_LCR_LEVELS = {"level_v": 0.010, "level_i": 1e-5}
+
+
 class Hioki3532CfSweepMode(InstrumentMode):
+    unresolved_setpoints = _PENDING_LCR_LEVELS
+    output_units = {**_SPOT_UNITS, "Cs": "F", "Rs": "Ω", "Rp": "Ω", "X": "Ω", "B": "S", "G": "S", "Y": "S"}
     driver = "hioki3532"
     name = "cf_sweep"
     label = "C-f Sweep (42 Hz ~ 5 MHz)"
@@ -670,6 +696,8 @@ class Hioki3532CfSweepMode(InstrumentMode):
 
 
 class Hioki3532SpotMode(InstrumentMode):
+    unresolved_setpoints = {"level_v": 0.010}
+    output_units = _SPOT_UNITS
     driver = "hioki3532"
     name = "spot_measure"
     label = "Spot Measure (단일 주파수)"
@@ -684,11 +712,17 @@ class Hioki3532SpotMode(InstrumentMode):
     ]
     outputs = ["freq_Hz", "Z", "phase_deg", "Cp", "D"]
 
+    def safety_checks(self, params, driver_name):
+        if type(params["count"]) is not int or not 1 <= params["count"] <= MAX_POINTS:
+            raise ValueError(f"count: 측정 횟수는 1~{MAX_POINTS} 정수여야 합니다.")
+        return validate_3532_level([float(params["freq_hz"])], "V", float(params["level_v"]), 0.01, driver_name)
+
     def run(self, ctx: ModeContext) -> dict[str, Any]:
+        self.safety_checks(ctx.params, self.driver)
         lcr = ctx.driver
         f = float(ctx.params["freq_hz"])
         lv = float(ctx.params["level_v"])
-        cnt = max(1, int(ctx.params["count"]))
+        cnt = ctx.params["count"]
         dt = max(0.0, float(ctx.params["interval_s"]))
         items = [x.strip() for x in str(ctx.params["items"]).split(",") if x.strip()]
         lcr.configure(level_mode="V", level_v=lv, trigger="EXT", items=items)
@@ -708,6 +742,9 @@ class Hioki3532SpotMode(InstrumentMode):
 
 
 class Hioki3532SpotHoldMode(InstrumentMode):
+    unresolved_setpoints = _PENDING_LCR_LEVELS
+    output_units = _SPOT_UNITS
+
     def update_live(self, dev, params, meta):
         dev.set_frequency(float(params["freq_hz"]))
         meta["freq_Hz"] = float(params["freq_hz"])
@@ -768,6 +805,7 @@ class Hioki3532SpotHoldMode(InstrumentMode):
 
 
 class Hioki3532CheckMode(InstrumentMode):
+    output_units = _SPOT_UNITS
     read_only = True
     driver = "hioki3532"
     name = "lcr_check"
@@ -834,6 +872,7 @@ def _n1936_parse_range(raw: Any, fallback: int) -> int:
 
 
 class Newport1936ReadMode(InstrumentMode):
+    output_units = {"t_s": "s", "power_W": "W", "I_pd_A": "A", "lambda_nm": "nm"}
     driver = "newport1936"
     name = "continuous_read"
     label = "Optical Power / Current Read"
@@ -891,6 +930,7 @@ class Newport1936ReadMode(InstrumentMode):
 
 
 class Newport1936LiveMonitorMode(InstrumentMode):
+    output_units = {"power_W": "W", "I_pd_A": "A", "lambda_nm": "nm"}
     def update_live(self, dev, params, meta):
         cfg = dev.configure(**{k: params[k] for k in (
             "units", "lambda_nm", "meas_mode", "range_mode", "range_idx",
@@ -951,6 +991,8 @@ class Newport1936LiveMonitorMode(InstrumentMode):
 
 
 class Agilent81110PulseHoldMode(InstrumentMode):
+    unresolved_setpoints = {"high_v": 0.0}
+    output_units = {"high_v": "V", "period_us": "us", "width_ns": "ns"}
     driver = "agilent81110a"
     name = "pulse_hold"
     label = "Pulse Output (Hold)"
@@ -1074,6 +1116,8 @@ def _chromex_build_wavelengths(wl_start: float, wl_stop: float, wl_step: float) 
 
 
 class ChromexHoldMode(InstrumentMode):
+    output_units = {"wavelength_nm": "nm", "photon_freq_THz": "THz", "photon_energy_eV": "eV",
+                    "entrance_slit_um": "um", "exit_slit_um": "um"}
     driver = "chromex250is"
     name = "monochromator_hold"
     label = "Wavelength Hold"
@@ -1117,6 +1161,7 @@ class ChromexHoldMode(InstrumentMode):
 
 
 class ChromexWavelengthSweepMode(InstrumentMode):
+    output_units = ChromexHoldMode.output_units
     driver = "chromex250is"
     name = "wavelength_sweep"
     label = "Wavelength Sweep"
@@ -1160,6 +1205,7 @@ class ChromexWavelengthSweepMode(InstrumentMode):
 
 
 class ChromexCheckMode(InstrumentMode):
+    output_units = ChromexHoldMode.output_units
     driver = "chromex250is"
     name = "mono_check"
     label = "Status Check (RO)"
@@ -1184,6 +1230,7 @@ class ChromexCheckMode(InstrumentMode):
 
 
 class ControlWaitUntilMode(InstrumentMode):
+    output_units = {"stable_s": "s", "waited_s": "s"}
     driver = "control"
     name = "wait_until"
     label = "Wait Until · 안정화 대기"
@@ -1217,6 +1264,7 @@ class ControlWaitUntilMode(InstrumentMode):
 
 
 class ControlWaitMode(InstrumentMode):
+    output_units = {"waited_s": "s"}
     driver = "control"
     name = "wait_delay"
     label = "Wait / Stabilize"
@@ -1247,6 +1295,7 @@ class CustomYamlMode(InstrumentMode):
         return self._base_mode.restore_output(dev, params, meta) if self._base_mode else ""
 
     def __init__(self, spec: dict[str, Any], base_mode: InstrumentMode | None = None, source_path: str = ""):
+        self.unresolved_setpoints = base_mode.unresolved_setpoints if base_mode else {}
         self.output_units = dict(spec.get("output_units") or (base_mode.output_units if base_mode else {}))
         self.output_types = dict(spec.get("output_types") or (base_mode.output_types if base_mode else {}))
         self.driver = str(spec["driver"])

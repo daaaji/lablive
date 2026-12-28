@@ -272,6 +272,7 @@ class ExecutionPlan:
         return {
             "hybrid_live": self.hybrid_live,
             "math": self.references.snapshot,
+            "param_bindings": {k: binding.snapshot() for k, binding in self.references.parameters.items()},
             "free_live": [n.id for block in self.blocks if block.group is None
                           for _, batch in block.batches() for n in batch if n.id in self.live_ids],
             "blocks": [block.snapshot() for block in self.blocks],
@@ -286,7 +287,7 @@ class ExecutionPlan:
                     "channel": (n.config.get("params") or {}).get("channel"),
                 }
                 for block in self.blocks for _, batch in block.batches() for n in batch
-                if "required_role" in n.config or n.config.get("depends_on")
+                if "required_role" in n.config or n.config.get("depends_on") or n.config.get("param_bindings")
             },
         }
 
@@ -357,6 +358,7 @@ class FlowGraph:
                         "channel": (n.config.get("params") or {}).get("channel"),
                         "wait_until": n.config.get("params") if n.config.get("mode") == "wait_until" else None,
                         "math": n.config if n.kind == "math" else None,
+                        "dynamic": n.config if n.config.get("param_bindings") else None,
                         "recipe": n.config.get("recipe"),
                         **n.port_contract(),
                         "step_order": int(n.step_order),
@@ -508,7 +510,7 @@ class FlowGraph:
                         pass  # Unknown modes are diagnosed during device preflight.
         if free.items:
             blocks.insert(0 if hybrid_live else len(blocks), free)
-        return ExecutionPlan(blocks, live_ids, hybrid_live, ReferencePlan(self, blocks))
+        return ExecutionPlan(blocks, live_ids, hybrid_live, ReferencePlan(self, blocks, mode_registry))
 
     def describe_plan(self, mode_registry: Any = None, *, hybrid_live: bool = False,
                       driver_registry: Any = None) -> dict[str, Any]:
@@ -569,6 +571,8 @@ class FlowGraph:
                         tag = f"{n.config['required_role']} / {n.config.get('mode')} · {n.config.get('driver') or '미연결'}{('@' + addr) if addr else ''}"
                     if n.config.get("depends_on"):
                         tag += f" · {n.config['depends_on']} 분석 후"
+                    if n.id in plan.references.parameters:
+                        tag += " · 동적 설정 " + json.dumps(n.config["param_bindings"], ensure_ascii=False)
                     if n.kind == "control" and n.config.get("mode") == "wait_until":
                         p = n.config.get("params") or {}
                         tag = (f"{p.get('source_id')}.{p.get('field')} · {p.get('target', 0)} ± {p.get('tolerance', 0.1)}"
@@ -1847,6 +1851,8 @@ class WorkflowExecutor:
         """실행 중인 Hold/라이브 노드의 파라미터를 중단 없이 즉시 반영한다."""
         from .safety import SafetyGate
 
+        if self.engine.references and node_id in self.engine.references.parameters:
+            return False, "동적 설정이 있는 노드는 다음 실행에서 다시 계산합니다."
         with self._dev_lock:
             entry = self._hold_nodes.get(node_id) or self._free_live_nodes.get(node_id)
             if entry is None:
@@ -2149,7 +2155,10 @@ class WorkflowExecutor:
                             raise RuntimeError(f"{key}: 수동 OFF로 Hold 출력 시작 차단")
                     yield
 
-            def _run_node(n: FlowNode, loop_vars: dict[str, Any] | None = None, is_free: bool = False) -> None:
+            def _run_node(n: FlowNode, loop_vars: dict[str, Any] | None = None, is_free: bool = False,
+                          prepared: dict[str, Any] | None = None) -> None:
+                if evt.is_set():
+                    raise RuntimeError("실행 중단 요청됨")
                 with summary_lock:
                     attempts[n.id] = attempts.get(n.id, 0) + 1
                     attempt = attempts[n.id]
@@ -2158,10 +2167,15 @@ class WorkflowExecutor:
                     dev_key, drv_name, _addr = node_device_key(n)
                     mode_name = str(n.config.get("mode") or "")
                     mode = self.mode_reg.get(drv_name, mode_name)
-                    raw_p = _apply_loop_vars(dict(n.config.get("params") or {}), loop_vars or {})
-                    params = mode.resolve_params(raw_p)
+                    if prepared is not None:
+                        if (dev_key, mode_name) != (prepared["device"], prepared["mode"]):
+                            raise RuntimeError("검사 이후 동적 설정 대상이 변경되었습니다.")
+                        params = prepared["params"].copy()
+                    else:
+                        raw_p = _apply_loop_vars(dict(n.config.get("params") or {}), loop_vars or {})
+                        params = mode.resolve_params(raw_p)
                     # for 루프 등으로 바뀐 파라미터에 대해 절대 상한 재확인
-                    if loop_vars:
+                    if loop_vars and prepared is None:
                         rep_lv = SafetyGate.evaluate(mode.safety_checks(params, drv_name), self.limits.data)
                         if rep_lv.hard_violations:
                             raise HardLimitError("; ".join(v.message() for v in rep_lv.hard_violations))
@@ -2178,9 +2192,16 @@ class WorkflowExecutor:
                         log=self.log,
                         sim=sim,
                     )
+                    mctx.check_abort()
+                    if prepared is not None:
+                        with summary_lock:
+                            prepared.update(attempt=attempt, status="started")
+                            summary.setdefault("applied_params", []).append(prepared)
                     res = mode.run(mctx)
                     with summary_lock:
                         summary["nodes_run"] += 1
+                        if prepared is not None:
+                            prepared["status"] = "completed"
                     if res.get("hold"):
                         with summary_lock:
                             if n.id not in summary["hold_active"]:
@@ -2248,14 +2269,33 @@ class WorkflowExecutor:
                     raise RuntimeError("실행 중단 요청됨")
                 self.engine.set_loop_vars(_expression_vars(loop_vars))
                 # Check the whole batch before any sibling can start an output.
+                prepared = {}
                 for node in batch:
                     dep = node.config.get("depends_on")
-                    if dep:
-                        try:
+                    try:
+                        if dep:
                             self.engine.variables.require(dep)
-                        except VariableError as exc:
-                            _record_failure(node, exc, loop_vars)
-                            raise
+                        binding = plan.references.parameters.get(node.id)
+                        if binding:
+                            if binding.target != tuple(node.config.get(k) for k in ("driver", "address", "mode")):
+                                raise ValueError("실행 중 동적 설정 대상이 변경되었습니다.")
+                            device, driver, _ = node_device_key(node)
+                            mode = self.mode_reg.get(driver, node.config["mode"])
+                            raw = _apply_loop_vars(binding.base, loop_vars or {})
+                            params, inputs = binding.resolve(self.engine.variables, raw, mode, driver,
+                                                             self.drv_reg.get(driver), self.limits)
+                            prepared[node.id] = dict(node_id=node.id, device=device, mode=mode.name,
+                                                     loop_vars=_expression_vars(loop_vars),
+                                                     inputs=inputs, params=params)
+                    except VariableError as exc:
+                        _record_failure(node, exc, loop_vars)
+                        raise
+                    except (ValueError, TypeError, ArithmeticError, KeyError) as exc:
+                        error = VariableError("INVALID_PARAMETER", f"{node.id}: {exc}", node_id=node.id)
+                        _record_failure(node, error, loop_vars)
+                        raise error from exc
+                if evt.is_set():
+                    raise RuntimeError("실행 중단 요청됨")
                 summary["started_batches"].append([n.id for n in batch])
                 # Reserve before launching peers so a fast waiter cannot poll between starts.
                 pauses = {}
@@ -2285,7 +2325,7 @@ class WorkflowExecutor:
 
                     def _wrap(node: FlowNode) -> None:
                         try:
-                            _run_node(node, loop_vars=loop_vars, is_free=is_free)
+                            _run_node(node, loop_vars=loop_vars, is_free=is_free, prepared=prepared.get(node.id))
                         except BaseException as e:  # noqa: BLE001
                             _record_failure(node, e, loop_vars)
                             errors.append((node.id, e))

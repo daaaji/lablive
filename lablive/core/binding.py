@@ -61,7 +61,8 @@ def _variants(graph, node):
                 raise ValueError(f"{group.id}: For 값 누락")
             scopes.append((str(group.for_var or "x").strip(), values))
         group = graph.groups.get(group.parent_group_id)
-    raw = node.config.get("params") or {}
+    bound = node.config.get("param_bindings") or {}
+    raw = {k: v for k, v in (node.config.get("params") or {}).items() if k not in bound}
 
     def expand(index, env):
         if index < 0:
@@ -136,6 +137,11 @@ def _check_node(graph, node, drivers, modes, limits, sim, result):
         channel_values.add(params.get("channel"))
         if any(isinstance(v, float) and not math.isfinite(v) for v in params.values()):
             raise ValueError("유한한 설정값이 필요합니다.")
+        # A bound amplitude has no fixed setpoint yet. Check the independent
+        # compliance limits here, then the complete values before batch launch.
+        for name, neutral in mode.unresolved_setpoints.items():
+            if name in (cfg.get("param_bindings") or {}):
+                params[name] = neutral
         checks = mode.safety_checks(params, driver)
         if any(not math.isfinite(c.value) for c in checks):
             raise ValueError("유한한 측정 범위가 필요합니다.")
@@ -170,6 +176,8 @@ def check_bindings(graph, plan, drivers, modes, limits, *, sim: bool, recipe_reg
             for node in batch:
                 result.positions[node.id] = position
                 try:
+                    if node.id in plan.references.parameter_errors:
+                        raise ValueError(plan.references.parameter_errors[node.id])
                     if node.kind in ("instrument", "control"):
                         _check_node(graph, node, drivers, modes, limits, sim, result)
                     elif node.kind == "source" and recipe_registry is not None:

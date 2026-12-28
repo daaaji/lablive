@@ -3,6 +3,7 @@ from collections import defaultdict
 from graphlib import CycleError, TopologicalSorter
 
 from .stability import WAIT_UNTIL_OUTPUTS
+from .parameters import ParameterBindings
 from .variables import initial_reads, inspect_expression
 
 
@@ -14,8 +15,10 @@ def _has_field(node, field):
 
 
 class ReferencePlan:
-    def __init__(self, graph, blocks):
+    def __init__(self, graph, blocks, modes=None):
         self.errors = []
+        self.parameters = {}
+        self.parameter_errors = {}
         self.after = defaultdict(list)
         self.step_math = set()
         self.owned = defaultdict(set)
@@ -31,6 +34,18 @@ class ReferencePlan:
         self.fields = {}
         for block in blocks:
             self._walk(block, (), set())
+        for key in self.positions:
+            node = graph.nodes[key]
+            if node.config.get("param_bindings", {}) == {}:
+                continue
+            try:
+                binding = ParameterBindings(graph, node, modes)
+                if set(binding.specs) & self.loops[self.events[self.positions[key]]]:
+                    raise ValueError("루프 변수와 동적 설정이 같은 파라미터를 지정합니다.")
+                self.parameters[key] = binding
+            except (KeyError, ValueError, SyntaxError, OverflowError, TypeError) as exc:
+                self.parameter_errors[key] = str(exc)
+                self.errors.append(f"{key}: {exc}")
         self._compile(graph)
 
     def _event(self, key, path, names):
@@ -90,6 +105,8 @@ class ReferencePlan:
                 gate = graph.nodes[k].config.get("depends_on")
                 if isinstance(gate, str) and gate:
                     dependencies[k] = [gate]
+                if k in self.parameters:
+                    dependencies.setdefault(k, []).extend(sorted({src for src, _ in self.parameters[k].refs}))
             order = list(TopologicalSorter(dependencies).static_order())
         except CycleError as exc:
             self.errors.append("수식 순환 참조: " + " → ".join(exc.args[1]))
@@ -150,6 +167,13 @@ class ReferencePlan:
                 for name in sorted(names[key] - self.loops[event]):
                     if sum(_has_field(graph.nodes[k], name) for k in wired[key]) > 1:
                         self.errors.append(f"{key}: 중복 입력 {name}, node_id.field 사용 필요")
+
+        for key, binding in self.parameters.items():
+            check(key, binding.refs)
+            for src, field in sorted(binding.refs):
+                if src in self.positions and (self.positions[src] >= self.positions[key] or
+                                              self._out_of_order(graph.nodes[src], graph.nodes[key])):
+                    self.errors.append(f"{key}: {src}.{field} 값은 이전 스텝에서 완료해야 합니다.")
 
         for key, pos in self.positions.items():
             gate = graph.nodes[key].config.get("depends_on")

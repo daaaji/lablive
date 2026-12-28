@@ -1427,6 +1427,29 @@ class StudioWindow(QMainWindow):
     def _manual_output(self, driver: str) -> bool:
         return any(spec.name == driver and spec.manual_output for spec in self.drv_reg.list())
 
+    def _parameter_editor(self, node, fl):
+        current = node.config.get("param_bindings", {})
+        editor = QPlainTextEdit(json.dumps(current, ensure_ascii=False, indent=2) if current else "")
+        editor.setObjectName("param_bindings")
+        editor.setMaximumHeight(125)
+        if node.config.get("mode") == "voltage_segment_sweep":
+            example = {"segments": {"start": "analysis.abs_V - 0.1", "stop": "analysis.abs_V + 0.1",
+                                    "points": 5, "min": -1, "max": 1}}
+        else:
+            example = {"voltage_v": {"expr": "analysis.abs_V", "min": 0, "max": 1}}
+        editor.setPlaceholderText(json.dumps(example, ensure_ascii=False))
+        editor.setToolTip("선행 node_id.field 수식으로 고정값을 대체합니다. min/max는 시료 허용 범위입니다.")
+        editor.setReadOnly(self._running)
+        fl.addRow("동적 설정 (JSON):", editor)
+        return editor
+
+    @staticmethod
+    def _read_bindings(editor):
+        bindings = json.loads(editor.toPlainText().strip() or "{}")
+        if not isinstance(bindings, dict):
+            raise ValueError("동적 설정은 JSON 객체여야 합니다.")
+        return bindings
+
     def _binding_form(self, node, fl, title_ed):
         cfg = node.config
         role, operation = str(cfg.get("required_role") or ""), str(cfg.get("mode") or "")
@@ -1468,6 +1491,7 @@ class StudioWindow(QMainWindow):
         fl.addRow("선행 분석:", dependency)
         params = QPlainTextEdit(json.dumps(cfg.get("params", {}), ensure_ascii=False, indent=2))
         fl.addRow("설정 (JSON):", params)
+        dynamic = self._parameter_editor(node, fl)
         apply = QPushButton("장비 연결 설정 적용")
 
         def update():
@@ -1475,6 +1499,7 @@ class StudioWindow(QMainWindow):
                 return
             try:
                 values = json.loads(params.toPlainText())
+                bindings = self._read_bindings(dynamic)
                 if not isinstance(values, dict):
                     raise ValueError("설정은 JSON 객체여야 합니다.")
             except ValueError as exc:
@@ -1485,6 +1510,7 @@ class StudioWindow(QMainWindow):
             node.group_id = group.currentData() or None
             cfg.update(params=values, driver=driver.currentData(), depends_on=dependency.currentData(),
                        address=address.text().strip() if driver.currentData() else "")
+            cfg["param_bindings"] = bindings
             self.rebuild_scene()
 
         apply.clicked.connect(update)
@@ -1641,7 +1667,24 @@ class StudioWindow(QMainWindow):
                 fl.addRow(adv_btn)
                 fl.addRow(adv_box)
 
+            dynamic = self._parameter_editor(node, fl) if node.kind == "instrument" else None
+
             def _apply_inst() -> None:
+                new_mname = str(mcb.currentData())
+                switching = new_mname != node.config.get("mode")
+                if switching and self._running:
+                    QMessageBox.warning(self, "동작 모드", "실행을 마친 뒤 모드를 변경하세요.")
+                    return
+                if dynamic is not None and not switching:
+                    try:
+                        bindings = self._read_bindings(dynamic)
+                    except ValueError as exc:
+                        QMessageBox.warning(self, "동적 설정 오류", str(exc))
+                        return
+                    if self._running and (bindings or node.config.get("param_bindings")):
+                        QMessageBox.warning(self, "동적 설정", "실행을 마친 뒤 동적 설정을 변경하세요.")
+                        return
+                    node.config["param_bindings"] = bindings
                 node.title = title_ed.text().strip() or node.title
                 node.step_order = int(step_sp.value())
                 gid = grp_cb.currentData()
@@ -1652,9 +1695,9 @@ class StudioWindow(QMainWindow):
                         node.config.pop("address", None)
                     else:
                         node.config["address"] = raw_addr
-                new_mname = str(mcb.currentData())
                 new_mode = self.mode_reg.get(drv, new_mname)
-                if new_mname != node.config.get("mode"):
+                if switching:
+                    node.config.pop("param_bindings", None)
                     node.config["mode"] = new_mname
                     node.config["params"] = {p.name: p.default for p in new_mode.params}
                     node.outputs = ["record"] + list(new_mode.outputs)
@@ -1703,12 +1746,23 @@ class StudioWindow(QMainWindow):
             expr_ed = QPlainTextEdit(str(node.config.get("expr") or "y = x"))
             expr_ed.setMaximumHeight(100)
             fl.addRow("수식:", expr_ed)
+            units_ed = QLineEdit(json.dumps({k: s.unit for k, s in node.output_specs.items() if s.unit},
+                                            ensure_ascii=False))
+            units_ed.setToolTip('출력 이름별 단위 예시  {"abs_V": "V"}')
+            fl.addRow("출력 단위 (JSON):", units_ed)
             win_sp = QSpinBox()
             win_sp.setRange(1, 200)
             win_sp.setValue(int(node.config.get("window") or 1))
             fl.addRow("이동평균:", win_sp)
 
             def _apply_math() -> None:
+                try:
+                    units = json.loads(units_ed.text().strip() or "{}")
+                    if not isinstance(units, dict) or not all(isinstance(u, str) for u in units.values()):
+                        raise ValueError("출력 이름과 단위를 JSON 객체로 입력하세요.")
+                except ValueError as exc:
+                    QMessageBox.warning(self, "출력 단위 오류", str(exc))
+                    return
                 node.title = title_ed.text().strip() or node.title
                 txt = expr_ed.toPlainText()
                 node.config["expr"] = txt
@@ -1724,6 +1778,11 @@ class StudioWindow(QMainWindow):
                     outs.append(str(node.config.get("out_name") or "y"))
                 node.outputs = outs
                 node.output_specs = {k: v for k, v in node.output_specs.items() if k in outs}
+                for key in outs[1:]:
+                    spec = node.output_specs.get(key, PortSpec("number"))
+                    if key in units or spec.unit:
+                        node.output_specs[key] = PortSpec(spec.dtype, units.get(key, "").strip(),
+                                                          spec.required, spec.description)
                 self.rebuild_scene()
 
             b_apply = QPushButton("수식 적용")
@@ -2000,7 +2059,7 @@ class StudioWindow(QMainWindow):
                 self.start_run(ack_warnings=True)
 
     def check_offline(self) -> None:
-        info = self.graph.describe_plan(hybrid_live=True)
+        info = self.graph.describe_plan(self.mode_reg, hybrid_live=True)
         if info["errors"]:
             QMessageBox.warning(self, "오프라인 검사", "\n".join(info["errors"]))
             return

@@ -37,7 +37,7 @@
 2. 노드 속성에서 드라이버·주소·스텝·선행 분석을 지정하고 **장비 연결 설정 적용**을 누른다. 채널을 지원하는 모드는 설정 JSON에 `"channel": 1`처럼 정수로 지정한다. 예제에서는 두 역할 노드에 모두 Keithley 2400을 선택한다. 모의 모드는 주소를 비워 둘 수 있다.
 3. **실행**을 누르면 미리보기와 실행기가 같은 연결 검사를 수행한다. 역할은 드라이버 YAML의 `roles`, 기능은 해당 드라이버에 등록된 모드 ID로 대조한다. 역할 노드의 개별 출력은 모드의 `outputs`, `output_units`, `output_types`에 맞아야 한다. 단위를 선언한 출력은 자료형을 생략하면 수치로 해석한다. 실제 연결 뒤의 주소와 채널은 회차의 `params.bindings`에 기록한다.
 
-예제의 `depends_on`은 선행 Math 분석의 완료를 요구한다. 여러 노드를 참조하는 Math와 그 결과를 읽는 후속 Math도 지정할 수 있다. 분석이 실패하거나 이번 반복에서 입력이 없으면 다음 출력 배치를 시작하지 않는다. 분석값에 따른 Sweep 범위 자동 변경은 아직 적용하지 않는다. 실제 장비 식별과 물리적 중복 점유는 연결 단계에서 확인한다.
+예제의 `depends_on`은 선행 Math 분석의 완료를 요구한다. 여러 노드를 참조하는 Math와 그 결과를 읽는 후속 Math도 지정할 수 있다. 분석이 실패하거나 이번 반복에서 입력이 없으면 다음 출력 배치를 시작하지 않는다. 기본 Sweep 구간은 고정이며 [동적 설정](#동적-장비-파라미터-사용법)을 추가하면 분석값을 따라간다. 실제 장비 식별과 물리적 중복 점유는 연결 단계에서 확인한다.
 
 - [x] 드라이버 없는 그래프 저장·재개방과 오프라인 검증. `test_offline_roundtrip_and_dependency_order`, `test_studio_unbound_design_and_binding`, `test_skipped_child_cannot_reuse_prior_iteration`
 - [x] 실행 전 역할·기능·채널·For 전체 설정 범위와 점유 충돌을 노드별로 표시한다. 모의 검증은 `test_unbound_role_mode_and_range_fail_before_open`, `test_channel_range_and_conflict`, `test_preflight_driver_cannot_be_replaced_by_bench_alias` 참조. 실제 장비 연결 검증은 대기 중이다.
@@ -78,10 +78,39 @@ While 식은 **계속 반복할 조건**이다. 마지막 허용 반복 후에�
 ## 적응형 측정 개발 순서
 
 1. [x] **공통 변수 참조 및 스코프 관리** — While과 Math에 적용했다. 모의 검증은 `tests/test_variables.py` 참조.
-2. [ ] **동적 장비 파라미터 바인딩** — 실행 직전에 확정된 값을 읽고 포트 단위·허용 범위·안전 한도를 검사한다. 검사를 통과한 실제 설정을 기록한다.
+2. [x] **동적 장비 파라미터 바인딩** — 실행 직전에 확정된 값을 읽고 포트 단위·허용 범위·안전 한도를 검사한다. 검사를 통과한 실제 설정을 기록한다. 모의 검증은 `tests/test_dynamic_parameters.py` 참조.
 3. [ ] **If/Else 및 판정 기반 분기** — 실행 성공과 측정 판정을 분리하고 데이터 부족·판정 실패 시 출력 경로를 차단한다.
 4. [ ] **분광 응답도 프리셋으로 통합 검증** — 암전류 기준, 파장 이동, Power Meter와 SMU 측정, 응답도·EQE 계산과 분기를 하나의 Studio 워크플로우로 검증한다. 기존 분광 레시피와 결과를 대조한다.
 5. [ ] **HTTP 외부 분석 연동** — 같은 변수 조회와 오류 처리를 재사용한다. 아래의 외부 분석 노드 검증 기준을 적용한다.
+
+### 동적 장비 파라미터 사용법
+
+1. Studio `--sim`에서 **오프라인 · 예비 I-V → 분석 → Sweep**을 열고 예비 I–V와 Sweep에 Keithley 2400을 연결한다.
+2. 전압 Sweep 속성의 **동적 설정 (JSON)** 에 아래 예시를 입력한 뒤 **장비 연결 설정 적용**을 누른다. 기존 고정 설정은 그대로 둔다. 예제의 `analysis.abs_V`는 예비 측정의 마지막 전압 절댓값이다. 실제 시료의 V*를 찾는 판정 알고리즘은 별도로 구성해야 한다.
+
+```json
+{
+  "segments": {
+    "start": "analysis.abs_V - 0.1",
+    "stop": "analysis.abs_V + 0.1",
+    "points": 5,
+    "min": -1,
+    "max": 6
+  }
+}
+```
+
+3. 미리보기에서 선행 분석과 수식을 확인한 뒤 실행한다. 모의 기준값 5 V에서 4.90, 4.95, 5.00, 5.05, 5.10 V를 얻었다. 예시의 허용 범위는 모의 검증용이다. 실제 시료 허용 범위는 별도로 정한다.
+4. 실행 후 SQLite의 `params.execution_plan.param_bindings`에서 수식과 단위를, `summary.applied_params`에서 회차별 입력값·장비·모드·설정과 모드 시작 및 완료 여부를 확인한다. 기록된 설정은 모드에 전달한 값이다. 실제 측정값은 원본 표본에서 확인한다.
+
+워크플로우 JSON에서는 장비 노드의 `config.param_bindings`에 위 객체를 넣는다. 설정을 비우면 고정값을 다시 사용한다. 연결이 끊기거나 분석이 실패하면 고정값으로 대체하지 않는다.
+
+- 수치 파라미터에는 `{"voltage_v": "analysis.abs_V"}` 또는 `{"voltage_v": {"expr": "analysis.abs_V", "min": 0, "max": 1}}`처럼 쓴다. 선택한 모드에 있는 수치 파라미터만 지원한다. 장비·주소·채널은 실행 전에 고정한다. 동일한 파라미터를 For 변수와 동적 설정으로 동시에 지정할 수 없다.
+- 장비 수식에는 `node_id.field`와 같은 단위의 덧셈·뺄셈을 사용한다. 상수는 대상 파라미터 단위다. 복합 계산은 선행 Math에 두고 **출력 단위 (JSON)** 에 `{"abs_V": "V"}`처럼 선언한다. 단위 자동 변환은 없다.
+- `voltage_segment_sweep`의 동적 `segments`는 오름차순 한 구간이다. `points` 대신 `"step": 0.05`를 사용할 수 있다. 양 끝점을 모두 포함하는 양수 간격 또는 2~100,000개의 정수 점 수가 필요하다. 시작·끝·간격·점 수 모두 앞 단계의 수치 출력을 참조할 수 있다. 선택 항목 `min`과 `max`는 양 끝점을 포함하는 시료 범위다.
+- 실행 전에는 누락·순환·역순·단위 불일치를 검사한다. 각 배치 시작 전에는 모든 동적 값을 다시 계산한다. 미수집·비정상 수치·부적합한 설정·안전 한도 초과 시 배치 전체를 차단한다. 실행 중 계산한 값이 드라이버 또는 로컬 경고 기준을 넘으면 사전 경고 승인과 관계없이 `DYNAMIC_LIMIT`으로 중단한다. 동적 설정을 사용하는 Hold는 실행 중 수동 파라미터 변경을 받지 않는다.
+- 사전 검사에서는 동적으로 대체할 출력값의 기본값을 제외하고 독립적인 고정 한도를 검사한다. 배치 시작 직전에는 확정된 값으로 전압·전류·전력 등 해당 모드의 모든 안전 검사를 다시 수행한다. 일반 장비 노드에서 다른 모드를 적용하면 이전 모드의 고정 설정과 동적 바인딩이 초기화된다.
+- Hioki의 `freq_Hz`는 후속 `freq_hz`에, 펄스 발생기의 `high_v`는 후속 `voltage_v`에 직접 연결할 수 있다. Hioki Spot의 주파수 범위는 42 Hz~5 MHz, `count` 범위는 1~100,000이다. 주파수가 1 MHz를 넘으면 기존 주파수별 신호 상한을 적용한다.
 
 ### 변수 참조와 반복 범위
 
@@ -96,6 +125,10 @@ While 조건과 Math 수식에서 `node_id.field`로 선언된 수치 출력을 
 
 ### 모의 검증
 
+- [x] Hioki Spot의 잘못된 신호 레벨·주파수·측정 횟수를 장비 명령 전에 차단한다. `test_spot_invalid_dynamic_values_never_start_driver`, `test_spot_fixed_limits_still_checked_before_open`
+- [x] 로컬 한도를 낮춰 Keithley·Hioki·Agilent의 동적 값이 한도 이내일 때 실행되고 초과 시 차단되는지 확인했다. `test_dynamic_defaults_do_not_trip_lower_local_limits`
+- [x] 내장 모드 출력 단위를 이용한 직접 참조와 Studio 모드 변경 후 바인딩 초기화를 확인했다. `test_instrument_output_units_without_explicit_port_specs`, `test_studio_mode_change_clears_old_dynamic_settings`
+
 - [x] 스트리밍 중간 오류와 최종 표본의 정상·오류·누락을 구별한다. `test_stream_error_replaced_before_step_gate_and_while`, `test_stream_commit_replaces_values_errors_and_missing_descendants`
 - [x] While과 Math에서 Wait Until의 암묵 출력을 읽는다. `test_wait_implicit_fields_in_qualified_math_and_while`
 - [x] 취소와 변수 오류가 겹치면 취소 경로만 남긴다. 폴링 중 이동평균 초기화와 결과 저장을 직렬화하고 화면 콜백은 잠금을 푼 뒤 호출한다. `test_cancel_during_while_variable_error_has_no_failure`, `test_live_fanout_serializes_invalidation_and_unlocks_callbacks`
@@ -109,7 +142,7 @@ While 조건과 Math 수식에서 `node_id.field`로 선언된 수치 출력을 
 ## 적응형 측정과 재현성
 
 - [ ] 실행 상태와 측정 판정을 분리한다. 접촉 검사에서 실행 성공과 판정 실패가 동시에 가능해야 한다. 데이터 부족은 판정 보류로 구분한다. 분석이 정상 종료해도 V*를 찾지 못하면 판정 실패를 기록하고 후속 Sweep을 건너뛴다.
-- [ ] V*와 폭 ΔV로 계산한 양 끝점, 간격, 포인트 수를 명령 전 검증한다. 단위 불일치·NaN·무한대·역전 범위·장비 또는 시료 한도 초과 시 해당 후속 Sweep의 출력 명령이 0건인지 모의 장비로 확인한다.
+- [x] V*와 폭 ΔV로 계산한 양 끝점, 간격, 포인트 수를 명령 전 검증했다. 단위 불일치·NaN·무한대·역전 범위·장비 또는 시료 한도 초과 시 후속 Sweep 및 같은 배치의 병렬 장비가 시작되지 않는다. `test_invalid_design_before_open`, `test_invalid_results_block_entire_output_batch`, `test_runtime_step_and_local_limits`, `test_adaptive_sweep_per_iteration_and_sqlite`
 - [ ] 워크플로우 전체와 그룹·드라이버 버전, 장비 매핑, 원본 데이터 참조, 분석값, 실제 적용한 파라미터를 실행별로 저장한다. 라이브러리 변경 후에도 과거 실행 조건을 조회할 수 있어야 한다.
 - [ ] 스텝 원본을 저장한 뒤 후처리 그룹을 실행한다. 분석 중에도 필요한 Hold 감시와 중단 요청이 동작하고 분석 실패 후 원본을 다시 읽을 수 있어야 한다.
 - [ ] 읽기 전용 타임라인에서 노드별 대기·실행·종료 시각, 버스 점유, 판정, 중단 원인을 확인한다.

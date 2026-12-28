@@ -172,6 +172,7 @@ class GroupLibrary:
         dx, dy = x - sub.groups[root].x, y - sub.groups[root].y
         order = max((g.order for g in graph.child_groups(None)), default=0) + 1
         from .variables import remap_expression
+        from .parameters import remap_bindings
         for g in sub.groups.values():
             g.while_expr = remap_expression(g.while_expr, nids)
             g.id = gids[g.id]
@@ -183,6 +184,8 @@ class GroupLibrary:
             n.id, n.group_id = nids[n.id], gids[n.group_id]
             if n.kind == "math" and "expr" in n.config:
                 n.config["expr"] = remap_expression(n.config["expr"], nids)
+            if isinstance(n.config.get("param_bindings"), dict):
+                remap_bindings(n.config["param_bindings"], nids)
             if n.config.get("depends_on") in nids:
                 n.config["depends_on"] = nids[n.config["depends_on"]]
             if n.kind == "control" and n.config.get("mode") == "wait_until":
