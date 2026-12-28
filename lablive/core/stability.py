@@ -6,6 +6,8 @@ import threading
 import time
 from dataclasses import dataclass
 
+WAIT_UNTIL_OUTPUTS = ("value", "stable_s", "waited_s")
+
 
 class WhileLimitReached(RuntimeError):
     code = "LIMIT_REACHED"

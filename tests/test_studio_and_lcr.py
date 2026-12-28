@@ -1118,6 +1118,42 @@ class TestFlowAndStudio(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_k2400_manual_off_during_setup_blocks_late_hold_on(self):
+        from unittest.mock import patch
+        from lablive.core.flow import FlowNode
+
+        drivers = DriverRegistry().load_all()
+        modes = ModeRegistry().load_all()
+        store = LabStore(self.home / "lablive.db")
+        limits = LimitsStore(self.home / "limits.json", defaults=drivers.limits_defaults())
+        for mode_name, setter in (("dc_bias_hold", "set_voltage"), ("cc_hold", "set_current")):
+            with self.subTest(mode=mode_name):
+                graph = FlowGraph()
+                graph.add_node(FlowNode("bias", "instrument", "Bias",
+                                        config={"driver": "keithley2400", "mode": mode_name}))
+                ex = WorkflowExecutor(graph, FlowEngine(graph), drivers, modes, store, limits,
+                                      self.home / "bench.yaml", log=lambda _: None)
+                mode = modes.get("keithley2400", mode_name)
+                run = mode.run
+                commands = []
+
+                def interrupt_setup(ctx):
+                    set_level = getattr(ctx.driver, setter)
+
+                    def set_then_stop(value):
+                        result = set_level(value)
+                        ex.set_device_output("keithley2400", False)
+                        return result
+
+                    with patch.object(ctx.driver, setter, side_effect=set_then_stop), \
+                            patch.object(ctx.driver, "output", side_effect=commands.append):
+                        return run(ctx)
+
+                with patch.object(mode, "run", side_effect=interrupt_setup):
+                    with self.assertRaisesRegex(RuntimeError, "수동 OFF로 Hold 출력 시작 차단"):
+                        ex.execute(sim=True)
+                self.assertNotIn(True, commands)
+
     def test_dual_keithley2400_independent_addresses_and_toggles(self):
         import threading
         import time
@@ -1171,7 +1207,22 @@ class TestFlowAndStudio(unittest.TestCase):
         g.add_edge("k24", "record", "sink24", "in")
 
         eng = FlowEngine(g)
-        ex = WorkflowExecutor(g, eng, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda _m: None)
+        key23 = "keithley2400@GPIB0::23::INSTR"
+        events = []
+        ex = WorkflowExecutor(g, eng, dreg, mreg, store, limits, self.home / "bench.yaml", log=lambda _m: None,
+                              output_callback=lambda key, on: events.append((key, on)))
+        emitted, resume = threading.Event(), threading.Event()
+        bias = mreg.get("keithley2400", "dc_bias_hold")
+        original_run = bias.run
+
+        def pause_before_registration(ctx):
+            result = original_run(ctx)
+            emitted.set()
+            if not resume.wait(5):
+                raise TimeoutError("Hold registration barrier")
+            return result
+
+        bias.run = pause_before_registration
         evt = threading.Event()
         err_box: dict = {}
 
@@ -1192,23 +1243,29 @@ class TestFlowAndStudio(unittest.TestCase):
         th = threading.Thread(target=_run, daemon=True)
         th.start()
         try:
-            self.assertTrue(_wait_for(lambda: any(abs(r.get("meas_V", 0.0) - 2.0) < 0.05 for r in eng.sink_buffers.get("sink23", []))))
-            self.assertTrue(_wait_for(lambda: any(r.get("meas_I_A", 0.0) > 0.19 and r.get("meas_V", 0.0) > 6.5 for r in eng.sink_buffers.get("sink24", []))))
+            self.assertTrue(emitted.wait(3))
+            self.assertAlmostEqual(eng.sink_rows("sink23")[0]["meas_V"], 2.0, delta=0.05)
+            self.assertTrue(_wait_for(lambda: eng.sink_count("sink24") > 0))
 
-            # Toggle ONLY GPIB0::23 OFF -> GPIB0::24 stays ON!
-            eng.sink_buffers["sink23"].clear()
-            eng.sink_buffers["sink24"].clear()
-            ex.set_device_output("keithley2400@GPIB0::23::INSTR", False)
-            self.assertTrue(_wait_for(lambda: any(r.get("meas_V") == 0.0 for r in eng.sink_buffers.get("sink23", []))))
-            self.assertTrue(_wait_for(lambda: any(r.get("meas_I_A", 0.0) > 0.19 and r.get("meas_V", 0.0) > 6.5 for r in eng.sink_buffers.get("sink24", []))))
+            # Finish OFF after the first row but before the worker registers its Hold.
+            ex.set_device_output(key23, False)
+            self.assertIn((key23, False), events)
+            resume.set()
+            self.assertTrue(_wait_for(lambda: eng.sink_count("sink23") >= 2 and eng.sink_count("sink24") >= 2))
+            self.assertNotIn((key23, True), events)
+            self.assertTrue(all(r["meas_V"] == 0 and r["out_on"] == 0 for r in eng.sink_rows("sink23")[1:]))
+            self.assertTrue(any(r["meas_I_A"] > 0.19 and r["meas_V"] > 6.5 for r in eng.sink_rows("sink24")[1:]))
 
             # Toggle GPIB0::23 back ON -> restores 2.0 V
-            eng.sink_buffers["sink23"].clear()
-            ex.set_device_output("keithley2400@GPIB0::23::INSTR", True)
-            self.assertTrue(_wait_for(lambda: any(abs(r.get("meas_V", 0.0) - 2.0) < 0.05 for r in eng.sink_buffers.get("sink23", []))))
+            before = eng.sink_count("sink23")
+            self.assertTrue(ex.set_device_output(key23, True))
+            self.assertTrue(_wait_for(lambda: any(r["out_on"] == 1 and abs(r["meas_V"] - 2.0) < 0.05
+                                                  for r in eng.sink_rows("sink23")[before:])))
         finally:
+            resume.set()
             evt.set()
             th.join(timeout=5.0)
+            bias.run = original_run
         self.assertNotIn("err", err_box)
 
         # 2) Studio creates two independent toolbar toggle buttons

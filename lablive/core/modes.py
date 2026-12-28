@@ -16,6 +16,7 @@ import re
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -24,6 +25,7 @@ import yaml
 
 from .recipe import coerce_param
 from .safety import SafetyCheck
+from .stability import WAIT_UNTIL_OUTPUTS
 
 DRIVER_LABELS: dict[str, str] = {
     "keithley2400": "Keithley 2400",
@@ -199,6 +201,7 @@ class ModeContext:
     log: Callable[[str], None] = print
     sim: bool = False
     wait_for_stability: Callable | None = None
+    hold_output_guard: Callable = nullcontext
 
     def check_abort(self) -> None:
         if self.abort_event.is_set():
@@ -314,7 +317,8 @@ class K2400DcBiasHoldMode(InstrumentMode):
         if failed or errs:
             raise RuntimeError(f"2400 V-source 설정 실패: {failed} {errs}")
         smu.set_voltage(v)
-        smu.output(True)
+        with ctx.hold_output_guard():
+            smu.output(True)
         if settle > 0:
             ctx.wait(min(0.02, settle) if ctx.sim else settle, label=f"{v:g} V 안정화")
         mv, mi = smu.read()
@@ -384,7 +388,8 @@ class K2400CcHoldMode(InstrumentMode):
         if failed or errs:
             raise RuntimeError(f"2400 I-source 설정 실패: {failed} {errs}")
         smu.set_current(i_set)
-        smu.output(True)
+        with ctx.hold_output_guard():
+            smu.output(True)
         if settle > 0:
             ctx.wait(min(0.02, settle) if ctx.sim else settle, label=f"{i_set*1e3:g} mA 안정화")
         mv, mi = smu.read()
@@ -1192,7 +1197,7 @@ class ControlWaitUntilMode(InstrumentMode):
         ModeParam("timeout_s", float, 30.0, unit="s", label="전체 제한 시간"),
         ModeParam("max_gap_s", float, 1.0, "표본 간격 초과 시 유지 시간 초기화", unit="s", label="최대 표본 간격"),
     ]
-    outputs = ["value", "stable_s", "waited_s"]
+    outputs = list(WAIT_UNTIL_OUTPUTS)
 
     def safety_checks(self, params, driver_name):
         if params["tolerance"] < 0 or params["stable_s"] < 0:

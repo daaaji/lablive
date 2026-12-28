@@ -171,7 +171,9 @@ class GroupLibrary:
                 raise ValueError("인스턴스 내부 ID가 중복됩니다.")
         dx, dy = x - sub.groups[root].x, y - sub.groups[root].y
         order = max((g.order for g in graph.child_groups(None)), default=0) + 1
+        from .variables import remap_expression
         for g in sub.groups.values():
+            g.while_expr = remap_expression(g.while_expr, nids)
             g.id = gids[g.id]
             g.parent_group_id = gids.get(g.parent_group_id)
             g.x += dx
@@ -179,6 +181,8 @@ class GroupLibrary:
             graph.add_group(g)
         for n in sub.nodes.values():
             n.id, n.group_id = nids[n.id], gids[n.group_id]
+            if n.kind == "math" and "expr" in n.config:
+                n.config["expr"] = remap_expression(n.config["expr"], nids)
             if n.config.get("depends_on") in nids:
                 n.config["depends_on"] = nids[n.config["depends_on"]]
             if n.kind == "control" and n.config.get("mode") == "wait_until":

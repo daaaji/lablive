@@ -79,6 +79,12 @@ class TestPortContracts(unittest.TestCase):
             try:
                 win.graph = self.g
                 dlg = PlanPreviewDialog(win, self.g, win.mode_reg)
+                # The power expression also needs current, absent on the voltage-only wire.
+                self.assertFalse(dlg.run_button.isEnabled())
+                self.assertIn("meas_I_A", dlg.warn_lbl.text())
+                self.g.add_edge("src_iv", "meas_I_A", "math_p", "in")
+                self.target.input_specs["in"] = flow.PortSpec("number", required=True)
+                dlg.refresh()
                 self.assertTrue(dlg.run_button.isEnabled())
                 self.edge.src_port = "deleted"
                 dlg.refresh()

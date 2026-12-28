@@ -6,150 +6,29 @@
 """
 from __future__ import annotations
 
-import ast
 import csv
 import hashlib
 import json
 import math
-import operator
 import os
 import re
 import threading
 import time
 from collections import Counter, deque
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .bus import bus_key
+from .references import ReferencePlan
+from .variables import RunVariables, VariableError, eval_math_block, eval_math_expr, number, state_locked
 from .stability import StabilityMonitor, WhileLimitReached
 
 if TYPE_CHECKING:
     from .bench import EstopRequest
 
-_BIN_OPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.Pow: operator.pow,
-    ast.Mod: operator.mod,
-}
-_UNARY_OPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-    ast.Not: operator.not_,
-}
-_CMP_OPS: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
-    ast.Lt: operator.lt,
-    ast.LtE: operator.le,
-    ast.Gt: operator.gt,
-    ast.GtE: operator.ge,
-    ast.Eq: operator.eq,
-    ast.NotEq: operator.ne,
-}
-_SAFE_FUNCS: dict[str, Callable[..., Any]] = {
-    "sin": math.sin,
-    "cos": math.cos,
-    "tan": math.tan,
-    "asin": math.asin,
-    "acos": math.acos,
-    "atan": math.atan,
-    "radians": math.radians,
-    "degrees": math.degrees,
-    "log10": math.log10,
-    "log": math.log,
-    "exp": math.exp,
-    "sqrt": math.sqrt,
-    "abs": abs,
-    "min": min,
-    "max": max,
-}
-_SAFE_CONSTS: dict[str, float] = {
-    "pi": math.pi,
-    "e": math.e,
-}
-
-
-def eval_math_expr(expr: str, env: dict[str, Any]) -> float:
-    """안전한 AST 수식 평가기 (단일 수식 → float)."""
-    tree = ast.parse(expr.strip(), mode="eval")
-
-    def _eval(node: ast.AST) -> Any:
-        if isinstance(node, ast.Expression):
-            return _eval(node.body)
-        if isinstance(node, ast.Constant):
-            if isinstance(node.value, (int, float, bool)):
-                return float(node.value)
-            raise ValueError(f"허용되지 않는 상수: {node.value!r}")
-        if isinstance(node, ast.BoolOp):
-            if isinstance(node.op, ast.And):
-                return 1.0 if all(bool(_eval(v)) for v in node.values) else 0.0
-            if isinstance(node.op, ast.Or):
-                return 1.0 if any(bool(_eval(v)) for v in node.values) else 0.0
-            raise ValueError(f"허용되지 않는 논리 연산: {type(node.op).__name__}")
-        if isinstance(node, ast.Compare):
-            left = _eval(node.left)
-            for op_node, comp_node in zip(node.ops, node.comparators):
-                fn = _CMP_OPS.get(type(op_node))
-                if fn is None:
-                    raise ValueError(f"허용되지 않는 비교 연산: {type(op_node).__name__}")
-                right = _eval(comp_node)
-                if not fn(left, right):
-                    return 0.0
-                left = right
-            return 1.0
-        if isinstance(node, ast.Name):
-            if node.id in env:
-                val = env[node.id]
-                return float(val) if isinstance(val, (int, float, bool)) else val
-            if node.id in _SAFE_CONSTS:
-                return _SAFE_CONSTS[node.id]
-            raise KeyError(f"알 수 없는 변수: {node.id}")
-        if isinstance(node, ast.UnaryOp):
-            op = _UNARY_OPS.get(type(node.op))
-            if op is None:
-                raise ValueError(f"허용되지 않는 단항 연산: {type(node.op).__name__}")
-            return op(_eval(node.operand))
-        if isinstance(node, ast.BinOp):
-            op = _BIN_OPS.get(type(node.op))
-            if op is None:
-                raise ValueError(f"허용되지 않는 이항 연산: {type(node.op).__name__}")
-            return op(_eval(node.left), _eval(node.right))
-        if isinstance(node, ast.Call):
-            if not isinstance(node.func, ast.Name) or node.func.id not in _SAFE_FUNCS:
-                raise ValueError(f"허용되지 않는 함수 호출: {ast.dump(node.func)}")
-            if node.keywords:
-                raise ValueError("키워드 인자는 지원하지 않음")
-            args = [_eval(a) for a in node.args]
-            return float(_SAFE_FUNCS[node.func.id](*args))
-        raise ValueError(f"허용되지 않는 수식 요소: {type(node).__name__}")
-
-    result = _eval(tree)
-    return float(result)
-
-
-def eval_math_block(expr_block: str, env: dict[str, Any], default_out: str = "y") -> dict[str, float]:
-    """단일 수식 또는 여러 줄 '이름 = 수식' 블록을 평가해 {출력명: 값} 반환."""
-    local_env = dict(env)
-    computed: dict[str, float] = {}
-    lines = [ln.strip() for ln in (expr_block or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    if not lines:
-        return computed
-    for line in lines:
-        if "=" in line and not line.startswith("="):
-            name, rhs = line.split("=", 1)
-            key = name.strip()
-            if not key.isidentifier():
-                raise ValueError(f"유효하지 않은 출력 이름: {key!r}")
-            val = eval_math_expr(rhs, local_env)
-        else:
-            key = default_out
-            val = eval_math_expr(line, local_env)
-        computed[key] = val
-        local_env[key] = val
-    return computed
 
 
 @dataclass(frozen=True)
@@ -387,10 +266,12 @@ class ExecutionPlan:
     blocks: list[PlanBlock]
     live_ids: set[str]
     hybrid_live: bool
+    references: ReferencePlan
 
     def snapshot(self) -> dict[str, Any]:
         return {
             "hybrid_live": self.hybrid_live,
+            "math": self.references.snapshot,
             "free_live": [n.id for block in self.blocks if block.group is None
                           for _, batch in block.batches() for n in batch if n.id in self.live_ids],
             "blocks": [block.snapshot() for block in self.blocks],
@@ -475,6 +356,7 @@ class FlowGraph:
                         "depends_on": n.config.get("depends_on"),
                         "channel": (n.config.get("params") or {}).get("channel"),
                         "wait_until": n.config.get("params") if n.config.get("mode") == "wait_until" else None,
+                        "math": n.config if n.kind == "math" else None,
                         "recipe": n.config.get("recipe"),
                         **n.port_contract(),
                         "step_order": int(n.step_order),
@@ -557,7 +439,7 @@ class FlowGraph:
 
     def dependency_errors(self, plan: ExecutionPlan) -> list[str]:
         """Check analysis prerequisites against the selected schedule without hardware."""
-        errors = []
+        errors = list(plan.references.errors)
         earlier = set()
         for block in plan.blocks:
             for _, batch in block.batches():
@@ -581,25 +463,8 @@ class FlowGraph:
                     if not analysis or analysis.kind != "math":
                         errors.append(f"{node.id}: 선행 분석 노드 없음 ({dep})")
                         continue
-                    sources = {e.src_node for e in self.incoming(dep)}
-                    if len(sources) != 1 or not sources <= earlier:
+                    if plan.references.positions.get(dep, math.inf) >= plan.references.positions[node.id]:
                         errors.append(f"{node.id}: {dep} 분석 입력은 이전 스텝의 활성 측정 노드에서 받아야 합니다.")
-                        continue
-                    expr = str(analysis.config.get("expr") or "").strip()
-                    try:
-                        tree = ast.parse(expr)
-                    except SyntaxError:
-                        errors.append(f"{dep}: 분석 수식 문법 오류")
-                        continue
-                    known = set(self.available_input_keys(dep)) | set(_SAFE_FUNCS) | set(_SAFE_CONSTS)
-                    if not tree.body:
-                        errors.append(f"{dep}: 분석 수식 누락")
-                    for line in tree.body:
-                        for term in ast.walk(line):
-                            if isinstance(term, ast.Name) and isinstance(term.ctx, ast.Load) and term.id not in known:
-                                errors.append(f"{dep}: 분석 입력 누락 ({term.id})")
-                        if isinstance(line, ast.Assign):
-                            known.update(t.id for t in line.targets if isinstance(t, ast.Name))
                 earlier.update(n.id for n in batch)
         return errors
 
@@ -643,7 +508,7 @@ class FlowGraph:
                         pass  # Unknown modes are diagnosed during device preflight.
         if free.items:
             blocks.insert(0 if hybrid_live else len(blocks), free)
-        return ExecutionPlan(blocks, live_ids, hybrid_live)
+        return ExecutionPlan(blocks, live_ids, hybrid_live, ReferencePlan(self, blocks))
 
     def describe_plan(self, mode_registry: Any = None, *, hybrid_live: bool = False,
                       driver_registry: Any = None) -> dict[str, Any]:
@@ -668,13 +533,20 @@ class FlowGraph:
         def render(block: PlanBlock, depth: int) -> None:
             pad = "  " * depth
             g = block.group
+            def show_math(event):
+                for key in plan.references.after.get(event, ()):
+                    sources = ", ".join(plan.references.snapshot[key]["sources"])
+                    lines.append(f"{pad}  ├─ Math {key} ← {sources} (스텝 완료 후)")
+
             if g:
                 lines.append(f"{pad}그룹 #{g.order} {g.title} — {_loop_label(g)}")
             else:
                 lines.append("[자유 노드]")
+            show_math(("enter", g.id if g else None))
             for item in block.items:
                 if isinstance(item, PlanBlock):
                     render(item, depth + 1)
+                    show_math(("exit", item.group.id))
                     continue
                 labels = []
                 for n in item:
@@ -704,6 +576,7 @@ class FlowGraph:
                     labels.append(f"{kind}{n.title} ({tag})")
                 parallel = " 병렬" if len(item) > 1 else ""
                 lines.append(f"{pad}  ├─ [#{item[0].step_order}{parallel}] " + ", ".join(labels))
+                show_math(("batch", item[0].id))
 
         for block in plan.blocks:
             render(block, 0)
@@ -855,18 +728,22 @@ class FlowEngine:
         self._run_t0: float | None = None
         self._node_t0: dict[str, float] = {}
         self._node_join_elapsed: dict[str, float] = {}
-        self._latest_vars: dict[str, float] = {}
-        self.completed_analysis: set[str] = set()
-        self.failed_analysis: set[str] = set()
+        self._state_lock = threading.RLock()
+        self.variables = RunVariables(self._state_lock)
+        self.references = None
+        self.loop_vars = {}
 
-    def start_run_clock(self) -> None:
-        self.completed_analysis.clear()
-        self.failed_analysis.clear()
+    @state_locked
+    def start_run_clock(self, references=None) -> None:
+        self.variables = RunVariables(self._state_lock)
+        self.references = references
+        self.loop_vars = {}
+        self._ma_windows.clear()
         self._run_t0 = time.monotonic()
         self._node_t0.clear()
         self._node_join_elapsed.clear()
-        self._latest_vars.clear()
 
+    @state_locked
     def mark_node_start(self, node_id: str, reset_join: bool = False) -> None:
         now = time.monotonic()
         if self._run_t0 is None:
@@ -875,17 +752,44 @@ class FlowEngine:
             self._node_join_elapsed[node_id] = round(max(0.0, now - self._run_t0), 6)
         self._node_t0[node_id] = now
 
+    @state_locked
     def clear_buffers(self) -> None:
-        self.completed_analysis.clear()
-        self.failed_analysis.clear()
+        self.variables = RunVariables(self._state_lock)
+        self.references = None
+        self.loop_vars = {}
         self.sink_buffers.clear()
         self._ma_windows.clear()
         self._run_t0 = None
         self._node_t0.clear()
         self._node_join_elapsed.clear()
-        self._latest_vars.clear()
 
-    def push_source(self, source_node_id: str, payload: dict[str, Any]) -> None:
+    @state_locked
+    def invalidate(self, ids):
+        self.variables.invalidate(ids)
+        for key in list(self._ma_windows):
+            if key[0] in ids:
+                del self._ma_windows[key]
+
+    @state_locked
+    def set_loop_vars(self, values):
+        self.loop_vars = dict(values)
+
+    @contextmanager
+    def _delivery(self):
+        # Keep each fan-out atomic, but never call application code under the lock.
+        callbacks = []
+        try:
+            with self._state_lock:
+                yield callbacks
+        finally:
+            for callback, nid, payload in callbacks:
+                callback(nid, payload)
+
+    def push_source(self, source_node_id: str, payload: dict[str, Any], *, live=False) -> None:
+        with self._delivery() as callbacks:
+            self._push_source(source_node_id, payload, callbacks, live)
+
+    def _push_source(self, source_node_id, payload, callbacks, live):
         if source_node_id not in self.graph.nodes:
             return
         now = time.monotonic()
@@ -902,12 +806,14 @@ class FlowEngine:
         data.setdefault("joined_at_s", joined_at)
         data.setdefault("node_elapsed_s", round(max(0.0, elapsed - joined_at), 6))
         data.setdefault("step_elapsed_s", round(max(0.0, now - self._node_t0[source_node_id]), 6))
-        for k, v in data.items():
-            if not k.startswith("_") and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                self._latest_vars[k] = float(v)
-        self._fan_out(source_node_id, data, depth=0)
+        if not live:
+            if self.references:
+                self.variables.stage(source_node_id, data, self.references.stream_outputs.get(source_node_id, ()))
+            else:
+                self.variables.publish(source_node_id, data)
+        self._fan_out(source_node_id, data, callbacks, depth=0, live=live)
 
-    def _fan_out(self, node_id: str, data: dict[str, Any], depth: int) -> None:
+    def _fan_out(self, node_id: str, data: dict[str, Any], callbacks, depth: int, *, live=False) -> None:
         if depth > 16:
             return
         by_dst: dict[str, list[FlowEdge]] = {}
@@ -934,42 +840,85 @@ class FlowEngine:
                 if len(ports) == 1:
                     forwarded["_port_value"] = data[ports[0]]
                     forwarded["_port_name"] = ports[0]
-            self._process_node(dst, forwarded, depth + 1)
+            if self.references and dst.kind == "math":
+                if dst_id in self.references.step_math or dst_id not in self.references.positions:
+                    continue
+            self._process_node(dst, forwarded, callbacks, depth + 1, live=live)
 
-    def _process_node(self, node: FlowNode, data: dict[str, Any], depth: int) -> None:
+    def finish_step(self, event, loop_vars):
+        with self._delivery() as callbacks:
+            self._finish_step(event, loop_vars, callbacks)
+
+    def _finish_step(self, event, loop_vars, callbacks):
+        self.loop_vars = loop_vars
+        for key in self.references.after.get(event, ()):
+            node = self.graph.nodes[key]
+            data = {}
+            try:
+                for src, field in sorted(self.references.fields[key]):
+                    self.variables.resolve(src, field)
+                for edge in self.graph.incoming(key):
+                    row = self.variables.require(edge.src_node)
+                    if edge.src_port == "record":
+                        data.update(row)
+                    else:
+                        data[edge.src_port] = self.variables.resolve(edge.src_node, edge.src_port)
+                self._process_node(node, data, callbacks, 0, step=True)
+            except Exception as exc:
+                code = self.variables.fail(key, exc)
+                raise VariableError(code, f"{key}: {exc}", node_id=key) from exc
+
+    def _process_node(self, node, data, callbacks, depth, *, live=False, step=False):
         if node.kind == "math":
-            self.completed_analysis.discard(node.id)
             expr = str(node.config.get("expr") or "")
             out_name = str(node.config.get("out_name") or "y")
             win = max(1, int(node.config.get("window") or 1))
             merged = dict(data)
             try:
-                computed = eval_math_block(expr, merged, default_out=out_name)
+                local = data if live else {**data, **self.loop_vars}
+                computed = self.variables.calculate(expr, local, out_name)
+                if not computed:
+                    raise VariableError("MISSING", node.id)
                 for k, v in computed.items():
-                    if win > 1 and math.isfinite(v):
+                    if win > 1:
                         q = self._ma_windows.setdefault((node.id, k), deque(maxlen=win))
                         q.append(v)
-                        v = sum(q) / len(q)
+                        v = number(sum(q) / len(q), k)
                     merged[k] = v
-            except Exception as e:  # noqa: BLE001
-                self.failed_analysis.add(node.id)
+            except Exception as exc:
                 if self.error_callback:
-                    self.error_callback(node.id, str(e))
+                    callbacks.append((self.error_callback, node.id, str(exc)))
+                if step:
+                    raise
+                if not live:
+                    if self.references:
+                        self.variables.stage_error(node.id, exc)
+                    else:
+                        self.variables.fail(node.id, exc)
                 return
-            if not computed or not all(math.isfinite(v) for v in computed.values()):
-                self.failed_analysis.add(node.id)
-            elif node.id not in self.failed_analysis:
-                self.completed_analysis.add(node.id)
-            self._fan_out(node.id, merged, depth)
+            if not live:
+                if self.references and not step:
+                    self.variables.stage(node.id, merged)
+                else:
+                    self.variables.publish(node.id, merged)
+            self._fan_out(node.id, merged, callbacks, depth, live=live)
         elif node.kind == "plot":
             if self.plot_callback is not None:
-                self.plot_callback(node.id, data)
+                callbacks.append((self.plot_callback, node.id, data))
         elif node.kind == "sink":
             clean = {k: v for k, v in data.items() if not k.startswith("_")}
             self.sink_buffers.setdefault(node.id, []).append(clean)
 
+    @state_locked
+    def sink_count(self, node_id):
+        return len(self.sink_buffers.get(node_id, ()))
+
+    @state_locked
+    def sink_rows(self, node_id):
+        return list(self.sink_buffers.get(node_id, ()))
+
     def export_sink_csv(self, sink_node_id: str, out_path: str | os.PathLike[str]) -> Path:
-        rows = self.sink_buffers.get(sink_node_id) or []
+        rows = self.sink_rows(sink_node_id)
         p = Path(out_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         cols: list[str] = []
@@ -989,7 +938,7 @@ class FlowEngine:
     def export_sink_xlsx(self, sink_node_id: str, out_path: str | os.PathLike[str]) -> Path:
         import openpyxl
 
-        rows = self.sink_buffers.get(sink_node_id) or []
+        rows = self.sink_rows(sink_node_id)
         p = Path(out_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         cols: list[str] = []
@@ -1800,6 +1749,8 @@ class WorkflowExecutor:
         self._shutdown_lock = threading.Lock()
         self._shutdown_results_by_alias: dict[str, tuple[str, str, str]] = {}
         self._output_state: dict[str, bool] = {}
+        # Serialize a device's toggles and Hold registration, never ESTOP or unrelated buses.
+        self._output_locks: dict[str, threading.RLock] = {}
         self._hold_nodes: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any]]] = {}
         self._free_live_nodes: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any]]] = {}
         self._paused_drivers: Counter[str] = Counter()
@@ -1865,6 +1816,7 @@ class WorkflowExecutor:
                     self._active_abort_event = None
                     self._manual_control_ready = False
                     self._output_state.clear()
+                    self._output_locks.clear()
                     self._hold_nodes.clear()
                     self._free_live_nodes.clear()
                     self._paused_drivers.clear()
@@ -1931,9 +1883,18 @@ class WorkflowExecutor:
         - Hold 모드가 요구하는 설정 복원을 마친 뒤 출력을 켠다.
         """
         with self._dev_lock:
-            if not self._manual_control_ready or (on and self._estop_active):
-                return False
             dev = self._active_devices.get(dev_key)
+            if not self._manual_control_ready or dev is None:
+                return False
+            lock = self._output_locks.setdefault(dev_key, threading.RLock())
+        with lock:
+            return self._toggle_output(dev_key, dev, on)
+
+    def _toggle_output(self, dev_key, dev, on):
+        with self._dev_lock:
+            if (not self._manual_control_ready or (on and self._estop_active)
+                    or self._active_devices.get(dev_key) is not dev):
+                return False
             hold_entries = [
                 (nid, mode, params, meta)
                 for nid, (dkey, mode, params, meta) in self._hold_nodes.items()
@@ -1946,8 +1907,6 @@ class WorkflowExecutor:
                     if dkey == dev_key
                 ]
             hold_nids = [e[0] for e in hold_entries]
-            if dev is None:
-                return False
             self._paused_drivers[dev_key] += 1
             if not on:
                 self._output_state[dev_key] = False
@@ -1981,7 +1940,8 @@ class WorkflowExecutor:
             return False
         finally:
             with self._dev_lock:
-                self._paused_drivers -= Counter([dev_key])
+                if self._active_devices.get(dev_key) is dev:
+                    self._paused_drivers -= Counter([dev_key])
 
     def execute(
         self,
@@ -2085,7 +2045,11 @@ class WorkflowExecutor:
                     "attempt": attempts.get(node.id, 1),
                     "loop_vars": dict(loop_vars or {}), "type": type(exc).__name__, "message": str(exc),
                 }
-                if getattr(exc, "code", None):
+                if evt.is_set():
+                    detail["code"] = "CANCELLED"
+                elif isinstance(exc, TimeoutError):
+                    detail["code"] = "TIMEOUT"
+                elif getattr(exc, "code", None):
                     detail["code"] = exc.code
                 if evt.is_set():
                     summary["cancellation"] = detail
@@ -2098,9 +2062,10 @@ class WorkflowExecutor:
                 self._manual_control_ready = False
             bm.emergency_cancel_all(latch=True)
 
-        def _emit(nid: str, record: dict[str, Any]) -> None:
+        def _emit(nid: str, record: dict[str, Any], *, live=False) -> None:
             self.store.save_sample(run_id, nid, record)
-            self.engine.push_source(nid, record)
+            if not evt.is_set() and not poll_stop.is_set():
+                self.engine.push_source(nid, record, live=live)
 
         def _wait_for_stability(ctx):
             source = ctx.params["source_id"]
@@ -2112,7 +2077,9 @@ class WorkflowExecutor:
         def _on_device_open(alias: str, dev: Any) -> None:
             with self._dev_lock:
                 self._active_devices[alias] = dev
-                self._output_state[alias] = False
+                # Missing means no decision yet. False is a manual OFF, even before registration.
+                self._output_state.pop(alias, None)
+                self._output_locks[alias] = threading.RLock()
                 opened_aliases.append(alias)
 
         try:
@@ -2168,13 +2135,21 @@ class WorkflowExecutor:
                         raise RuntimeError("실행 중단 요청됨")
                     evt.wait(timeout=min(0.05, end - time.monotonic()))
 
+            @contextmanager
+            def _hold_activation(key, dev):
+                # Only serialize the ON command. Setup, settling and sampling must not block OFF.
+                with self._dev_lock:
+                    lock = self._output_locks[key]
+                with lock:
+                    with self._dev_lock:
+                        if (evt.is_set() or not self._manual_control_ready
+                                or self._active_devices.get(key) is not dev):
+                            raise RuntimeError("실행 중단 요청됨")
+                        if self._output_state.get(key) is False:
+                            raise RuntimeError(f"{key}: 수동 OFF로 Hold 출력 시작 차단")
+                    yield
+
             def _run_node(n: FlowNode, loop_vars: dict[str, Any] | None = None, is_free: bool = False) -> None:
-                dep = n.config.get("depends_on")
-                if dep and dep not in self.engine.completed_analysis:
-                    raise RuntimeError(f"{n.id}: 선행 분석 미완료 ({dep})")
-                for edge in self.graph.outgoing(n.id):
-                    self.engine.completed_analysis.discard(edge.dst_node)
-                    self.engine.failed_analysis.discard(edge.dst_node)
                 with summary_lock:
                     attempts[n.id] = attempts.get(n.id, 0) + 1
                     attempt = attempts[n.id]
@@ -2197,6 +2172,7 @@ class WorkflowExecutor:
                         params=params,
                         emit=lambda rec, nid=n.id: _emit(nid, rec),
                         wait_for_stability=_wait_for_stability,
+                        hold_output_guard=lambda: _hold_activation(dev_key, dev_obj),
                         set_status=lambda txt, nid=n.id: self._set_status(nid, txt),
                         abort_event=evt,
                         log=self.log,
@@ -2212,11 +2188,21 @@ class WorkflowExecutor:
                             if is_free and n.id not in summary["free_live"]:
                                 summary["free_live"].append(n.id)
                         with self._dev_lock:
-                            self._output_state[dev_key] = True
-                            self._hold_nodes[n.id] = (dev_key, mode, params, dict(res))
-                            if is_free:
-                                self._free_live_nodes[n.id] = (dev_key, mode, params, dict(res))
-                        self._notify_output(dev_key, True)
+                            lock = self._output_locks[dev_key]
+                        with lock:
+                            with self._dev_lock:
+                                if evt.is_set() or not self._manual_control_ready:
+                                    raise RuntimeError("실행 중단 요청됨")
+                                entry = (dev_key, mode, params, dict(res))
+                                self._hold_nodes[n.id] = entry
+                                if is_free:
+                                    self._free_live_nodes[n.id] = entry
+                                initial = dev_key not in self._output_state
+                                on = self._output_state.setdefault(dev_key, True)
+                            if initial:
+                                self._notify_output(dev_key, True)
+                            elif not on:
+                                self._set_status(n.id, "출력 OFF (수동 토글)")
                     if isinstance(res.get("rows"), list) and res["rows"]:
                         r0 = res["rows"][0]
                         cols = list(r0.keys())
@@ -2248,9 +2234,28 @@ class WorkflowExecutor:
                     with summary_lock:
                         summary["nodes_run"] += 1
 
+            while_indices = []
+
+            def _expression_vars(loop_vars):
+                # While counters belong to expressions only, never device parameters.
+                local = dict(loop_vars or {})
+                if while_indices:
+                    local["iter_idx"] = while_indices[-1]
+                return local
+
             def _run_batch(batch: list[FlowNode], loop_vars: dict[str, Any] | None = None, is_free: bool = False) -> None:
                 if evt.is_set():
                     raise RuntimeError("실행 중단 요청됨")
+                self.engine.set_loop_vars(_expression_vars(loop_vars))
+                # Check the whole batch before any sibling can start an output.
+                for node in batch:
+                    dep = node.config.get("depends_on")
+                    if dep:
+                        try:
+                            self.engine.variables.require(dep)
+                        except VariableError as exc:
+                            _record_failure(node, exc, loop_vars)
+                            raise
                 summary["started_batches"].append([n.id for n in batch])
                 # Reserve before launching peers so a fast waiter cannot poll between starts.
                 pauses = {}
@@ -2306,6 +2311,10 @@ class WorkflowExecutor:
                     for node_id in list(pauses):
                         _release(node_id)
 
+                if not evt.is_set():
+                    self.engine.variables.commit_batch()
+                    self.engine.finish_step(("batch", batch[0].id), _expression_vars(loop_vars))
+
             def _poll_once_dict(items_dict: list[tuple[str, tuple[str, Any, dict[str, Any], dict[str, Any]]]]) -> None:
                 for nid, (drv_name, mode, params, meta) in items_dict:
                     if evt.is_set() or poll_stop.is_set():
@@ -2320,7 +2329,7 @@ class WorkflowExecutor:
                     listeners = stability.listeners(nid)
 
                     def emit_poll(record, _nid=nid, callbacks=listeners, enabled=is_on):
-                        _emit(_nid, record)
+                        _emit(_nid, record, live=True)
                         for notify in callbacks:
                             notify(record if enabled else {})
 
@@ -2346,7 +2355,10 @@ class WorkflowExecutor:
                 grp = block.group
                 assert grp is not None
                 try:
+                    self.engine.invalidate(plan.references.owned[grp.id])
                     _run_group(block, loop_vars)
+                    if not evt.is_set():
+                        self.engine.finish_step(("exit", grp.id), _expression_vars(loop_vars))
                 except Exception as exc:
                     if not failures:
                         key = "cancellation" if evt.is_set() else "failure"
@@ -2357,22 +2369,21 @@ class WorkflowExecutor:
                         # Node exceptions already carry the complete owner path.
                         if "node_id" not in detail:
                             detail["group_path"].insert(0, grp.id)
-                            if isinstance(exc, WhileLimitReached):
+                            if evt.is_set():
+                                detail["code"] = "CANCELLED"
+                            elif getattr(exc, "code", None):
                                 detail["code"] = exc.code
                     raise
 
             def _run_group(block: PlanBlock, loop_vars: dict[str, Any]) -> None:
                 grp = block.group
                 assert grp is not None
-                if not block.items:
+                if not block.items and not plan.references.after.get(("enter", grp.id)):
                     return
 
-                produced = {e.dst_node for _, batch in block.batches() for n in batch
-                            for e in self.graph.outgoing(n.id)}
-
                 def _run_body(cur_vars: dict[str, Any]) -> None:
-                    # A skipped child must not satisfy a prerequisite from an older iteration.
-                    self.engine.completed_analysis.difference_update(produced)
+                    self.engine.invalidate(plan.references.owned[grp.id])
+                    self.engine.finish_step(("enter", grp.id), _expression_vars(cur_vars))
                     for item in block.items:
                         if evt.is_set():
                             raise RuntimeError("실행 중단 요청됨")
@@ -2403,8 +2414,9 @@ class WorkflowExecutor:
                     for idx in range(1, max_it + 2):
                         if evt.is_set():
                             raise RuntimeError("실행 중단 요청됨")
-                        env = {**self.engine._latest_vars, **loop_vars, "iter_idx": float(idx)}
-                        continuing = not expr or bool(eval_math_expr(expr, env))
+                        env = {**loop_vars, "iter_idx": float(idx)}
+                        continuing = not expr or bool(self.engine.variables.evaluate(
+                            expr, env, plan.references.aliases.get(grp.id, {})))
                         if not continuing or idx > max_it:
                             outcome = "LIMIT_REACHED" if continuing else "CONDITION_MET"
                             summary.setdefault("while_results", []).append({
@@ -2415,7 +2427,11 @@ class WorkflowExecutor:
                             self.log(f"  [While 종료] {grp.title}: CONDITION_MET ({idx - 1}회)")
                             break
                         self.log(f"\n=== 그룹 [{grp.title}] While ({idx}/{max_it}) ===")
-                        _run_body(dict(loop_vars))
+                        while_indices.append(float(idx))
+                        try:
+                            _run_body(dict(loop_vars))
+                        finally:
+                            while_indices.pop()
                         if grp.settle_s > 0 and idx < max_it:
                             _wait_interruptible(grp.settle_s)
                 else:
@@ -2429,7 +2445,7 @@ class WorkflowExecutor:
                             _wait_interruptible(grp.settle_s)
 
             # 3) 기준 시계 시작 (elapsed_s = 0s 고정)
-            self.engine.start_run_clock()
+            self.engine.start_run_clock(plan.references)
 
             live_poll_dt = max(0.01, float(keep_alive_poll_s if keep_alive_poll_s is not None else 0.2))
             poll_free = threading.Event()
@@ -2455,6 +2471,7 @@ class WorkflowExecutor:
                 if block.group is not None:
                     _exec_group(block, {})
                     continue
+                self.engine.finish_step(("enter", None), {})
                 for _, batch in block.batches():
                     _run_batch(batch, is_free=True)
 
@@ -2519,6 +2536,13 @@ class WorkflowExecutor:
                 raise
             if evt.is_set() or isinstance(e, KeyboardInterrupt):
                 status = "aborted"
+                detail = summary.pop("failure", None)
+                if detail:
+                    summary.setdefault("cancellation", detail)["code"] = "CANCELLED"
+            elif isinstance(e, VariableError):
+                detail = summary.setdefault("failure", {"code": e.code, "message": str(e), "group_path": []})
+                if e.node_id:
+                    detail["node_id"] = e.node_id
             summary["error"] = f"{type(e).__name__}: {e}"
             raise
         finally:
@@ -2529,6 +2553,11 @@ class WorkflowExecutor:
             stability.wake.set()
             if poll_thread is not None:
                 poll_thread.join(timeout=2.0)
+            if status == "aborted":
+                summary.setdefault("cancellation", {}).setdefault("code", "CANCELLED")
+                self.engine.variables.stop("CANCELLED")
+            elif status == "failed":
+                self.engine.variables.stop(summary.get("failure", {}).get("code", "FAILED"))
             # 전체 워크플로우 종료/오류/중단 시 Hold 장비 포함 모든 장비 단일 소유 safe_off() 후 종료
             with self._dev_lock:
                 final_reason = "estop" if self._estop_active else status

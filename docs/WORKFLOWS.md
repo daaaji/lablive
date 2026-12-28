@@ -37,7 +37,7 @@
 2. 노드 속성에서 드라이버·주소·스텝·선행 분석을 지정하고 **장비 연결 설정 적용**을 누른다. 채널을 지원하는 모드는 설정 JSON에 `"channel": 1`처럼 정수로 지정한다. 예제에서는 두 역할 노드에 모두 Keithley 2400을 선택한다. 모의 모드는 주소를 비워 둘 수 있다.
 3. **실행**을 누르면 미리보기와 실행기가 같은 연결 검사를 수행한다. 역할은 드라이버 YAML의 `roles`, 기능은 해당 드라이버에 등록된 모드 ID로 대조한다. 역할 노드의 개별 출력은 모드의 `outputs`, `output_units`, `output_types`에 맞아야 한다. 단위를 선언한 출력은 자료형을 생략하면 수치로 해석한다. 실제 연결 뒤의 주소와 채널은 회차의 `params.bindings`에 기록한다.
 
-예제의 `depends_on`은 앞 스텝의 한 측정 노드가 직접 공급한 Math 분석을 요구한다. 분석이 실패하거나 이번 반복에서 입력이 없으면 다음 출력을 차단한다. 분석값에 따른 Sweep 범위 자동 변경은 아직 적용하지 않는다. 실제 장비 식별과 물리적 중복 점유는 연결 단계에서 확인한다.
+예제의 `depends_on`은 선행 Math 분석의 완료를 요구한다. 여러 노드를 참조하는 Math와 그 결과를 읽는 후속 Math도 지정할 수 있다. 분석이 실패하거나 이번 반복에서 입력이 없으면 다음 출력 배치를 시작하지 않는다. 분석값에 따른 Sweep 범위 자동 변경은 아직 적용하지 않는다. 실제 장비 식별과 물리적 중복 점유는 연결 단계에서 확인한다.
 
 - [x] 드라이버 없는 그래프 저장·재개방과 오프라인 검증. `test_offline_roundtrip_and_dependency_order`, `test_studio_unbound_design_and_binding`, `test_skipped_child_cannot_reuse_prior_iteration`
 - [x] 실행 전 역할·기능·채널·For 전체 설정 범위와 점유 충돌을 노드별로 표시한다. 모의 검증은 `test_unbound_role_mode_and_range_fail_before_open`, `test_channel_range_and_conflict`, `test_preflight_driver_cannot_be_replaced_by_bench_alias` 참조. 실제 장비 연결 검증은 대기 중이다.
@@ -75,12 +75,42 @@ Studio에서 선행 Hold 장비 뒤의 별도 스텝에 제어 모드 **Wait Unt
 
 While 식은 **계속 반복할 조건**이다. 마지막 허용 반복 후에도 다음 `iter_idx`로 식만 다시 평가한다. 거짓이면 `CONDITION_MET`, 참이면 `LIMIT_REACHED`다. 빈 식은 항상 참이므로 고정 횟수 실행에는 Repeat를 사용한다. 예를 들어 `iter_idx == 1 or value > 2`는 첫 반복을 실행하고 이후 Wait Until의 값이 2를 넘으면 반복한다. SQLite의 `summary.while_results`에 그룹 ID·실행 횟수·결과를 기록한다. 한도 소진 시 `summary.failure`에 코드와 그룹 경로가 남는다.
 
+## 적응형 측정 개발 순서
+
+1. [x] **공통 변수 참조 및 스코프 관리** — While과 Math에 적용했다. 모의 검증은 `tests/test_variables.py` 참조.
+2. [ ] **동적 장비 파라미터 바인딩** — 실행 직전에 확정된 값을 읽고 포트 단위·허용 범위·안전 한도를 검사한다. 검사를 통과한 실제 설정을 기록한다.
+3. [ ] **If/Else 및 판정 기반 분기** — 실행 성공과 측정 판정을 분리하고 데이터 부족·판정 실패 시 출력 경로를 차단한다.
+4. [ ] **분광 응답도 프리셋으로 통합 검증** — 암전류 기준, 파장 이동, Power Meter와 SMU 측정, 응답도·EQE 계산과 분기를 하나의 Studio 워크플로우로 검증한다. 기존 분광 레시피와 결과를 대조한다.
+5. [ ] **HTTP 외부 분석 연동** — 같은 변수 조회와 오류 처리를 재사용한다. 아래의 외부 분석 노드 검증 기준을 적용한다.
+
+### 변수 참조와 반복 범위
+
+While 조건과 Math 수식에서 `node_id.field`로 선언된 수치 출력을 읽는다. 예를 들어 `A__smu.meas_I_A`와 `B__smu.meas_I_A`는 서로 다른 값이다. ID와 필드는 수식 식별자여야 한다. 제한된 AST에서 한 단계 참조만 허용하고 Python 객체의 속성·메서드·첨자 접근은 차단한다. 기존 While의 단독 필드명은 해당 그룹 안에서 생산자가 하나일 때, 없으면 앞 단계에서 생산자가 하나일 때만 해석한다.
+
+- 실행마다 `RunVariables`를 새로 만든다. `resolve(node_id, field)`로 값을 읽고 `evaluate`와 `calculate`로 조건식과 Math 블록을 평가한다. 미리보기와 SQLite의 `params.execution_plan.math`에서 수식·입력 노드·계산 시점을 확인한다.
+- 그룹 진입 시와 매 반복 본문 시작 시 해당 그룹과 하위 그룹의 결과 및 이동평균을 비운다. 상위 그룹의 기준값은 남긴다. 건너뛴 자식의 이전 값은 사용할 수 없다. While은 방금 끝난 본문의 값으로 다음 반복 여부를 먼저 판단한다. 본문 결과를 쓰는 조건은 `iter_idx == 1 or calc.y < 1`처럼 첫 검사에서 아직 없는 값을 읽지 않도록 작성한다.
+- 단일 생산자와 와이어로 연결한 기존 Math는 표본마다 계산한다. 실시간 Hold 폴링은 화면과 스트림을 갱신하며 선행 스텝의 확정값을 바꾸지 않는다. 배치가 끝나면 **마지막 표본**의 값과 오류 상태를 함께 확정한다. 중간 오류는 화면에 알리되 마지막 계산이 정상이면 후속 단계에 정상값을 전달한다. 마지막 계산이 실패하거나 입력이 누락되면 앞선 정상값을 폐기한다.
+- Wait Until의 `value`, `stable_s`, `waited_s`는 그래프에 출력 목록이 없어도 참조할 수 있다. While에서 `iter_idx == 1 or wait.value > 2`, Math에서 `y = wait.waited_s - wait.stable_s`처럼 사용한다.
+- `node_id.field` 참조, 여러 생산자의 와이어, 스텝 Math의 후속 계산 또는 `evaluation="step"`은 스텝 완료 후 계산한다. 병렬 배치가 모두 끝난 뒤 각 생산자의 마지막 행으로 의존 순서대로 한 번씩 계산한다. 기본 순번 1은 입력 완료 시점을 따른다. 그룹을 지정하면 그 그룹의 반복에 맞추며 순번 2 이상을 지정하면 해당 순번 전에 입력이 완료돼야 한다.
+- 미수집은 `MISSING`, 계산 실패는 `ANALYSIS_FAILED`, 비정상 수치는 `NAN`과 `INFINITE`, 중단은 `CANCELLED`, 시간 초과는 `TIMEOUT`으로 구분한다. 실행 실패는 `summary.failure`, 취소는 `summary.cancellation`에서 확인한다. 출력 노드의 `depends_on`에 필수 Math ID를 지정한다.
+
+### 모의 검증
+
+- [x] 스트리밍 중간 오류와 최종 표본의 정상·오류·누락을 구별한다. `test_stream_error_replaced_before_step_gate_and_while`, `test_stream_commit_replaces_values_errors_and_missing_descendants`
+- [x] While과 Math에서 Wait Until의 암묵 출력을 읽는다. `test_wait_implicit_fields_in_qualified_math_and_while`
+- [x] 취소와 변수 오류가 겹치면 취소 경로만 남긴다. 폴링 중 이동평균 초기화와 결과 저장을 직렬화하고 화면 콜백은 잠금을 푼 뒤 호출한다. `test_cancel_during_while_variable_error_has_no_failure`, `test_live_fanout_serializes_invalidation_and_unlocks_callbacks`
+
+- [x] 암전류 1 mA를 루프 전에 한 번 읽고 파장마다 Monochromator → Power Meter → SMU → Math 순으로 모의 표본을 공급한다. `R = (smu.meas_I_A - dark.meas_I_A) / pm.power_W`, `pct = 100 * resp.R * 1239.841984 / mono.wavelength_nm`을 사용했다. 광전류 측정값 3 mA에서 500 nm·20 mW는 0.1 A/W와 약 24.80%, 600 nm·10 mW는 0.2 A/W와 약 41.33%다. `test_dark_baseline_and_wavelength_joins`는 계산 검증용이며 장비 설정 변경과 프리셋 통합은 후속 단계다.
+- [x] 동일 필드명을 쓰는 인스턴스 두 개를 배치하고 하나만 버전 교체한 뒤 저장·재개방한다. 각 While과 Math가 자기 인스턴스의 결과를 읽는다. `test_instances_while_copy_replace_roundtrip`
+- [x] 중첩 반복·새 실행·자식 생략 시 이전 값 재사용을 차단한다. `test_nested_missing_sample_blocks_next_and_new_run`, `test_while_feedback_never_falls_back_after_skipped_child`
+- [x] 병렬 합산과 실시간 스트림을 구분하고 누락·계산 오류·비정상 값·취소·시간 초과 시 후속 출력을 차단한다. `test_parallel_join_stream_and_final_record`, `test_stream_last_row_missing_blocks_entire_next_batch`, `test_invalid_values_block_output`, `test_cancel_and_timeout_discard_pending_results`
+- [x] 순환·역순·필드 누락과 허용되지 않은 AST를 장비 연결 전에 차단한다. `test_preflight_reference_errors_before_open`, `test_while_qualified_reference_and_restricted_ast`
+
 ## 적응형 측정과 재현성
 
 - [ ] 실행 상태와 측정 판정을 분리한다. 접촉 검사에서 실행 성공과 판정 실패가 동시에 가능해야 한다. 데이터 부족은 판정 보류로 구분한다. 분석이 정상 종료해도 V*를 찾지 못하면 판정 실패를 기록하고 후속 Sweep을 건너뛴다.
 - [ ] V*와 폭 ΔV로 계산한 양 끝점, 간격, 포인트 수를 명령 전 검증한다. 단위 불일치·NaN·무한대·역전 범위·장비 또는 시료 한도 초과 시 해당 후속 Sweep의 출력 명령이 0건인지 모의 장비로 확인한다.
 - [ ] 워크플로우 전체와 그룹·드라이버 버전, 장비 매핑, 원본 데이터 참조, 분석값, 실제 적용한 파라미터를 실행별로 저장한다. 라이브러리 변경 후에도 과거 실행 조건을 조회할 수 있어야 한다.
-- [ ] 두 인스턴스가 같은 이름의 값을 내보내도 조건식은 지정한 인스턴스의 이번 반복 결과만 읽는다. 값이 누락되면 직전 반복의 값으로 다음 출력을 결정하지 않는다.
 - [ ] 스텝 원본을 저장한 뒤 후처리 그룹을 실행한다. 분석 중에도 필요한 Hold 감시와 중단 요청이 동작하고 분석 실패 후 원본을 다시 읽을 수 있어야 한다.
 - [ ] 읽기 전용 타임라인에서 노드별 대기·실행·종료 시각, 버스 점유, 판정, 중단 원인을 확인한다.
 - [ ] 기존 동작을 테스트로 고정한 뒤 `lablive/core/flow.py`의 그래프 정의·검증·실행·기록 책임을 단계별로 분리한다.

@@ -182,6 +182,18 @@ class TestStability(unittest.TestCase):
         self.assertEqual(summary["started_batches"], [["bias"], ["wait"]])
         self.assertEqual(summary["shutdown"]["keithley2400"], "verified_off")
 
+    def test_wait_implicit_fields_in_qualified_math_and_while(self):
+        self.assertFalse(self.graph.nodes["wait"].outputs)
+        group = self.graph.groups["inner"]
+        group.loop_mode, group.while_expr, group.max_iters = "while", "iter_idx == 1 or wait.value > 2", 1
+        self.graph.add_node(FlowNode("calc", "math", "Timing", group_id="inner", outputs=["y"],
+                                    config={"expr": "y = wait.waited_s - wait.stable_s"}))
+        ex = self.executor()
+        self.assertEqual(ex.execute(sim=True)[2], "completed")
+        self.assertGreaterEqual(ex.engine.variables.resolve("calc", "y"), 0)
+        group.while_expr = "iter_idx == 1 or wait.invalid > 2"
+        self.assertIn("wait.invalid", str(self.graph.describe_plan()["errors"]))
+
     def test_condition_met_on_last_iteration(self):
         self.while_graph("iter_idx <= 2")
         _, summary, status = self.executor().execute(sim=True)

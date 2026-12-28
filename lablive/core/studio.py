@@ -1772,7 +1772,7 @@ class StudioWindow(QMainWindow):
             fl.addRow(b_clr)
 
         elif node.kind == "sink":
-            cnt = len(self.engine.sink_buffers.get(node.id) or [])
+            cnt = self.engine.sink_count(node.id)
             fl.addRow("버퍼 행 수:", QLabel(f"{cnt}행"))
             b_csv = QPushButton("CSV 저장 (Origin)")
             b_csv.clicked.connect(lambda: self.export_origin_dialog(node.id, "csv"))
@@ -2135,7 +2135,7 @@ class StudioWindow(QMainWindow):
                 QMessageBox.information(self, "Sink 없음", "Origin 내보내기 버퍼(Sink) 노드가 없습니다.")
                 return
             sink_id = sinks[0]
-        if not self.engine.sink_buffers.get(sink_id):
+        if not self.engine.sink_count(sink_id):
             QMessageBox.information(self, "데이터 없음", "먼저 실행해서 Sink 버퍼에 데이터를 모으세요.")
             return
         if fmt == "xlsx":
