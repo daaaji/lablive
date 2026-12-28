@@ -16,10 +16,20 @@
 
 ## 그룹 라이브러리와 인스턴스
 
-- [ ] 선택한 노드를 그룹으로 저장한다. 공개 포트마다 의미·방향·자료형·단위·필수 여부를 선언하고 내부 노드와 포트의 연결을 보존한다.
-- [ ] 같은 그룹 v1을 A와 B로 두 번 배치한다. A의 파라미터와 장비 역할 매핑을 바꾼 뒤 저장·재개방해도 B와 원본 v1은 그대로여야 한다.
-- [ ] A 내부를 편집해 v2로 저장하고 A만 교체한다. B는 v1에 남기고, 포트가 바뀌면 끊길 연결을 교체 전에 보여준다.
-- [ ] 중첩 그룹의 순환 참조를 거부한다. 내부 노드 실패·취소가 상위 그룹으로 전파되고 로그에서 인스턴스 경로와 실패 노드를 찾을 수 있는지 확인한다.
+1. Studio의 **모드 / 노드** 탭에서 노드를 선택하고 **선택 노드로 그룹 만들기**를 누른다. 그룹 속성의 **라이브러리에 새 버전 저장**에서 이름과 장비 역할을 지정한다. 펼쳐진 내부 노드의 포트가 모두 공개되며 방향과 키는 노드에서 가져온다. 의미·자료형·단위·입력 필수 여부는 저장 창에서 편집한다.
+2. **라이브러리 그룹 배치**에서 버전을 고른다. 하위 그룹과 내부 연결을 복사하고 외부 와이어는 복사하지 않는다. 외부 필수 입력은 배치 후 연결해야 실행할 수 있다. 그룹 속성에서 역할별 장비 주소를 확인하고 **그룹 설정 적용**을 누른다. 빈 주소는 자동 선택이다. 기존 드라이버의 주소 매핑만 지원하며 제조사 간 기능 기반 재연결은 다음 단계다.
+3. 같은 이름으로 저장하면 `<home>/groups/<이름>.vN.json`에 다음 버전을 만들고 편집한 그룹만 새 버전으로 표시한다. 파일에는 장비 주소와 파라미터가 포함된다. 배치된 인스턴스는 워크플로우 JSON에 포함되어 라이브러리 파일 없이도 열린다.
+4. **버전 교체**는 선택한 그룹의 내부 구성과 파라미터를 저장본으로 교체한다. 위치·제목·상위 그룹·순서·Mute와 같은 역할·드라이버의 기존 주소는 유지한다. 내부 노드 ID·방향·포트 키·자료형·단위가 일치하는 외부 연결만 복구한다. 끊어질 연결을 확인하고 취소할 수 있다.
+
+- [x] 공개 포트와 내부 와이어 보존, 외부 필수 입력 검사. `test_independent_instances_roundtrip`, `test_required_boundary_and_cycle`
+- [x] 캔버스와 공개 포트에 같은 방향 규칙을 적용한다. 허용된 암묵 포트 `in`·`record`의 연결은 기존 형식의 그룹을 교체할 때도 유지한다. `test_implicit_ports_survive_same_version_and_legacy_files`
+- [x] 역할을 생략하면 가장 가까운 인스턴스의 로컬 노드 ID를 사용한다. 부모 그룹을 저장한 뒤에도 하위 인스턴스 교체 시 주소를 유지한다. `test_parent_dialog_respects_nested_role_and_socket_directions`
+- [x] 그룹 이름은 대소문자를 구분하지 않고 최초 표기를 유지한다. 중복 역할은 저장할 수 없지만 저장본으로 되돌릴 수 있다. 이때 Studio는 중복 역할의 주소를 저장본에서 가져온다고 확인 창에 표시한다. `test_duplicate_role_recovery_and_case_insensitive_versions`
+- [x] 그룹 박스만 삭제해도 남은 노드·하위 그룹이 쓰는 인스턴스 ID를 신규 배치에 재사용하지 않는다. `test_studio_save_place_and_cancel_replace`
+- [x] A의 파라미터와 장비 주소를 바꿔도 B와 원본 v1은 유지된다. 중첩 인스턴스마다 같은 역할 이름을 쓸 수 있다. `test_independent_instances_roundtrip`, `test_nested_instances_scope_identical_roles`
+- [x] A만 v2로 교체하고 B는 v1에 유지한다. 교체 전 연결 손실을 확인하고 취소하면 원본을 유지한다. `test_replace_preview_keeps_compatible_wires_and_local_binding`, `test_studio_save_place_and_cancel_replace`
+- [x] 중첩 순환 참조를 거부하고 내부 노드 실패·취소 시 상위 실행을 중단한다. 로그와 회차 요약의 `failure` 또는 `cancellation`에서 그룹 경로와 노드를 확인한다. `test_required_boundary_and_cycle`, `test_group_instance_failure_and_cancellation_paths`
+- [x] 배치 사이 또는 반복 간 대기 중 중단하면 `cancellation.group_path`와 중단 로그에 그룹 경로를 남긴다. 실행 중인 노드가 없으므로 `node_id`는 생략한다. `test_group_cancellation_between_batches_and_during_settle`
 
 ## 오프라인 구성과 실행 전 검사
 

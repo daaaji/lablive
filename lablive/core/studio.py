@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from copy import deepcopy
 import queue
 import threading
 from datetime import datetime
@@ -67,10 +68,12 @@ from .flow import (
     FlowGroup,
     FlowNode,
     OUTPUT_CAPABLE_DRIVERS,
+    PortSpec,
     PresetLibrary,
     WorkflowExecutor,
     node_device_key,
 )
+from .group_library import GroupLibrary, public_ports, role_fields
 from .modes import DRIVER_LABELS, ModeRegistry, save_custom_yaml_mode
 from .recipe import RecipeRegistry
 from .safety import HardLimitError, LimitsStore, WarningAckRequiredError
@@ -161,6 +164,8 @@ class GroupItem(QGraphicsRectItem):
 
         mute_txt = " [MUTE]" if group.muted else ""
         label = f"#{group.order}  {group.title}  |  ×{group.repeat}  |  {group.settle_s:g}s{mute_txt}"
+        if group.library_name:
+            label += f"  |  {group.library_name} v{group.library_version} · {group.id}"
         self._title_item = QGraphicsSimpleTextItem(label, self)
         self._title_item.setBrush(QBrush(QColor("#555555" if group.muted else "#111111")))
         tf = QFont("Malgun Gothic", 9)
@@ -195,7 +200,8 @@ class NodeItem(QGraphicsRectItem):
 
         has_inline = bool(mode_line or param_line or node.kind in ("instrument", "control", "source"))
         inline_h = 54.0 if has_inline else 0.0
-        rows = max(len(node.inputs), len(node.outputs), 1)
+        inputs, outputs = node.input_keys(), node.output_keys()
+        rows = max(len(inputs), len(outputs), 1)
         height = _HEADER_HEIGHT + inline_h + 12.0 + rows * _PORT_STEP
         super().__init__(0, 0, _NODE_WIDTH, height)
 
@@ -251,9 +257,9 @@ class NodeItem(QGraphicsRectItem):
             self._sep_line.setPen(QPen(Qt.PenStyle.NoPen))
 
         port_y0 = _HEADER_HEIGHT + inline_h + 16.0
-        for i, pname in enumerate(node.inputs):
+        for i, pname in enumerate(inputs):
             self.in_ports[pname] = PortItem(self, pname, is_output=False, y_pos=port_y0 + i * _PORT_STEP)
-        for i, pname in enumerate(node.outputs):
+        for i, pname in enumerate(outputs):
             self.out_ports[pname] = PortItem(self, pname, is_output=True, y_pos=port_y0 + i * _PORT_STEP)
 
     def set_status_text(self, text: str) -> None:
@@ -554,6 +560,61 @@ class CustomModeDialog(QDialog):
                 self.base_cb.addItem(f"{m.label} ({m.name})", m.name)
 
 
+class GroupSaveDialog(QDialog):
+    def __init__(self, parent, graph: FlowGraph, root: str):
+        super().__init__(parent)
+        self.setWindowTitle("그룹 라이브러리 · 새 버전 저장")
+        self.resize(820, 470)
+        layout = QVBoxLayout(self)
+        group = graph.groups[root]
+        self.name = QLineEdit(group.library_name or group.title)
+        layout.addWidget(QLabel("라이브러리 이름 · 같은 이름은 새 버전으로 저장됩니다."))
+        layout.addWidget(self.name)
+        layout.addWidget(QLabel("공개 포트 · 내부 노드와 포트별로 의미, 자료형, 단위, 필수 여부를 지정하세요."))
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        panel = QWidget()
+        form = QFormLayout(panel)
+        self.roles = {}
+        for nid, scope, role in role_fields(graph, root):
+            self.roles[nid] = QLineEdit(role)
+            form.addRow(f"장비 역할 · {nid} ({scope or '직속'})", self.roles[nid])
+        self.rows = []
+        for port in public_ports(graph, root):
+            row = QHBoxLayout()
+            desc = QLineEdit(port.spec.description)
+            dtype = QComboBox()
+            dtype.addItems(["any", "number", "record", "bool", "string"])
+            dtype.setCurrentText(port.spec.dtype)
+            dtype.setEnabled(not (port.direction == "output" and port.key == "record"))
+            unit = QLineEdit(port.spec.unit)
+            unit.setPlaceholderText("단위")
+            unit.setMaximumWidth(80)
+            required = QCheckBox("필수")
+            required.setChecked(port.spec.required)
+            required.setEnabled(port.direction == "input")
+            for widget in (desc, dtype, unit, required):
+                row.addWidget(widget)
+            direction = "입력" if port.direction == "input" else "출력"
+            form.addRow(f"{direction}  {port.node}.{port.key}", row)
+            self.rows.append((port, desc, dtype, unit, required))
+        area.setWidget(panel)
+        layout.addWidget(area)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def apply_to(self, graph: FlowGraph) -> None:
+        for nid, role in self.roles.items():
+            graph.nodes[nid].config["group_role"] = role.text().strip()
+        for port, desc, dtype, unit, required in self.rows:
+            n = graph.nodes[port.node]
+            specs = n.input_specs if port.direction == "input" else n.output_specs
+            specs[port.key] = PortSpec(dtype.currentText(), unit.text().strip(), required.isChecked(),
+                                       desc.text().strip() or port.spec.description)
+
+
 class PlanPreviewDialog(QDialog):
     """실행 전 계획 미리보기: 계층 순서·동일 장비/공유 GPIB 경고 확인 + 순서 즉시 조정."""
 
@@ -810,6 +871,9 @@ class StudioWindow(QMainWindow):
         b_grp = QPushButton("+ 선택 노드로 그룹 만들기")
         b_grp.clicked.connect(self.create_group_from_selection)
         m_lay.addWidget(b_grp)
+        b_load_group = QPushButton("+ 라이브러리 그룹 배치")
+        b_load_group.clicked.connect(lambda: self._choose_group_version())
+        m_lay.addWidget(b_load_group)
         self.lib_tabs.addTab(mode_tab, "모드 / 노드")
 
         d_lay.addWidget(self.lib_tabs, stretch=3)
@@ -1164,8 +1228,12 @@ class StudioWindow(QMainWindow):
             return
         self._moving_group = True
         try:
+            children = self.graph.group_descendants(group_id)
+            for child in children:
+                if child in self._group_items:
+                    self._group_items[child].moveBy(dx, dy)
             for ni in self._node_items.values():
-                if ni.node.group_id == group_id:
+                if ni.node.group_id == group_id or ni.node.group_id in children:
                     ni.moveBy(dx, dy)
         finally:
             self._moving_group = False
@@ -1263,6 +1331,14 @@ class StudioWindow(QMainWindow):
         fl.addRow("For 값목록:", fvals_ed)
         fl.addRow("반복 간 대기(s):", settle_sp)
         fl.addRow(mute_chk)
+        bindings = {}
+        if grp.library_name:
+            for nid, scope, role in role_fields(self.graph, group_id):
+                node = self.graph.nodes[nid]
+                address = QLineEdit(str(node.config.get("address") or ""))
+                address.setPlaceholderText("자동")
+                fl.addRow(f"{scope}{role} · {node.config.get('driver')} 주소", address)
+                bindings[nid] = address
 
         def _apply() -> None:
             grp.title = title_ed.text().strip() or grp.title
@@ -1276,11 +1352,24 @@ class StudioWindow(QMainWindow):
             grp.for_values = fvals_ed.text().strip()
             grp.settle_s = float(settle_sp.value())
             grp.muted = mute_chk.isChecked()
+            for nid, address in bindings.items():
+                node = self.graph.nodes[nid]
+                if address.text().strip():
+                    node.config["address"] = address.text().strip()
+                else:
+                    node.config.pop("address", None)
             self.rebuild_scene()
 
         b = QPushButton("그룹 설정 적용")
         b.clicked.connect(_apply)
         fl.addRow(b)
+        save = QPushButton("라이브러리에 새 버전 저장")
+        save.clicked.connect(lambda: self._save_group_version(group_id))
+        fl.addRow(save)
+        if grp.library_name:
+            switch = QPushButton(f"{grp.library_name} v{grp.library_version} · 버전 교체")
+            switch.clicked.connect(lambda: self._choose_group_version(group_id))
+            fl.addRow(switch)
         self.insp_layout.addWidget(form)
         self.insp_layout.addStretch(1)
 
@@ -1420,6 +1509,7 @@ class StudioWindow(QMainWindow):
                     node.config["mode"] = new_mname
                     node.config["params"] = {p.name: p.default for p in new_mode.params}
                     node.outputs = ["record"] + list(new_mode.outputs)
+                    node.output_specs = {k: v for k, v in node.output_specs.items() if k in node.outputs}
                 else:
                     out_p: dict[str, Any] = {}
                     for pname, (w, p) in param_widgets.items():
@@ -1484,6 +1574,7 @@ class StudioWindow(QMainWindow):
                 if len(outs) == 1:
                     outs.append(str(node.config.get("out_name") or "y"))
                 node.outputs = outs
+                node.output_specs = {k: v for k, v in node.output_specs.items() if k in outs}
                 self.rebuild_scene()
 
             b_apply = QPushButton("수식 적용")
@@ -1559,6 +1650,70 @@ class StudioWindow(QMainWindow):
         self.graph.add_node(node)
         self.rebuild_scene()
 
+    def _save_group_version(self, root: str) -> None:
+        if self._running or root not in self.graph.groups:
+            return
+        dialog = GroupSaveDialog(self, self.graph, root)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        draft = deepcopy(self.graph)
+        dialog.apply_to(draft)
+        try:
+            version = GroupLibrary(config.groups_dir()).save(draft, root, dialog.name.text())
+        except (OSError, ValueError, KeyError) as exc:
+            QMessageBox.warning(self, "그룹 저장 오류", str(exc))
+            return
+        self._show_group(draft, root)
+        self._log_queue.put(f"그룹 저장 완료 · {draft.groups[root].library_name} v{version}")
+
+    def _show_group(self, graph: FlowGraph, root: str) -> None:
+        self.graph = self.engine.graph = graph
+        self.rebuild_scene()
+        item = self._group_items[root]
+        item.setSelected(True)
+        self.canvas.centerOn(item)
+
+    def _choose_group_version(self, root: str | None = None) -> None:
+        if self._running:
+            return
+        try:
+            library = GroupLibrary(config.groups_dir())
+            options = library.versions(self.graph.groups[root].library_name if root else None)
+            if not options:
+                QMessageBox.information(self, "그룹 라이브러리", "그룹 속성에서 먼저 새 버전을 저장하세요.")
+                return
+            labels = [f"{name} v{v}" for name, v in options]
+            choice, ok = QInputDialog.getItem(self, "그룹 라이브러리", "저장된 버전", labels, 0, False)
+            if not ok:
+                return
+            name, version = options[labels.index(choice)]
+            if root:
+                warnings = []
+                draft, broken = library.preview_replace(self.graph, root, version, warnings=warnings)
+                message = f"{root} 내부를 {choice} 버전으로 교체합니다. 저장하지 않은 내부 변경은 사라집니다."
+                if warnings:
+                    message += "\n\n" + "\n".join(warnings)
+                if broken:
+                    message += "\n\n끊어질 연결\n" + "\n".join(
+                        f"{e.src_node}.{e.src_port} → {e.dst_node}.{e.dst_port}" for e in broken
+                    )
+                if QMessageBox.question(self, "그룹 버전 교체", message,
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+            else:
+                draft = deepcopy(self.graph)
+                idx = 1
+                used = set(draft.groups) | set(draft.nodes)
+                while f"inst_{idx}" in used or any(k.startswith(f"inst_{idx}__") for k in used):
+                    idx += 1
+                root = f"inst_{idx}"
+                y = max([0] + [g.y + g.h for g in draft.groups.values()] +
+                        [n.y + 220 for n in draft.nodes.values()])
+                library.place(draft, name, version, root, x=40, y=y + 40)
+            self._show_group(draft, root)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            QMessageBox.warning(self, "그룹 라이브러리 오류", str(exc))
+
     def create_group_from_selection(self) -> None:
         selected = [i for i in self.canvas.scene_obj.selectedItems() if isinstance(i, NodeItem)]
         if not selected:
@@ -1588,6 +1743,7 @@ class StudioWindow(QMainWindow):
         for ni in selected:
             ni.node.group_id = gid
         self.rebuild_scene()
+        self._group_items[gid].setSelected(True)
 
     def connect_ports(self, src_id: str, src_port: str, dst_id: str, dst_port: str) -> None:
         edge = self.graph.add_edge(src_id, src_port, dst_id, dst_port)

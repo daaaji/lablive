@@ -124,6 +124,10 @@ def presets_dir():
     return _sub("presets")
 
 
+def groups_dir():
+    return _sub("groups")
+
+
 def bench_file():
     return os.path.join(home(), "bench.yaml")
 

@@ -187,6 +187,12 @@ class FlowNode:
             key == "record" or key in self.outputs
         )
 
+    def input_keys(self) -> list[str]:
+        return [k for k in dict.fromkeys(self.inputs or ["in"]) if self.has_input(k)]
+
+    def output_keys(self) -> list[str]:
+        return [k for k in dict.fromkeys([*self.outputs, "record"]) if self.has_output(k)]
+
     def port_contract(self) -> dict[str, Any]:
         return {
             "inputs": list(self.inputs),
@@ -244,6 +250,8 @@ class FlowGroup:
     max_iters: int = 50
     for_var: str = ""
     for_values: str = ""
+    library_name: str = ""
+    library_version: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -263,6 +271,8 @@ class FlowGroup:
             "max_iters": int(self.max_iters),
             "for_var": str(self.for_var or ""),
             "for_values": str(self.for_values or ""),
+            "library_name": self.library_name,
+            "library_version": self.library_version,
         }
 
     @classmethod
@@ -284,6 +294,8 @@ class FlowGroup:
             max_iters=max(1, int(d.get("max_iters", 50))),
             for_var=str(d.get("for_var") or ""),
             for_values=str(d.get("for_values") or ""),
+            library_name=str(d.get("library_name") or ""),
+            library_version=int(d.get("library_version") or 0),
         )
 
 
@@ -341,6 +353,7 @@ class PlanBlock:
         g = self.group
         return {
             "group": g.id if g else None,
+            **({"library": g.library_name, "version": g.library_version} if g and g.library_name else {}),
             "loop": None if not g else {
                 "mode": g.loop_mode, "repeat": int(g.repeat), "settle_s": float(g.settle_s),
                 "while_expr": g.while_expr, "max_iters": int(g.max_iters),
@@ -444,6 +457,8 @@ class FlowGraph:
                     {
                         "id": g.id,
                         "parent_group_id": g.parent_group_id,
+                        "library_name": g.library_name,
+                        "library_version": g.library_version,
                         "order": int(g.order),
                         "loop_mode": g.loop_mode,
                         "repeat": int(g.repeat),
@@ -465,7 +480,7 @@ class FlowGraph:
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
-    def port_errors(self) -> list[str]:
+    def port_errors(self, *, allow_open_inputs: bool = False) -> list[str]:
         """Validate stream wiring without resolving devices or importing drivers."""
         errors = []
         dependencies = TopologicalSorter()
@@ -495,7 +510,7 @@ class FlowGraph:
             for key, spec in n.input_specs.items():
                 if not n.has_input(key):
                     errors.append(f"{n.id}.{key}: 입력 포트 없음")
-                elif spec.required and (n.id, key) not in connected:
+                elif spec.required and not allow_open_inputs and (n.id, key) not in connected:
                     errors.append(f"{n.id}.{key}: 필수 입력 미연결")
             for key, spec in n.output_specs.items():
                 if not n.has_output(key):
@@ -1998,19 +2013,23 @@ class WorkflowExecutor:
 
         def _record_failure(node: FlowNode, exc: BaseException, loop_vars=None) -> None:
             with summary_lock:
-                if failures or evt.is_set():
+                if failures or "cancellation" in summary:
                     return
                 path = []
                 group = self.graph.groups.get(node.group_id)
                 while group and group.id not in path:
                     path.append(group.id)
                     group = self.graph.groups.get(group.parent_group_id)
-                failures.append((node.id, exc))
-                summary["failure"] = {
+                detail = {
                     "group_path": path[::-1], "node_id": node.id, "step": node.step_order,
                     "attempt": attempts.get(node.id, 1),
                     "loop_vars": dict(loop_vars or {}), "type": type(exc).__name__, "message": str(exc),
                 }
+                if evt.is_set():
+                    summary["cancellation"] = detail
+                    return
+                failures.append((node.id, exc))
+                summary["failure"] = detail
                 evt.set()
             # The other nodes in this batch may still have outstanding commands.
             with self._dev_lock:
@@ -2189,6 +2208,8 @@ class WorkflowExecutor:
                             t.join()
                     if failures or errors:
                         nid, exc = (failures or errors)[0]
+                        if not failures and evt.is_set():
+                            raise RuntimeError(f"노드 '{nid}' 실행 중단: {exc}") from exc
                         raise RuntimeError(f"노드 '{nid}' 실패: {exc}") from exc
                 finally:
                     if pause_set:
@@ -2230,12 +2251,15 @@ class WorkflowExecutor:
                 try:
                     _run_group(block, loop_vars)
                 except Exception as exc:
-                    if not failures and not evt.is_set():
-                        failure = summary.setdefault("failure", {
+                    if not failures:
+                        key = "cancellation" if evt.is_set() else "failure"
+                        detail = summary.setdefault(key, {
                             "group_path": [], "type": type(exc).__name__, "message": str(exc),
                             "loop_vars": dict(loop_vars),
                         })
-                        failure["group_path"].insert(0, grp.id)
+                        # Node exceptions already carry the complete owner path.
+                        if "node_id" not in detail:
+                            detail["group_path"].insert(0, grp.id)
                     raise
 
             def _run_group(block: PlanBlock, loop_vars: dict[str, Any]) -> None:
@@ -2401,6 +2425,12 @@ class WorkflowExecutor:
                 st = status_by_alias.get(alias, "unverified") if alias else "unverified"
                 with guard_cleanup(run_id, f"{nid} 노드 상태 표시", self.log):
                     self._set_status(nid, "OFF (safe_off)" if st in ("verified_off", "passive") else "OFF 미확인")
+            for key, label in (("failure", "실패"), ("cancellation", "중단")):
+                if key in summary:
+                    with guard_cleanup(run_id, "실행 경로 표시", self.log):
+                        detail = summary[key]
+                        path = [*detail["group_path"], detail.get("node_id", "")]
+                        self.log(f"[{label}] {' / '.join(filter(None, path))} · {detail['message']}")
             with guard_cleanup(run_id, "종료 DB 기록", self.log):
                 if resolving and shutdown_results:
                     summary["phase"] = "resolve_devices"

@@ -1,6 +1,6 @@
 # Antigravity 개발 인계
 
-2026-12-28 · 기준 커밋 `eaee4a0` + 작업 트리 · **P1 포트 검사 및 실행 계획 통합 완료. 모의 회귀 111/111 통과. 다음은 그룹 라이브러리와 인스턴스다. ntfy는 보류한다.**
+2026-12-28 · 기준 커밋 `e2df35c` + 작업 트리 · **P1 그룹 라이브러리와 독립 인스턴스 구현. 모의 회귀 121/121 통과. 다음은 기능 기반 장비 연결과 오프라인 검사다. ntfy는 보류한다.**
 
 집에서는 모의 장비로 P0부터 P2까지 개발한다. 실장비 검색·연결·출력 명령은 실행하지 않는다. 첫 연구실 방문에서 P0부터 검증하고 결과를 집에서 재현할 테스트에 반영한다. 방문 전에도 독립적인 P1·P2 작업은 진행할 수 있다.
 
@@ -15,7 +15,7 @@
 | `c614af1` | Newport 1936-R 전원 투입 직후 `ECHO 1` 응답 시 `Driver.idn()`에서 `echo_off()` 후 재조회하도록 자동 복구 | `test_newport1936_idn_recovers_from_echo_on` |
 | `19b06db` | NEO Chromex 250is 드라이버(`QM` 프레이밍, 영구/보정 명령 차단, 0 nm 미이동 `passive` 안전 종료), FT2232H 전용 탐색, `SIM-MONO`, Studio 모드 3종, `spectral_responsivity` 레시피·프리셋 | `tests/test_chromex.py` |
 
-전체 모의 회귀 검증: `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` — 실행 계획 통합 전 107건 통과, 리뷰 반영 후 111건 수집 / 111 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`22.429s`). 1차 현장 실장비 검증 결과와 잔여 미검증 범위는 [안전 검증](SAFETY.md)에 있다.
+전체 모의 회귀 검증: `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` — 그룹 라이브러리 추가 전 111건 통과, 리뷰 반영 후 121건 수집 / 121 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`23.665s`). 1차 현장 실장비 검증 결과와 잔여 미검증 범위는 [안전 검증](SAFETY.md)에 있다.
 
 ## 다음 세션에서 할 일
 
@@ -25,7 +25,7 @@
    - 잔여 대기: 워크플로우 실행 중 실장비 ESTOP, 출력 장비(`smu`/`smu2`/`pulser`)의 실제 전기적 차단 파형 계측, 현장 재시작 절차 확인. Chromex 통신·분광 응답 통합은 모의 검증만 완료.
 3. **집에서 이어갈 구현**:
    - P0 보류: `LabStore(on_failure=...)`와 연결되는 `ntfy` 로컬 설정·비동기 전송기 및 전송 실패 격리 테스트([SAFETY.md](SAFETY.md)).
-   - P1 실행 계획 통합 완료. `FlowGraph.compile_plan()`으로 미리보기·실행·회차 기록을 통일했다. 병렬 배치 ID 정렬, 중첩 깊이 12·13 경계, Studio 그룹·노드 순서 변경 직후 미리보기 갱신을 자동 검증했다. 다음은 선택 노드와 공개 포트 매핑을 그룹으로 저장하고 독립 인스턴스로 불러오는 작업이다. [워크플로우 검증](WORKFLOWS.md) 참조.
+   - P1 그룹 라이브러리와 버전 교체 구현. `tests/test_group_library.py` 8건과 `test_group_instance_failure_and_cancellation_paths`, `test_group_cancellation_between_batches_and_during_settle` 통과. Studio 모의 모드에서 선택 그룹 저장 → v1 두 번 배치 → 한쪽만 v2 저장 → 그룹 박스만 삭제 후 ID 충돌 없이 재배치를 확인했다. 다음은 드라이버 없이 역할과 요구 기능으로 구성하고 첫 출력 전에 실제 장비·채널과 대조하는 작업이다. [워크플로우 검증](WORKFLOWS.md) 참조.
 
 저장소 루트에서 테스트가 모의 장비만 사용하는지 확인한 뒤 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v`를 실행한다. 0건 수집은 통과로 처리하지 않는다. 테스트명, 실행 명령, 수집·통과·실패·건너뜀 수, 미검증 범위를 남긴다. Antigravity와 Codex를 병행할 때는 같은 파일의 동시 편집을 피하고 커밋 전 diff를 읽기 전용으로 교차 검토한다.
 
@@ -34,7 +34,7 @@
 | 단계 | 다음 변경 단위 | 완료 조건 원본 |
 | --- | --- | --- |
 | P0 | 실장비 검증(`lablive verify --live`) → 현장 결과 회귀 반영 | [안전 검증](SAFETY.md) |
-| P1 | 그룹 라이브러리·인스턴스 → 기능 기반 장비 연결·오프라인 검사 → 외부 분석 → 적응형 측정과 실행 기록 | [워크플로우](WORKFLOWS.md) |
+| P1 | 기능 기반 장비 연결·오프라인 검사 → 외부 분석 → 적응형 측정과 실행 기록 | [워크플로우](WORKFLOWS.md) |
 | P2 | 모의 온도 안정화 → 복합 Sweep과 품질 기록 → 부분 기록 보존·새 회차 재시작 및 조합 대조 | [복합 실험](ROADMAP.md) |
 
 ## 연구실에서 받을 증거

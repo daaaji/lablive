@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from lablive.core.driver import DriverRegistry
 from lablive.core.flow import FlowEngine, FlowGraph, FlowGroup, FlowNode, WorkflowExecutor
+from lablive.core.group_library import GroupLibrary
 from lablive.core.modes import ModeRegistry
 from lablive.core.export import export_runs
 from lablive.core.recipe import Recipe, RecipeRegistry, RecipeRunner, RunAbortedError
@@ -119,6 +120,74 @@ class TestPartialRuns(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "깊이 제한 초과: g13"):
                 executor.execute(sim=True)
             resolve.assert_not_called()
+
+    def test_group_instance_failure_and_cancellation_paths(self):
+        source = FlowGraph()
+        source.add_group(FlowGroup("parent", "Parent"))
+        source.add_group(FlowGroup("child", "Child", parent_group_id="parent", order=1))
+        for name, group, step in (("wait", "child", 1), ("later", "parent", 2)):
+            source.add_node(FlowNode(name, "control", name, step_order=step, group_id=group,
+                                     config={"driver": "control", "mode": "wait_delay"}))
+        library = GroupLibrary(self.db.parent / "groups")
+        library.save(source, "parent", "Sequence")
+        graph = FlowGraph()
+        library.place(graph, "Sequence", 1, "A")
+        modes = ModeRegistry().load_all()
+        for cancel, status, key in ((False, "failed", "failure"), (True, "aborted", "cancellation")):
+            with self.subTest(status=status):
+                evt = threading.Event()
+                logs = []
+                executor = WorkflowExecutor(graph, FlowEngine(graph), self.reg, modes, self.store,
+                                            self.limits, self.bench, log=logs.append)
+
+                def interrupt(ctx):
+                    if cancel:
+                        ctx.abort_event.set()
+                    raise RuntimeError("interrupted")
+
+                with patch.object(modes.get("control", "wait_delay"), "run", side_effect=interrupt):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        executor.execute(sim=True, abort_event=evt)
+                run, = [r for r in self.store.list_runs() if r["status"] == status]
+                detail = run["summary"][key]
+                self.assertEqual(detail["group_path"], ["A", "A__child"])
+                self.assertEqual(detail["node_id"], "A__wait")
+                self.assertEqual(run["summary"]["started_batches"], [["A__wait"]])
+                self.assertIn("A / A__child / A__wait", "\n".join(logs))
+
+    def test_group_cancellation_between_batches_and_during_settle(self):
+        modes = ModeRegistry().load_all()
+        for phase in ("boundary", "settle"):
+            with self.subTest(phase=phase):
+                graph = FlowGraph()
+                graph.add_group(FlowGroup("A", "Parent"))
+                graph.add_group(FlowGroup("A__child", "Child", parent_group_id="A", repeat=2, settle_s=1))
+                for step in range(1, 3 if phase == "boundary" else 2):
+                    graph.add_node(FlowNode(f"n{step}", "control", "Wait", group_id="A__child",
+                                            step_order=step, config={"driver": "control", "mode": "wait_delay"}))
+                logs = []
+                evt = threading.Event()
+                store = LabStore(self.db.parent / f"{phase}.db")
+                executor = WorkflowExecutor(graph, FlowEngine(graph), self.reg, modes, store,
+                                            self.limits, self.bench, log=logs.append)
+
+                def run(ctx):
+                    if phase == "boundary":
+                        ctx.abort_event.set()
+                    return {}
+
+                with patch.object(modes.get("control", "wait_delay"), "run", side_effect=run), \
+                        patch.object(evt, "wait", side_effect=lambda timeout: evt.set()) as wait:
+                    with self.assertRaisesRegex(RuntimeError, "중단"):
+                        executor.execute(sim=True, abort_event=evt)
+                self.assertEqual(wait.called, phase == "settle")
+                saved, = store.list_runs()
+                self.assertEqual(saved["status"], "aborted")
+                self.assertEqual(saved["summary"]["started_batches"], [["n1"]])
+                detail = saved["summary"]["cancellation"]
+                self.assertEqual(detail["group_path"], ["A", "A__child"])
+                self.assertNotIn("node_id", detail)
+                self.assertIn("[중단] A / A__child", "\n".join(logs))
 
     def fail_third_read(self):
         return patch.object(self.reg.get("keithley2400").hook_cls, "read",
