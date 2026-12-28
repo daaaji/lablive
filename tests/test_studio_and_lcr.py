@@ -962,7 +962,7 @@ class TestFlowAndStudio(unittest.TestCase):
         gh.nodes["free_k"].step_order = 2
         self.assertNotEqual(h1, gh.structure_hash())
 
-        plan_info = gh.describe_plan(mreg, hybrid_live=True)
+        plan_info = gh.describe_plan(mreg, hybrid_live=True, driver_registry=dreg)
         self.assertEqual(plan_info["free_live"], ["free_pm", "free_k"])
         self.assertTrue(any("GPIB" in w for w in plan_info["warnings"]))
 
@@ -1015,7 +1015,7 @@ class TestFlowAndStudio(unittest.TestCase):
             from lablive.core.studio import PlanPreviewDialog
 
             app = QApplication.instance() or QApplication([])
-            dlg = PlanPreviewDialog(None, gh, mreg)
+            dlg = PlanPreviewDialog(None, gh, mreg, driver_registry=dreg)
             self.assertEqual(dlg.execution_plan, saved["params"]["execution_plan"])
             self.assertTrue(dlg.warn_lbl.isVisible() or bool(plan_info["warnings"]))
             self.assertIn("GPIB", dlg.warn_lbl.text())

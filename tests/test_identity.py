@@ -35,6 +35,14 @@ class TestIdentity(unittest.TestCase):
             "b": {"driver": "keithley2400", "address": self.b, "physical_id": second},
         }})
 
+    def test_preflight_driver_cannot_be_replaced_by_bench_alias(self):
+        self.configure("first", "second")
+        with patch.object(self.reg, "open_driver") as opened:
+            with self.assertRaisesRegex(MappingError, "드라이버 불일치"):
+                resolve_devices({"a": "source_meter"}, self.reg, self.bm, self.path,
+                                expected_drivers={"a": "different_smu"}, sim=True)
+            opened.assert_not_called()
+
     def test_duplicate_address_rejected_before_open(self):
         self.assertEqual(address_key("ASRL7::INSTR"), address_key("com7"))
         with patch.object(self.reg, "open_driver") as opened:

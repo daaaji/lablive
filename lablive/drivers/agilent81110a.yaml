@@ -1,4 +1,5 @@
 name: agilent81110a
+manual_output: true
 model: Agilent/HP 81110A Pulse Generator
 roles:
   - pulse_generator

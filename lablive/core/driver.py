@@ -116,6 +116,7 @@ class DriverSpec:
     hook_cls: type[BaseDriver] | None = None
     is_user: bool = False
     independent_channels: bool = False
+    manual_output: bool = False
 
 
 class BaseDriver:
@@ -279,6 +280,7 @@ class DriverRegistry:
             hook_cls=hook_cls or BaseDriver,
             is_user=is_user,
             independent_channels=raw.get("independent_channels") is True,
+            manual_output=raw.get("manual_output") is True,
         )
         self._specs[spec.name] = spec
 

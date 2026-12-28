@@ -35,16 +35,6 @@ DRIVER_LABELS: dict[str, str] = {
     "control": "제어 / 대기",
 }
 
-DRIVER_ROLES: dict[str, str | None] = {
-    "keithley2400": "source_meter",
-    "hioki3532": "impedance_analyzer",
-    "newport1936": "optical_detector",
-    "agilent81110a": "pulse_generator",
-    "agilent_dso6104a": "oscilloscope",
-    "chromex250is": "monochromator",
-    "control": None,
-}
-
 _SEG_STEP_RE = re.compile(
     r"^\s*([-+]?\d+(?:\.\d*)?(?:[Ee][-+]?\d+)?)\s*(?:->|~|:to:)\s*([-+]?\d+(?:\.\d*)?(?:[Ee][-+]?\d+)?)\s*(?::\s*([-+]?\d+(?:\.\d*)?(?:[Ee][-+]?\d+)?)|/\s*(\d+))?\s*$"
 )
@@ -227,6 +217,15 @@ class ModeContext:
 
 
 class InstrumentMode:
+    output_units: dict[str, str] = {}
+    output_types: dict[str, str] = {}
+
+    def update_live(self, dev, params, meta) -> bool:
+        return False
+
+    def restore_output(self, dev, params, meta) -> str:
+        return ""
+
     read_only: bool = False
     driver: str = ""
     name: str = ""
@@ -268,6 +267,16 @@ class InstrumentMode:
 
 # ---- Keithley 2400 내장 모드 ----
 class K2400DcBiasHoldMode(InstrumentMode):
+    def update_live(self, dev, params, meta):
+        dev.set_voltage(float(params["voltage_v"]))
+        meta["set_V"] = float(params["voltage_v"])
+        return True
+
+    def restore_output(self, dev, params, meta):
+        target = float(meta.get("set_V", params.get("voltage_v", 0.0)))
+        dev.set_voltage(target)
+        return f" (복원 {target:g} V)"
+
     driver = "keithley2400"
     name = "dc_bias_hold"
     label = "DC Bias (Hold)"
@@ -330,6 +339,16 @@ class K2400DcBiasHoldMode(InstrumentMode):
 
 
 class K2400CcHoldMode(InstrumentMode):
+    def update_live(self, dev, params, meta):
+        dev.set_current(float(params["current_a"]))
+        meta["set_I_A"] = float(params["current_a"])
+        return True
+
+    def restore_output(self, dev, params, meta):
+        target = float(meta.get("set_I_A", params.get("current_a", 0.0)))
+        dev.set_current(target)
+        return f" (복원 {target:g} A)"
+
     driver = "keithley2400"
     name = "cc_hold"
     label = "Constant Current (Hold)"
@@ -389,6 +408,7 @@ class K2400CcHoldMode(InstrumentMode):
 
 
 class K2400VoltageSegmentSweepMode(InstrumentMode):
+    output_units = {"set_V": "V", "meas_V": "V", "meas_I_A": "A"}
     driver = "keithley2400"
     name = "voltage_segment_sweep"
     label = "Voltage Segment Sweep"
@@ -405,6 +425,8 @@ class K2400VoltageSegmentSweepMode(InstrumentMode):
 
     def safety_checks(self, params, driver_name):
         pts = parse_voltage_segments(str(params["segments"]))
+        if not all(math.isfinite(v) for _, v in pts) or params["ilim_a"] <= 0:
+            raise ValueError("유한한 전압과 양수 전류 상한이 필요합니다.")
         vmax = max((abs(v) for _, v in pts), default=0.0)
         ilim = abs(float(params["ilim_a"]))
         return [
@@ -461,6 +483,7 @@ class K2400VoltageSegmentSweepMode(InstrumentMode):
 
 
 class K2400IvSweepMode(InstrumentMode):
+    output_units = {"set_I_A": "A", "meas_V": "V", "meas_I_A": "A"}
     driver = "keithley2400"
     name = "iv_sweep"
     label = "I-V Sweep (CC)"
@@ -476,6 +499,8 @@ class K2400IvSweepMode(InstrumentMode):
     outputs = ["set_I_A", "meas_V", "meas_I_A", "trip"]
 
     def safety_checks(self, params, driver_name):
+        if min(params["i_start"], params["i_stop"], params["compliance_v"]) <= 0 or params["points"] < 1:
+            raise ValueError("I-V 전류·전압 상한·점 수는 양수여야 합니다.")
         imax = max(abs(float(params["i_start"])), abs(float(params["i_stop"])))
         vcomp = abs(float(params["compliance_v"]))
         return [
@@ -673,6 +698,11 @@ class Hioki3532SpotMode(InstrumentMode):
 
 
 class Hioki3532SpotHoldMode(InstrumentMode):
+    def update_live(self, dev, params, meta):
+        dev.set_frequency(float(params["freq_hz"]))
+        meta["freq_Hz"] = float(params["freq_hz"])
+        return True
+
     driver = "hioki3532"
     name = "spot_monitor_hold"
     label = "Spot Monitor (Hold)"
@@ -851,6 +881,15 @@ class Newport1936ReadMode(InstrumentMode):
 
 
 class Newport1936LiveMonitorMode(InstrumentMode):
+    def update_live(self, dev, params, meta):
+        cfg = dev.configure(**{k: params[k] for k in (
+            "units", "lambda_nm", "meas_mode", "range_mode", "range_idx",
+            "filter_mode", "analog_filter", "digital_filter",
+        )})
+        meta["units"] = cfg.get("units", params["units"])
+        meta["lambda_nm"] = int(params["lambda_nm"])
+        return True
+
     driver = "newport1936"
     name = "live_monitor"
     label = "Live Monitor (Hold)"
@@ -1158,7 +1197,15 @@ class ControlWaitMode(InstrumentMode):
 class CustomYamlMode(InstrumentMode):
     """<home>/modes/*.yaml 로 정의된 커스텀 모드 (SCPI 시퀀스 또는 base_mode 오버라이드)."""
 
+    def update_live(self, dev, params, meta):
+        return self._base_mode.update_live(dev, params, meta) if self._base_mode else False
+
+    def restore_output(self, dev, params, meta):
+        return self._base_mode.restore_output(dev, params, meta) if self._base_mode else ""
+
     def __init__(self, spec: dict[str, Any], base_mode: InstrumentMode | None = None, source_path: str = ""):
+        self.output_units = dict(spec.get("output_units") or (base_mode.output_units if base_mode else {}))
+        self.output_types = dict(spec.get("output_types") or (base_mode.output_types if base_mode else {}))
         self.driver = str(spec["driver"])
         self.name = str(spec["name"])
         self.label = str(spec.get("label") or self.name)

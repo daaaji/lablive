@@ -1,4 +1,5 @@
 name: keithley2400
+manual_output: true
 model: Keithley 2400 SMU
 roles:
   - source_meter

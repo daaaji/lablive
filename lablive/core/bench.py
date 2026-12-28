@@ -430,6 +430,7 @@ def resolve_devices(
     on_open: Callable[[str, BaseDriver], None] | None = None,
     abort_event: threading.Event | None = None,
     abort_exc: type[BaseException] = RuntimeError,
+    expected_drivers: dict[str, str] | None = None,
 ) -> dict[str, BaseDriver]:
     """역할 요구사항을 실제 드라이버 인스턴스로 바인딩해 연다.
 
@@ -465,6 +466,7 @@ def resolve_devices(
 
     for alias in sorted(all_roles, key=lambda a: not explicit(a)):
         role = all_roles[alias]
+        expected = (expected_drivers or {}).get(alias)
         is_req = alias in required_roles
         found: tuple[str, str] | None = None
 
@@ -497,7 +499,7 @@ def resolve_devices(
                     spec = registry.get(str(drv_name))
                 except KeyError:
                     continue
-                if role in spec.roles:
+                if role in spec.roles and (not expected or spec.name == expected):
                     candidates.setdefault((spec.name, address_key(str(addr))), (spec.name, str(addr)))
             if len(candidates) > 1:
                 raise MappingError("벤치에 같은 역할의 장비가 여러 대입니다. 주소를 지정하세요.", alias)
@@ -509,7 +511,7 @@ def resolve_devices(
             for hit in _get_scan():
                 if address_key(hit["address"]) in used_addresses:
                     continue
-                if hit.get("driver") and role in (hit.get("roles") or []):
+                if hit.get("driver") and (not expected or hit["driver"] == expected) and role in (hit.get("roles") or []):
                     name, addr = str(hit["driver"]), str(hit["address"])
                     candidates.setdefault((name, address_key(addr)), (name, addr))
             if len(candidates) > 1:
@@ -523,6 +525,8 @@ def resolve_devices(
                     f"(mode={mode}). 'lablive bench scan' 또는 --bind {alias}=<driver>@<addr> 확인"
                 )
             continue
+        if expected and found[0] != expected:
+            raise MappingError(f"연결 드라이버 불일치: {found[0]} (필요: {expected})", alias)
         key = address_key(found[1])
         if not key or role not in registry.get(found[0]).roles:
             raise MappingError(f"주소 또는 장비 역할({role})이 일치하지 않습니다.", alias)

@@ -60,6 +60,7 @@ from PySide6.QtWidgets import (
 
 from .. import __version__, config
 from .bench import emergency_shutdown, load_bench, scan_all_buses
+from .binding import check_bindings
 from .driver import DriverRegistry, safe_off_status_label
 from .flow import (
     FlowEdge,
@@ -67,7 +68,6 @@ from .flow import (
     FlowGraph,
     FlowGroup,
     FlowNode,
-    OUTPUT_CAPABLE_DRIVERS,
     PortSpec,
     PresetLibrary,
     WorkflowExecutor,
@@ -618,12 +618,13 @@ class GroupSaveDialog(QDialog):
 class PlanPreviewDialog(QDialog):
     """실행 전 계획 미리보기: 계층 순서·동일 장비/공유 GPIB 경고 확인 + 순서 즉시 조정."""
 
-    def __init__(self, parent: QWidget, graph: FlowGraph, mode_reg: ModeRegistry):
+    def __init__(self, parent: QWidget, graph: FlowGraph, mode_reg: ModeRegistry, *, driver_registry=None):
         super().__init__(parent)
         self.setWindowTitle("실행 계획 미리보기")
         self.resize(620, 520)
         self.graph = graph
         self.mode_reg = mode_reg
+        self.driver_registry = driver_registry if driver_registry is not None else getattr(parent, "drv_reg", None)
         self.order_changed = False
 
         lay = QVBoxLayout(self)
@@ -684,7 +685,10 @@ class PlanPreviewDialog(QDialog):
         self.refresh()
 
     def refresh(self) -> None:
-        info = self.graph.describe_plan(self.mode_reg, hybrid_live=True)
+        info = self.graph.describe_plan(self.mode_reg, hybrid_live=True,
+                                        driver_registry=self.driver_registry)
+        if isinstance(self.parent(), StudioWindow) and not info["errors"]:
+            info["errors"].extend(self.parent().binding_errors(self.graph))
         self.execution_plan = info["execution_plan"]
         self.plan_txt.setPlainText("\n".join(info["lines"]) or "(실행할 노드 없음)")
         self.run_button.setEnabled(not info["errors"])
@@ -874,6 +878,14 @@ class StudioWindow(QMainWindow):
         b_load_group = QPushButton("+ 라이브러리 그룹 배치")
         b_load_group.clicked.connect(lambda: self._choose_group_version())
         m_lay.addWidget(b_load_group)
+        offline_row = QHBoxLayout()
+        add_role = QPushButton("+ 역할 노드")
+        add_role.clicked.connect(self.add_role_node)
+        offline_row.addWidget(add_role)
+        check = QPushButton("오프라인 검사")
+        check.clicked.connect(self.check_offline)
+        offline_row.addWidget(check)
+        m_lay.addLayout(offline_row)
         self.lib_tabs.addTab(mode_tab, "모드 / 노드")
 
         d_lay.addWidget(self.lib_tabs, stretch=3)
@@ -958,6 +970,43 @@ class StudioWindow(QMainWindow):
                 parent.addChild(child)
             self.mode_tree.addTopLevelItem(parent)
             parent.setExpanded(True)
+
+    def add_role_node(self) -> None:
+        if self._running:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("오프라인 장비 역할")
+        form = QFormLayout(dialog)
+        role = QLineEdit("source_meter")
+        mode = QLineEdit("iv_sweep")
+        port = QLineEdit("meas_V")
+        unit = QLineEdit("V")
+        form.addRow("장비 역할", role)
+        form.addRow("요구 기능 (모드 ID)", mode)
+        form.addRow("수치 출력 (선택)", port)
+        form.addRow("출력 단위", unit)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        name, operation, output = (w.text().strip() for w in (role, mode, port))
+        if not name or not operation or output == "record":
+            QMessageBox.warning(self, "역할 노드", "역할과 기능을 입력하세요. record는 자동으로 추가됩니다.")
+            return
+        idx = 1
+        while f"role_{idx}" in self.graph.nodes:
+            idx += 1
+        node = FlowNode(f"role_{idx}", "instrument", operation, 60, 60 + idx * 40,
+                        config={"required_role": name, "mode": operation, "params": {}},
+                        outputs=["record"], group_id=self._selected_group_id)
+        if output:
+            node.outputs.append(output)
+            node.output_specs[output] = PortSpec("number", unit.text().strip())
+        self.graph.add_node(node)
+        self.rebuild_scene()
+        self._node_items[node.id].setSelected(True)
 
     def add_selected_mode_node(self) -> None:
         item = self.mode_tree.currentItem()
@@ -1054,6 +1103,8 @@ class StudioWindow(QMainWindow):
 
     def _node_inline_lines(self, node: FlowNode) -> tuple[str, str]:
         if node.kind in ("instrument", "control"):
+            if node.config.get("required_role") and not node.config.get("driver"):
+                return f"미연결 · {node.config['required_role']}", str(node.config.get("mode", ""))
             _dk, drv, addr = node_device_key(node)
             mname = str(node.config.get("mode") or "")
             addr_tag = f" [{self._short_addr(addr)}]" if addr else ""
@@ -1062,7 +1113,7 @@ class StudioWindow(QMainWindow):
                 params = mode.resolve_params(node.config.get("params"))
                 hold_tag = " [HOLD]" if mode.hold else ""
                 return f"모드: {mode.label}{hold_tag}{addr_tag}", mode.summary_text(params)
-            except KeyError:
+            except (KeyError, TypeError, ValueError):
                 return f"모드: {mname}{addr_tag}", ""
         if node.kind == "source":
             return f"레시피: {node.config.get('recipe', '')}", ""
@@ -1122,7 +1173,7 @@ class StudioWindow(QMainWindow):
         for n in self.graph.nodes.values():
             if n.kind == "instrument":
                 dev_key, drv, _addr = node_device_key(n)
-                if drv in OUTPUT_CAPABLE_DRIVERS and dev_key not in seen:
+                if self._manual_output(drv) and dev_key not in seen:
                     seen.append(dev_key)
         for dev_key in seen:
             is_on = self._driver_output_state.get(dev_key, False)
@@ -1337,7 +1388,7 @@ class StudioWindow(QMainWindow):
                 node = self.graph.nodes[nid]
                 address = QLineEdit(str(node.config.get("address") or ""))
                 address.setPlaceholderText("자동")
-                fl.addRow(f"{scope}{role} · {node.config.get('driver')} 주소", address)
+                fl.addRow(f"{scope}{role} · {node.config.get('driver') or '미연결'} 주소", address)
                 bindings[nid] = address
 
         def _apply() -> None:
@@ -1373,6 +1424,72 @@ class StudioWindow(QMainWindow):
         self.insp_layout.addWidget(form)
         self.insp_layout.addStretch(1)
 
+    def _manual_output(self, driver: str) -> bool:
+        return any(spec.name == driver and spec.manual_output for spec in self.drv_reg.list())
+
+    def _binding_form(self, node, fl, title_ed):
+        cfg = node.config
+        role, operation = str(cfg.get("required_role") or ""), str(cfg.get("mode") or "")
+        fl.addRow("요구 역할:", QLabel(role))
+        fl.addRow("요구 기능:", QLabel(operation))
+        driver = QComboBox()
+        driver.addItem("미연결", "")
+        for spec in self.drv_reg.by_role(role):
+            if any(m.name == operation for m in self.mode_reg.modes_for(spec.name)):
+                driver.addItem(spec.model, spec.name)
+        current = str(cfg.get("driver") or "")
+        if current and driver.findData(current) < 0:
+            driver.addItem(f"{current} (기능 미확인)", current)
+        driver.setCurrentIndex(driver.findData(current))
+        fl.addRow("드라이버:", driver)
+        address = QLineEdit(str(cfg.get("address") or ""))
+        address.setPlaceholderText("모의 자동 / 실장비 주소 필수")
+        driver.currentIndexChanged.connect(lambda: address.clear())
+        fl.addRow("장비 주소:", address)
+        group = QComboBox()
+        group.addItem("(그룹 없음)", "")
+        for g in self.graph.groups.values():
+            group.addItem(g.title, g.id)
+        group.setCurrentIndex(group.findData(node.group_id or ""))
+        fl.addRow("소속 그룹:", group)
+        step = QSpinBox()
+        step.setRange(1, 9999)
+        step.setValue(node.step_order)
+        fl.addRow("실행 순서:", step)
+        dependency = QComboBox()
+        dependency.addItem("없음", "")
+        for n in self.graph.nodes.values():
+            if n.kind == "math":
+                dependency.addItem(f"{n.title} ({n.id})", n.id)
+        dep = str(cfg.get("depends_on") or "")
+        if dep and dependency.findData(dep) < 0:
+            dependency.addItem(f"{dep} (누락)", dep)
+        dependency.setCurrentIndex(dependency.findData(dep))
+        fl.addRow("선행 분석:", dependency)
+        params = QPlainTextEdit(json.dumps(cfg.get("params", {}), ensure_ascii=False, indent=2))
+        fl.addRow("설정 (JSON):", params)
+        apply = QPushButton("장비 연결 설정 적용")
+
+        def update():
+            if self._running:
+                return
+            try:
+                values = json.loads(params.toPlainText())
+                if not isinstance(values, dict):
+                    raise ValueError("설정은 JSON 객체여야 합니다.")
+            except ValueError as exc:
+                QMessageBox.warning(self, "설정 오류", str(exc))
+                return
+            node.title = title_ed.text().strip() or node.title
+            node.step_order = step.value()
+            node.group_id = group.currentData() or None
+            cfg.update(params=values, driver=driver.currentData(), depends_on=dependency.currentData(),
+                       address=address.text().strip() if driver.currentData() else "")
+            self.rebuild_scene()
+
+        apply.clicked.connect(update)
+        fl.addRow(apply)
+
     def _rebuild_inspector(self, node_id: str) -> None:
         self._clear_inspector()
         node = self.graph.nodes.get(node_id)
@@ -1383,7 +1500,9 @@ class StudioWindow(QMainWindow):
         title_ed = QLineEdit(node.title)
         fl.addRow("제목:", title_ed)
 
-        if node.kind in ("instrument", "control"):
+        if node.kind == "instrument" and "required_role" in node.config:
+            self._binding_form(node, fl, title_ed)
+        elif node.kind in ("instrument", "control"):
             drv = str(node.config.get("driver") or "control")
             modes = self.mode_reg.modes_for(drv)
             mcb = QComboBox()
@@ -1536,7 +1655,7 @@ class StudioWindow(QMainWindow):
             b_apply.clicked.connect(_apply_inst)
             fl.addRow(b_apply)
 
-            if node.kind == "instrument" and drv in OUTPUT_CAPABLE_DRIVERS:
+            if node.kind == "instrument" and self._manual_output(drv):
                 dev_key = node_device_key(node)[0]
                 is_on = self._driver_output_state.get(dev_key, False)
                 state = "미확인" if is_on is None else ("ON" if is_on else "OFF")
@@ -1850,6 +1969,25 @@ class StudioWindow(QMainWindow):
             if ans == QMessageBox.StandardButton.Yes:
                 self.start_run(ack_warnings=True)
 
+    def check_offline(self) -> None:
+        info = self.graph.describe_plan(hybrid_live=True)
+        if info["errors"]:
+            QMessageBox.warning(self, "오프라인 검사", "\n".join(info["errors"]))
+            return
+        unbound = [n.id for n in self.graph.nodes.values() if n.kind == "instrument" and not n.config.get("driver")]
+        message = "포트·단위·실행 순서 검사 통과"
+        if unbound:
+            message += "\n미연결 장비 노드: " + ", ".join(unbound)
+        QMessageBox.information(self, "오프라인 검사", message)
+
+    def binding_errors(self, graph: FlowGraph) -> list[str]:
+        plan = graph.compile_plan(self.mode_reg, hybrid_live=True)
+        report = check_bindings(graph, plan, self.drv_reg, self.mode_reg, self.limits,
+                                sim=self.sim, recipe_registry=self.rec_reg)
+        for nid, item in self._node_items.items():
+            item.set_status_text(report.errors.get(nid, "대기"))
+        return [f"{nid}: {msg}" for nid, msg in report.errors.items()]
+
     def start_run(self, ack_warnings: bool = False, skip_preview: bool = False) -> None:
         if self._running:
             return
@@ -1864,7 +2002,9 @@ class StudioWindow(QMainWindow):
             if dlg.chk_skip.isChecked():
                 self._skip_plan_hash = self.graph.structure_hash()
         else:
-            info = self.graph.describe_plan(self.mode_reg, hybrid_live=True)
+            info = self.graph.describe_plan(self.mode_reg, hybrid_live=True, driver_registry=self.drv_reg)
+            if not info["errors"]:
+                info["errors"].extend(self.binding_errors(self.graph))
             if info["errors"]:
                 QMessageBox.warning(self, "실행 계획 오류", "\n".join(info["errors"]))
                 return

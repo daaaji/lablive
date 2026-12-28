@@ -179,6 +179,8 @@ class GroupLibrary:
             graph.add_group(g)
         for n in sub.nodes.values():
             n.id, n.group_id = nids[n.id], gids[n.group_id]
+            if n.config.get("depends_on") in nids:
+                n.config["depends_on"] = nids[n.config["depends_on"]]
             n.x += dx
             n.y += dy
             graph.add_node(n)

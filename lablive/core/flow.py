@@ -22,6 +22,8 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from .bus import bus_key
+
 if TYPE_CHECKING:
     from .bench import EstopRequest
 
@@ -253,6 +255,18 @@ class FlowGroup:
     library_name: str = ""
     library_version: int = 0
 
+    @property
+    def loop_kind(self) -> str:
+        return str(self.loop_mode or "repeat").lower()
+
+    @property
+    def iteration_limit(self) -> int:
+        if self.loop_kind == "while":
+            return max(1, int(self.max_iters or 50))
+        if self.loop_kind == "for":
+            return len(_parse_for_values(self.for_values))
+        return max(1, int(self.repeat or 1))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
@@ -291,7 +305,7 @@ class FlowGroup:
             parent_group_id=str(d["parent_group_id"]) if d.get("parent_group_id") else None,
             loop_mode=str(d.get("loop_mode") or "repeat"),
             while_expr=str(d.get("while_expr") or ""),
-            max_iters=max(1, int(d.get("max_iters", 50))),
+            max_iters=max(1, int(d.get("max_iters") or 50)),
             for_var=str(d.get("for_var") or ""),
             for_values=str(d.get("for_values") or ""),
             library_name=str(d.get("library_name") or ""),
@@ -379,6 +393,16 @@ class ExecutionPlan:
             "free_live": [n.id for block in self.blocks if block.group is None
                           for _, batch in block.batches() for n in batch if n.id in self.live_ids],
             "blocks": [block.snapshot() for block in self.blocks],
+            "requirements": {
+                n.id: {
+                    "role": n.config.get("required_role"), "mode": n.config.get("mode"),
+                    "driver": n.config.get("driver"), "address": n.config.get("address"),
+                    "depends_on": n.config.get("depends_on"),
+                    "channel": (n.config.get("params") or {}).get("channel"),
+                }
+                for block in self.blocks for _, batch in block.batches() for n in batch
+                if "required_role" in n.config or n.config.get("depends_on")
+            },
         }
 
 
@@ -443,6 +467,9 @@ class FlowGraph:
                         "driver": n.config.get("driver"),
                         "address": n.config.get("address"),
                         "mode": n.config.get("mode"),
+                        "required_role": n.config.get("required_role"),
+                        "depends_on": n.config.get("depends_on"),
+                        "channel": (n.config.get("params") or {}).get("channel"),
                         "recipe": n.config.get("recipe"),
                         **n.port_contract(),
                         "step_order": int(n.step_order),
@@ -523,6 +550,45 @@ class FlowGraph:
             errors.append("순환 연결: " + " → ".join(exc.args[1]))
         return errors
 
+    def dependency_errors(self, plan: ExecutionPlan) -> list[str]:
+        """Check analysis prerequisites against the selected schedule without hardware."""
+        errors = []
+        earlier = set()
+        for block in plan.blocks:
+            for _, batch in block.batches():
+                for node in batch:
+                    cfg = node.config
+                    if "required_role" in cfg and (not cfg["required_role"] or not cfg.get("mode")):
+                        errors.append(f"{node.id}: 역할과 요구 기능을 지정하세요.")
+                    dep = cfg.get("depends_on")
+                    if not dep:
+                        continue
+                    analysis = self.nodes.get(dep) if isinstance(dep, str) else None
+                    if not analysis or analysis.kind != "math":
+                        errors.append(f"{node.id}: 선행 분석 노드 없음 ({dep})")
+                        continue
+                    sources = {e.src_node for e in self.incoming(dep)}
+                    if len(sources) != 1 or not sources <= earlier:
+                        errors.append(f"{node.id}: {dep} 분석 입력은 이전 스텝의 활성 측정 노드에서 받아야 합니다.")
+                        continue
+                    expr = str(analysis.config.get("expr") or "").strip()
+                    try:
+                        tree = ast.parse(expr)
+                    except SyntaxError:
+                        errors.append(f"{dep}: 분석 수식 문법 오류")
+                        continue
+                    known = set(self.available_input_keys(dep)) | set(_SAFE_FUNCS) | set(_SAFE_CONSTS)
+                    if not tree.body:
+                        errors.append(f"{dep}: 분석 수식 누락")
+                    for line in tree.body:
+                        for term in ast.walk(line):
+                            if isinstance(term, ast.Name) and isinstance(term.ctx, ast.Load) and term.id not in known:
+                                errors.append(f"{dep}: 분석 입력 누락 ({term.id})")
+                        if isinstance(line, ast.Assign):
+                            known.update(t.id for t in line.targets if isinstance(t, ast.Name))
+                earlier.update(n.id for n in batch)
+        return errors
+
     def compile_plan(self, mode_registry: Any = None, *, hybrid_live: bool = False) -> ExecutionPlan:
         parents = TopologicalSorter()
         for group in self.groups.values():
@@ -565,7 +631,8 @@ class FlowGraph:
             blocks.insert(0 if hybrid_live else len(blocks), free)
         return ExecutionPlan(blocks, live_ids, hybrid_live)
 
-    def describe_plan(self, mode_registry: Any = None, *, hybrid_live: bool = False) -> dict[str, Any]:
+    def describe_plan(self, mode_registry: Any = None, *, hybrid_live: bool = False,
+                      driver_registry: Any = None) -> dict[str, Any]:
         try:
             plan = self.compile_plan(mode_registry, hybrid_live=hybrid_live)
         except ValueError as exc:
@@ -575,15 +642,14 @@ class FlowGraph:
         free_oneshot: list[FlowNode] = []
         free_live_keys: set[str] = set()
         group_keys: set[str] = set()
-        group_sweep_keys: set[str] = set()
         lines: list[str] = []
 
         def _loop_label(g: FlowGroup) -> str:
-            if g.loop_mode == "for":
+            if g.loop_kind == "for":
                 return f"For {g.for_var}=[{g.for_values}]"
-            if g.loop_mode == "while":
-                return f"While ({g.while_expr}) max={g.max_iters}"
-            return f"Repeat {g.repeat}x"
+            if g.loop_kind == "while":
+                return f"While ({g.while_expr}) max={g.iteration_limit}"
+            return f"Repeat {g.iteration_limit}x"
 
         def render(block: PlanBlock, depth: int) -> None:
             pad = "  " * depth
@@ -613,12 +679,10 @@ class FlowGraph:
                             kind = "1회 "
                     elif n.kind == "instrument":
                         group_keys.add(dk)
-                        try:
-                            hold = mode_registry and mode_registry.get(drv, n.config.get("mode")).hold
-                        except KeyError:
-                            hold = False
-                        if not hold:
-                            group_sweep_keys.add(dk)
+                    if n.config.get("required_role"):
+                        tag = f"{n.config['required_role']} / {n.config.get('mode')} · {n.config.get('driver') or '미연결'}{('@' + addr) if addr else ''}"
+                    if n.config.get("depends_on"):
+                        tag += f" · {n.config['depends_on']} 분석 후"
                     labels.append(f"{kind}{n.title} ({tag})")
                 parallel = " 병렬" if len(item) > 1 else ""
                 lines.append(f"{pad}  ├─ [#{item[0].step_order}{parallel}] " + ", ".join(labels))
@@ -632,17 +696,33 @@ class FlowGraph:
         warnings: list[str] = []
         for dk in sorted(free_live_keys & group_keys):
             warnings.append(f"동일 장비 공유({dk}): 그룹 시퀀스 실행 중 자유 폴링이 일시정지됩니다.")
-        free_gpib = {k for k in free_live_keys if _dev_key_driver(k) in GPIB_SHARED_DRIVERS}
-        sweep_gpib = {k for k in group_sweep_keys if _dev_key_driver(k) in GPIB_SHARED_DRIVERS}
-        if free_gpib and sweep_gpib:
-            for dk in sorted(free_gpib - group_keys):
-                warnings.append(f"공유 GPIB 버스({dk}): 스윕/시퀀스 중 같은 버스 자유 폴링이 일시정지됩니다.")
+
+        def gpib_board(key: str) -> str | None:
+            driver, _, address = key.partition("@")
+            if address:
+                board = bus_key(address)
+                return board if re.fullmatch(r"GPIB\d+", board) else None
+            if driver_registry is None:
+                return None
+            try:
+                return "*" if "gpib" in driver_registry.get(driver).transports else None
+            except KeyError:
+                return None
+
+        boards = {gpib_board(k) for k in group_keys} - {None}
+        for dk in sorted(free_live_keys - group_keys):
+            board = gpib_board(dk)
+            if board and boards and (board in boards or board == "*" or "*" in boards):
+                if board != "*" and board in boards:
+                    warnings.append(f"공유 {board} 버스({dk}): 같은 버스의 그룹 작업 중 자유 폴링이 일시정지됩니다.")
+                else:
+                    warnings.append(f"GPIB 버스 공유 가능({dk}): 연결 후 같은 보드인 경우에만 자유 폴링이 일시정지됩니다.")
         return {
             "execution_plan": plan.snapshot(),
             "free_live": [n.id for n in free_live],
             "free_oneshot": [n.id for n in free_oneshot],
             "warnings": warnings,
-            "errors": self.port_errors(),
+            "errors": self.port_errors() + self.dependency_errors(plan),
             "lines": lines,
         }
 
@@ -758,8 +838,12 @@ class FlowEngine:
         self._node_t0: dict[str, float] = {}
         self._node_join_elapsed: dict[str, float] = {}
         self._latest_vars: dict[str, float] = {}
+        self.completed_analysis: set[str] = set()
+        self.failed_analysis: set[str] = set()
 
     def start_run_clock(self) -> None:
+        self.completed_analysis.clear()
+        self.failed_analysis.clear()
         self._run_t0 = time.monotonic()
         self._node_t0.clear()
         self._node_join_elapsed.clear()
@@ -774,6 +858,8 @@ class FlowEngine:
         self._node_t0[node_id] = now
 
     def clear_buffers(self) -> None:
+        self.completed_analysis.clear()
+        self.failed_analysis.clear()
         self.sink_buffers.clear()
         self._ma_windows.clear()
         self._run_t0 = None
@@ -834,6 +920,7 @@ class FlowEngine:
 
     def _process_node(self, node: FlowNode, data: dict[str, Any], depth: int) -> None:
         if node.kind == "math":
+            self.completed_analysis.discard(node.id)
             expr = str(node.config.get("expr") or "")
             out_name = str(node.config.get("out_name") or "y")
             win = max(1, int(node.config.get("window") or 1))
@@ -847,9 +934,14 @@ class FlowEngine:
                         v = sum(q) / len(q)
                     merged[k] = v
             except Exception as e:  # noqa: BLE001
+                self.failed_analysis.add(node.id)
                 if self.error_callback:
                     self.error_callback(node.id, str(e))
                 return
+            if not computed or not all(math.isfinite(v) for v in computed.values()):
+                self.failed_analysis.add(node.id)
+            elif node.id not in self.failed_analysis:
+                self.completed_analysis.add(node.id)
             self._fan_out(node.id, merged, depth)
         elif node.kind == "plot":
             if self.plot_callback is not None:
@@ -1548,7 +1640,34 @@ def preset_spectral_responsivity_flow() -> FlowGraph:
     return g
 
 
+def offline_iv_flow() -> FlowGraph:
+    """An unbound design. Mode names identify required operations, not a driver."""
+    graph = FlowGraph("예비 I-V → 전압 분석 → Sweep")
+    graph.add_group(FlowGroup("measure", "측정", x=20, y=20, w=880, h=400))
+    graph.add_node(FlowNode(
+        "iv", "instrument", "예비 I-V", 45, 80, group_id="measure",
+        config={"required_role": "source_meter", "mode": "iv_sweep",
+                "params": {"i_start": 0.0001, "i_stop": 0.001, "points": 4,
+                           "compliance_v": 5.0, "dwell_s": 0.05}},
+        outputs=["record", "meas_V"], output_specs={"meas_V": PortSpec("number", "V")},
+    ))
+    graph.add_node(FlowNode(
+        "analysis", "math", "측정 전압 절댓값", 340, 80, group_id="measure",
+        config={"expr": "abs_V = abs(meas_V)"}, inputs=["in"], outputs=["record", "abs_V"],
+        input_specs={"in": PortSpec("number", "V", True)}, output_specs={"abs_V": PortSpec("number", "V")},
+    ))
+    graph.add_node(FlowNode(
+        "sweep", "instrument", "전압 Sweep", 630, 80, step_order=2, group_id="measure",
+        config={"required_role": "source_meter", "mode": "voltage_segment_sweep", "depends_on": "analysis",
+                "params": {"segments": "0->1:0.25", "ilim_a": 0.001, "dwell_s": 0.05}},
+        outputs=["record", "meas_I_A"], output_specs={"meas_I_A": PortSpec("number", "A")},
+    ))
+    graph.add_edge("iv", "meas_V", "analysis", "in")
+    return graph
+
+
 _BUILTIN_PRESETS: dict[str, Callable[[], FlowGraph]] = {
+    "오프라인 · 예비 I-V → 분석 → Sweep": offline_iv_flow,
     "3532-50 C-f Sweep": preset_cf_instrument_flow,
     "2400 DC Bias (9268) + 3532-50 C-f": preset_bias_cf_flow,
     "2400 Voltage Segment Sweep": preset_segment_sweep_flow,
@@ -1589,8 +1708,6 @@ class PresetLibrary:
         return graph.save_json(Path(presets_dir) / f"{safe}.json")
 
 
-OUTPUT_CAPABLE_DRIVERS: set[str] = {"keithley2400", "agilent81110a"}
-GPIB_SHARED_DRIVERS: set[str] = {"keithley2400", "hioki3532", "agilent81110a"}
 
 
 def _parse_for_values(spec: str) -> list[Any]:
@@ -1778,32 +1895,8 @@ class WorkflowExecutor:
             return False, f"절대 상한 초과로 실시간 적용 거부: {msg}"
 
         new_meta = dict(meta)
-        if drv_name == "keithley2400":
-            if mode.name == "dc_bias_hold" and "voltage_v" in params:
-                v = float(params["voltage_v"])
-                dev.set_voltage(v)
-                new_meta["set_V"] = v
-            elif mode.name == "cc_hold" and "current_a" in params:
-                i = float(params["current_a"])
-                dev.set_current(i)
-                new_meta["set_I_A"] = i
-        elif drv_name == "newport1936":
-            cfg = dev.configure(
-                units=str(params.get("units", "W")),
-                lambda_nm=int(params.get("lambda_nm", 275)),
-                meas_mode=int(params.get("meas_mode", 0)),
-                range_mode=str(params.get("range_mode", "auto_hw")),
-                range_idx=int(params.get("range_idx", 5)),
-                filter_mode=int(params.get("filter_mode", 2)),
-                analog_filter=int(params.get("analog_filter", 0)),
-                digital_filter=int(params.get("digital_filter", 500)),
-            )
-            new_meta["units"] = cfg.get("units", params.get("units", "W"))
-            new_meta["lambda_nm"] = int(params.get("lambda_nm", 275))
-        elif drv_name == "hioki3532" and "freq_hz" in params:
-            f = float(params["freq_hz"])
-            dev.set_frequency(f)
-            new_meta["freq_Hz"] = f
+        if not mode.update_live(dev, params, new_meta):
+            return False, "이 모드는 실시간 설정 변경을 지원하지 않습니다."
 
         with self._dev_lock:
             if node_id in self._hold_nodes:
@@ -1817,10 +1910,8 @@ class WorkflowExecutor:
         """실행 중인 장비(dev_key: 'driver' 또는 'driver@address')의 출력을 수동으로 ON/OFF 토글한다.
 
         - 전환 중 해당 장비의 백그라운드 폴링을 일시정지해 `:READ?` 경합을 막는다.
-        - `keithley2400`은 `safe_off()`가 레벨을 0으로 내리므로 다시 ON할 때
-          원래 설정값(`set_I_A` / `set_V`)을 먼저 복원한 뒤 `:OUTP ON`을 보낸다.
+        - Hold 모드가 요구하는 설정 복원을 마친 뒤 출력을 켠다.
         """
-        drv_name = _dev_key_driver(dev_key)
         with self._dev_lock:
             if not self._manual_control_ready or (on and self._estop_active):
                 return False
@@ -1846,16 +1937,9 @@ class WorkflowExecutor:
         try:
             if on:
                 restored_msg = ""
-                if drv_name == "keithley2400" and hold_entries:
+                if hold_entries:
                     _nid, mode, params, meta = hold_entries[0]
-                    if mode.name == "cc_hold" or "set_I_A" in meta:
-                        target_i = float(meta.get("set_I_A", params.get("current_a", 0.0)))
-                        dev.set_current(target_i)
-                        restored_msg = f" (복원 {target_i:g} A)"
-                    elif mode.name == "dc_bias_hold" or "set_V" in meta:
-                        target_v = float(meta.get("set_V", params.get("voltage_v", 0.0)))
-                        dev.set_voltage(target_v)
-                        restored_msg = f" (복원 {target_v:g} V)"
+                    restored_msg = mode.restore_output(dev, params, meta)
                 dev.output(True)
                 with self._dev_lock:
                     if not self._manual_control_ready or self._active_devices.get(dev_key) is not dev:
@@ -1896,7 +1980,8 @@ class WorkflowExecutor:
         from .bus import BusManager
         from .identity import MappingError
         from .store import guard_cleanup, new_run_id
-        from .modes import DRIVER_ROLES, ModeContext
+        from .binding import check_bindings
+        from .modes import ModeContext
         from .safety import HardLimitError, SafetyGate, WarningAckRequiredError
 
         errors = self.graph.port_errors()
@@ -1904,6 +1989,9 @@ class WorkflowExecutor:
             raise ValueError("\n".join(errors))
         evt = abort_event if abort_event is not None else threading.Event()
         plan = self.graph.compile_plan(self.mode_reg, hybrid_live=hybrid_live)
+        errors = self.graph.dependency_errors(plan)
+        if errors:
+            raise ValueError("\n".join(errors))
         snapshot = plan.snapshot()
         if expected_plan is not None and snapshot != expected_plan:
             raise ValueError("미리보기 이후 실행 계획이 변경되었습니다. 계획을 다시 확인하세요.")
@@ -1916,75 +2004,28 @@ class WorkflowExecutor:
         if not active_nodes:
             raise RuntimeError("실행할 활성 노드가 없습니다 (모든 그룹이 Mute되었거나 노드 없음).")
 
-        # 사전 안전 검증 (for 스윕 값이 있으면 각 값으로도 검증)
-        all_checks = []
-        for node in active_nodes:
-            if node.kind in ("instrument", "control"):
-                drv = str(node.config.get("driver") or "control")
-                mname = str(node.config.get("mode") or "")
-                mode = self.mode_reg.get(drv, mname)
-                params = mode.resolve_params(node.config.get("params"))
-                all_checks.extend(mode.safety_checks(params, drv))
-
-        report = SafetyGate.evaluate(all_checks, self.limits.data)
-        if report.hard_violations:
-            msgs = [v.message() for v in report.hard_violations]
-            raise HardLimitError("절대 상한 초과로 실행 차단됨:\n  - " + "\n  - ".join(msgs))
-        if report.warnings and not ack_warnings:
-            msgs = [w.message() for w in report.warnings]
-            raise WarningAckRequiredError("경고 기준 초과:\n  - " + "\n  - ".join(msgs))
+        report = check_bindings(self.graph, plan, self.drv_reg, self.mode_reg, self.limits,
+                                sim=sim, recipe_registry=recipe_registry)
+        run_params["bindings"] = report.bindings
 
         # 2) 필요한 장비 역할 수집 후 공유 BusManager로 1회 오픈 (주소별 독립 dev_key)
-        req_roles: dict[str, str] = {}
-        bindings: dict[str, str] = {}
-        users: dict[str, list[FlowNode]] = {}
-        optional_users: list[tuple[FlowNode, str]] = []
-        writers: dict[tuple[str | None, int, str], list[tuple[str, int | None]]] = {}
+        req_roles = report.required_roles
+        users = report.users
+        bindings = {}
+        expected_drivers = {}
+        for nid, binding in report.bindings.items():
+            key = node_device_key(self.graph.nodes[nid])[0]
+            expected_drivers[key] = binding["driver"]
+            if binding["address"]:
+                bindings[key] = f"{binding['driver']}@{binding['address']}"
 
-        def claim(node: FlowNode, key: str, channel: int | None = None) -> None:
-            group = node.group_id if node.group_id in self.graph.groups else None
-            batch = writers.setdefault((group, int(node.step_order), key), [])
-            for other, previous in batch:
-                if channel is None or previous is None or channel == previous:
-                    msg = f"제어 충돌: {key} ({other}, {node.id}) — 실행 스텝을 분리하세요."
-                    self._set_status(other, msg)
-                    self._set_status(node.id, msg)
-                    raise RuntimeError(msg)
-            batch.append((node.id, channel))
-
-        for node in active_nodes:
-            if node.kind == "instrument":
-                dev_key, drv, addr = node_device_key(node)
-                users.setdefault(dev_key, []).append(node)
-                mode = self.mode_reg.get(drv, str(node.config.get("mode") or ""))
-                if not getattr(mode, "read_only", False):
-                    channel = None
-                    if self.drv_reg.get(drv).independent_channels:
-                        value = mode.resolve_params(node.config.get("params")).get("channel")
-                        if type(value) is int and value > 0:
-                            channel = value
-                    claim(node, dev_key, channel)
-                role = DRIVER_ROLES.get(drv)
-                if role and dev_key not in req_roles:
-                    req_roles[dev_key] = role
-                if addr:
-                    bindings[dev_key] = f"{drv}@{addr}"
-            elif node.kind == "source" and recipe_registry is not None:
-                rec = recipe_registry.create(str(node.config.get("recipe") or ""))
-                for alias, role in rec.required_roles.items():
-                    users.setdefault(alias, []).append(node)
-                    claim(node, alias)
-                    req_roles.setdefault(alias, role)
-                for alias in rec.optional_roles:
-                    if alias not in rec.required_roles:
-                        optional_users.append((node, alias))
-
-        # Source recipes receive the entire resolved device map. An optional
-        # device supplied by another node is therefore also a potential writer.
-        for node, alias in optional_users:
-            if alias in req_roles:
-                users.setdefault(alias, []).append(node)
-                claim(node, alias)
+        if report.errors:
+            for nid, message in report.errors.items():
+                self._set_status(nid, message)
+            error_type = HardLimitError if report.hard_limit else RuntimeError
+            raise error_type("\n".join(f"{nid}: {msg}" for nid, msg in report.errors.items()))
+        if report.warnings and not ack_warnings:
+            raise WarningAckRequiredError("경고 기준 초과:\n  - " + "\n  - ".join(report.warnings))
 
         bm = BusManager()
         with self._shutdown_lock, self._dev_lock:
@@ -2054,6 +2095,7 @@ class WorkflowExecutor:
             resolving = True
             devices = resolve_devices(
                 required_roles=req_roles,
+                expected_drivers=expected_drivers,
                 registry=self.drv_reg,
                 bus_manager=bm,
                 bench_path=self.bench_path,
@@ -2075,6 +2117,9 @@ class WorkflowExecutor:
                 k: {"driver": d.spec.name, "model": d.spec.model, "address": d.address, "physical_id": d.physical_id}
                 for k, d in devices.items()
             }
+            for nid, binding in report.bindings.items():
+                device_key = node_device_key(self.graph.nodes[nid])[0]
+                binding["address"] = inst_meta[device_key]["address"]
             self.store.create_run(
                 run_id=run_id,
                 recipe="studio_flow",
@@ -2096,6 +2141,12 @@ class WorkflowExecutor:
                     evt.wait(timeout=min(0.05, end - time.monotonic()))
 
             def _run_node(n: FlowNode, loop_vars: dict[str, Any] | None = None, is_free: bool = False) -> None:
+                dep = n.config.get("depends_on")
+                if dep and dep not in self.engine.completed_analysis:
+                    raise RuntimeError(f"{n.id}: 선행 분석 미완료 ({dep})")
+                for edge in self.graph.outgoing(n.id):
+                    self.engine.completed_analysis.discard(edge.dst_node)
+                    self.engine.failed_analysis.discard(edge.dst_node)
                 with summary_lock:
                     attempts[n.id] = attempts.get(n.id, 0) + 1
                     attempt = attempts[n.id]
@@ -2174,18 +2225,10 @@ class WorkflowExecutor:
                 summary["started_batches"].append([n.id for n in batch])
                 pause_set: set[str] = set()
                 if not is_free:
-                    for n in batch:
-                        if n.kind == "instrument":
-                            dk, drv, _addr = node_device_key(n)
-                            if dk:
-                                pause_set.add(dk)
-                            if drv in GPIB_SHARED_DRIVERS:
-                                with self._dev_lock:
-                                    for active_k in self._active_devices:
-                                        if _dev_key_driver(active_k) in GPIB_SHARED_DRIVERS:
-                                            pause_set.add(active_k)
-                if pause_set:
+                    keys = {node_device_key(n)[0] for n in batch if n.kind == "instrument"}
+                    buses = {bus_key(devices[k].address) for k in keys if k in devices}
                     with self._dev_lock:
+                        pause_set = {k for k, dev in self._active_devices.items() if bus_key(dev.address) in buses}
                         self._paused_drivers.update(pause_set)
                 try:
                     errors: list[tuple[str, BaseException]] = []
@@ -2268,7 +2311,12 @@ class WorkflowExecutor:
                 if not block.items:
                     return
 
+                produced = {e.dst_node for _, batch in block.batches() for n in batch
+                            for e in self.graph.outgoing(n.id)}
+
                 def _run_body(cur_vars: dict[str, Any]) -> None:
+                    # A skipped child must not satisfy a prerequisite from an older iteration.
+                    self.engine.completed_analysis.difference_update(produced)
                     for item in block.items:
                         if evt.is_set():
                             raise RuntimeError("실행 중단 요청됨")
@@ -2277,7 +2325,7 @@ class WorkflowExecutor:
                         else:
                             _run_batch(item, loop_vars=cur_vars)
 
-                mode_l = str(grp.loop_mode or "repeat").lower()
+                mode_l = grp.loop_kind
                 if mode_l == "for":
                     vals = _parse_for_values(grp.for_values)
                     if not vals:
@@ -2294,7 +2342,7 @@ class WorkflowExecutor:
                             _wait_interruptible(grp.settle_s)
                 elif mode_l == "while":
                     expr = str(grp.while_expr or "").strip()
-                    max_it = max(1, int(grp.max_iters or 50))
+                    max_it = grp.iteration_limit
                     for idx in range(1, max_it + 1):
                         if evt.is_set():
                             raise RuntimeError("실행 중단 요청됨")
@@ -2309,7 +2357,7 @@ class WorkflowExecutor:
                         if grp.settle_s > 0 and idx < max_it:
                             _wait_interruptible(grp.settle_s)
                 else:
-                    repeats = max(1, int(grp.repeat or 1))
+                    repeats = grp.iteration_limit
                     for rep in range(1, repeats + 1):
                         if evt.is_set():
                             raise RuntimeError("실행 중단 요청됨")
