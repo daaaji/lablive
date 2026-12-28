@@ -605,7 +605,7 @@ class PlanPreviewDialog(QDialog):
         lay.addWidget(self.chk_skip)
 
         btns = QDialogButtonBox()
-        btns.addButton("실행", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.run_button = btns.addButton("실행", QDialogButtonBox.ButtonRole.AcceptRole)
         btns.addButton("취소", QDialogButtonBox.ButtonRole.RejectRole)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
@@ -625,7 +625,11 @@ class PlanPreviewDialog(QDialog):
     def refresh(self) -> None:
         info = self.graph.describe_plan(self.mode_reg)
         self.plan_txt.setPlainText("\n".join(info["lines"]) or "(실행할 노드 없음)")
-        if info["warnings"]:
+        self.run_button.setEnabled(not info["errors"])
+        if info["errors"]:
+            self.warn_lbl.setVisible(True)
+            self.warn_lbl.setText("실행 전 연결 오류\n• " + "\n• ".join(info["errors"]))
+        elif info["warnings"]:
             self.warn_lbl.setVisible(True)
             self.warn_lbl.setText("⚠ 주의:\n• " + "\n• ".join(info["warnings"]))
         else:
@@ -1692,16 +1696,20 @@ class StudioWindow(QMainWindow):
     def start_run(self, ack_warnings: bool = False, skip_preview: bool = False) -> None:
         if self._running:
             return
-        if not ack_warnings and not skip_preview:
-            cur_hash = self.graph.structure_hash()
-            if self._skip_plan_hash != cur_hash:
-                dlg = PlanPreviewDialog(self, self.graph, self.mode_reg)
-                if dlg.exec() != QDialog.DialogCode.Accepted:
-                    return
-                if dlg.order_changed:
-                    self.rebuild_scene()
-                if dlg.chk_skip.isChecked():
-                    self._skip_plan_hash = self.graph.structure_hash()
+        show_preview = not (ack_warnings or skip_preview) and self._skip_plan_hash != self.graph.structure_hash()
+        if show_preview:
+            dlg = PlanPreviewDialog(self, self.graph, self.mode_reg)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            if dlg.order_changed:
+                self.rebuild_scene()
+            if dlg.chk_skip.isChecked():
+                self._skip_plan_hash = self.graph.structure_hash()
+        else:
+            errors = self.graph.port_errors()
+            if errors:
+                QMessageBox.warning(self, "실행 전 연결 오류", "\n".join(errors))
+                return
         for pw in self._plot_widgets.values():
             pw.clear_data()
         for ni in self._node_items.values():

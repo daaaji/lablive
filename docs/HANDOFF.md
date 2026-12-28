@@ -1,6 +1,6 @@
 # Antigravity 개발 인계
 
-2026-12-24 · 기준 커밋 `c614af1` · **P0 모의 회귀 검증(`91/91` 통과) 및 1차 현장 실장비 검증(읽기 전용 6대, `smu`/`smu2`/`pulser` `--off`, `lcr` 정상 기준선, `VI_ERROR_NLISTENERS` 안전 실패, Newport 1936-R `ECHO 1` 수정) 완료. 다음 작업은 현장 잔여 검증(워크플로우 ESTOP·전기적 차단 파형 계측) 또는 `ntfy` 로컬 전송기 / 독립적인 P1 첫 항목이다.**
+2026-12-28 · 기준 커밋 `19b06db` + 작업 트리 · **P1 포트 정적 검사 구현, 전체 모의 회귀 107/107 통과. 다음 작업은 실행 계획 통합이다. ntfy는 보류한다.**
 
 집에서는 모의 장비로 P0부터 P2까지 개발한다. 실장비 검색·연결·출력 명령은 실행하지 않는다. 첫 연구실 방문에서 P0부터 검증하고 결과를 집에서 재현할 테스트에 반영한다. 방문 전에도 독립적인 P1·P2 작업은 진행할 수 있다.
 
@@ -13,19 +13,19 @@
 | `642a0d1` | `run_samples` 트랜잭션 기반 부분 데이터 보존, `SeriesBuffer`, 실패 그룹 경로·종료 결과 기록, `guard_cleanup` 예외 격리 및 `BEGIN IMMEDIATE` 쓰기 일관성 | `tests/test_partial_runs.py` |
 | `b840b65` | 대상 지정 진단 CLI `lablive verify` (`report.json`/`summary.csv`, 잔여 워커 보고), 커밋 후 격리 호출 `LabStore(on_failure=...)` 확장 지점 | `tests/test_verify.py` |
 | `c614af1` | Newport 1936-R 전원 투입 직후 `ECHO 1` 응답 시 `Driver.idn()`에서 `echo_off()` 후 재조회하도록 자동 복구 | `test_newport1936_idn_recovers_from_echo_on` |
-| `chromex250is` | NEO Chromex 250is 드라이버(`QM` 프레이밍, 영구/보정 명령 차단, 0 nm 미이동 `passive` 안전 종료), FT2232H 전용 탐색, `SIM-MONO`, Studio 모드 3종, `spectral_responsivity` 레시피·프리셋 | `tests/test_chromex.py` |
+| `19b06db` | NEO Chromex 250is 드라이버(`QM` 프레이밍, 영구/보정 명령 차단, 0 nm 미이동 `passive` 안전 종료), FT2232H 전용 탐색, `SIM-MONO`, Studio 모드 3종, `spectral_responsivity` 레시피·프리셋 | `tests/test_chromex.py` |
 
-전체 모의 회귀 검증: `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` — 91건 수집 / 91 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`27.146s`). 1차 현장 실장비 검증 결과와 잔여 미검증 범위는 [안전 검증](SAFETY.md)에 있다.
+전체 모의 회귀 검증: `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` — 변경 전 99건 통과, P1 리뷰 반영 후 107건 수집 / 107 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`22.697s`). 1차 현장 실장비 검증 결과와 잔여 미검증 범위는 [안전 검증](SAFETY.md)에 있다.
 
 ## 다음 세션에서 할 일
 
 1. 저장소 루트에서 `git status --short --branch`와 `git log -1 --oneline`으로 로컬 변경과 기준 버전을 확인한다.
 2. **연구실 현장 검증 (1차 완료, 잔여 대기)**:
    - 1차 완료: 6대 읽기 전용 확인, `smu`/`pulser` ON→OFF 및 `smu2` OFF→OFF 확인, Hioki 3532-50 `UNVERIFIED UNKNOWN` 정상 기준선, 빈 주소·전원 OFF `VI_ERROR_NLISTENERS` 안전 실패, Newport 1936-R `ECHO 1` 수정(`c614af1`). 세부 기록은 [안전 검증](SAFETY.md).
-   - 잔여 대기: 워크플로우 실행 중 실장비 ESTOP, 출력 장비(`smu`/`smu2`/`pulser`)의 실제 전기적 차단 파형 계측, 현장 재시작 절차 확인.
+   - 잔여 대기: 워크플로우 실행 중 실장비 ESTOP, 출력 장비(`smu`/`smu2`/`pulser`)의 실제 전기적 차단 파형 계측, 현장 재시작 절차 확인. Chromex 통신·분광 응답 통합은 모의 검증만 완료.
 3. **집에서 이어갈 구현**:
-   - P0 잔여: `LabStore(on_failure=...)`와 연결되는 `ntfy` 로컬 설정·비동기 전송기 및 전송 실패 격리 테스트([SAFETY.md](SAFETY.md)).
-   - 또는 독립적인 **P1 첫 항목**: 포트와 실행 계약, 그룹 라이브러리·인스턴스, 오프라인 검사([WORKFLOWS.md](WORKFLOWS.md)).
+   - P0 보류: `LabStore(on_failure=...)`와 연결되는 `ntfy` 로컬 설정·비동기 전송기 및 전송 실패 격리 테스트([SAFETY.md](SAFETY.md)).
+   - P1 포트 방향·Mute 포함 전체 검사와 Studio 미리보기·건너뛰기 차단 확인 완료(`tests/test_port_contracts.py`, Qt offscreen 모의 실행). 다음은 `FlowGraph.describe_plan()`, `execution_plan()`, `WorkflowExecutor.execute()`의 중첩 그룹·Mute·자유 노드 처리 통합이다. [워크플로우 검증](WORKFLOWS.md) 참조.
 
 저장소 루트에서 테스트가 모의 장비만 사용하는지 확인한 뒤 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v`를 실행한다. 0건 수집은 통과로 처리하지 않는다. 테스트명, 실행 명령, 수집·통과·실패·건너뜀 수, 미검증 범위를 남긴다. Antigravity와 Codex를 병행할 때는 같은 파일의 동시 편집을 피하고 커밋 전 diff를 읽기 전용으로 교차 검토한다.
 
@@ -33,7 +33,7 @@
 
 | 단계 | 다음 변경 단위 | 완료 조건 원본 |
 | --- | --- | --- |
-| P0 | 실장비 검증(`lablive verify --live`) → `ntfy` 로컬 전송기 → 현장 결과 회귀 반영 | [안전 검증](SAFETY.md) |
+| P0 | 실장비 검증(`lablive verify --live`) → 현장 결과 회귀 반영 | [안전 검증](SAFETY.md) |
 | P1 | 포트와 실행 계약 → 기능 기반 장비 연결·그룹·오프라인 검사 → 외부 분석 → 적응형 측정과 실행 기록 | [워크플로우](WORKFLOWS.md) |
 | P2 | 모의 온도 안정화 → 복합 Sweep과 품질 기록 → 부분 기록 보존·새 회차 재시작 및 조합 대조 | [복합 실험](ROADMAP.md) |
 

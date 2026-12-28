@@ -2,6 +2,18 @@
 
 [개발 기록](archive/DEVELOPMENT_LOG.md) · [개발 체크리스트](../IMPROVEMENTS.md)
 
+## 포트와 실행 계약
+
+- [x] 장비 연결 전에 포트 방향·자료형·단위·필수 연결·순환을 검사한다. 저장 후 재개방, 기본 프리셋 7종, 장비 해석 전 차단을 검증했다. `tests/test_port_contracts.py`의 `TestPortContracts` 참조.
+- [x] 간선과 포트 선언에 같은 방향 규칙을 적용한다. math·plot·sink만 입력을 받고 source·instrument·control·math만 출력한다. `test_specs_respect_node_direction_without_edges`
+- [x] Mute는 그룹 실행을 건너뛰지만 다른 그룹에서 들어오는 데이터 전달은 차단하지 않는다. 따라서 그래프 전체를 검사하며 Mute 그룹의 필수 입력 미연결도 실행을 차단한다. `test_muted_group_still_requires_valid_wiring`
+- [x] Studio 미리보기에서 오류가 있으면 실행 버튼을 비활성화하고, 미리보기를 건너뛰어도 버퍼 초기화 전에 차단한다. `test_studio_preview_and_skip_preview_block_invalid_ports`
+- [ ] 중첩 그룹, Mute, 자유 상시·1회 노드의 실행 순서를 한 계획에서 계산하고 미리보기·실행·회차 기록을 대조한다.
+
+`FlowNode.inputs`와 `outputs`에 포트 이름을 두고 `input_specs`와 `output_specs`에 이름별로 `PortSpec`을 선언한다. 예를 들어 `default_iv_flow()`의 `src_iv.meas_V`는 `PortSpec("number", "V", description="측정 전압")`이다. 수신 노드의 `input_specs["in"] = PortSpec("number", "V", required=True)`는 전압으로 선언한 개별 출력만 받는다.
+
+기존 입력은 기본적으로 선택 사항이며 자료형과 단위를 제한하지 않는다. 입력이 특정 자료형이나 단위를 요구하면 출처가 미선언인 연결도 거부한다. 단위는 문자열을 그대로 비교한다. `record`는 행 전체이며 내부 필드와 실제 측정값은 검사하지 않는다. 여러 개별 출력을 `in`으로 보내면 기존처럼 원래 키를 유지한다.
+
 ## 그룹 라이브러리와 인스턴스
 
 - [ ] 선택한 노드를 그룹으로 저장한다. 공개 포트마다 의미·방향·자료형·단위·필수 여부를 선언하고 내부 노드와 포트의 연결을 보존한다.

@@ -17,7 +17,8 @@ import re
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -148,6 +149,21 @@ def eval_math_block(expr_block: str, env: dict[str, Any], default_out: str = "y"
     return computed
 
 
+@dataclass(frozen=True)
+class PortSpec:
+    """Static wire contract. Direction comes from the owning input/output map."""
+    dtype: str = "any"
+    unit: str = ""
+    required: bool = False
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        if self.dtype not in ("any", "record", "number", "bool", "string"):
+            raise ValueError(f"지원하지 않는 포트 자료형: {self.dtype}")
+        if not isinstance(self.required, bool) or not isinstance(self.unit, str):
+            raise ValueError("포트 required는 bool, unit은 문자열이어야 합니다.")
+
+
 @dataclass
 class FlowNode:
     id: str
@@ -160,6 +176,24 @@ class FlowNode:
     outputs: list[str] = field(default_factory=list)
     step_order: int = 1
     group_id: str | None = None
+    input_specs: dict[str, PortSpec] = field(default_factory=dict)
+    output_specs: dict[str, PortSpec] = field(default_factory=dict)
+
+    def has_input(self, key: str) -> bool:
+        return self.kind in ("math", "plot", "sink") and key in (self.inputs or ["in"])
+
+    def has_output(self, key: str) -> bool:
+        return self.kind in ("source", "instrument", "control", "math") and (
+            key == "record" or key in self.outputs
+        )
+
+    def port_contract(self) -> dict[str, Any]:
+        return {
+            "inputs": list(self.inputs),
+            "outputs": list(self.outputs),
+            "input_specs": {k: asdict(v) for k, v in self.input_specs.items()},
+            "output_specs": {k: asdict(v) for k, v in self.output_specs.items()},
+        }
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -169,8 +203,7 @@ class FlowNode:
             "x": float(self.x),
             "y": float(self.y),
             "config": dict(self.config),
-            "inputs": list(self.inputs),
-            "outputs": list(self.outputs),
+            **self.port_contract(),
             "step_order": int(self.step_order),
             "group_id": self.group_id,
         }
@@ -186,6 +219,8 @@ class FlowNode:
             config=dict(d.get("config") or {}),
             inputs=[str(p) for p in (d.get("inputs") or [])],
             outputs=[str(p) for p in (d.get("outputs") or [])],
+            input_specs={k: PortSpec(**v) for k, v in (d.get("input_specs") or {}).items()},
+            output_specs={k: PortSpec(**v) for k, v in (d.get("output_specs") or {}).items()},
             step_order=int(d.get("step_order", 1)),
             group_id=str(d["group_id"]) if d.get("group_id") else None,
         )
@@ -351,6 +386,7 @@ class FlowGraph:
                         "address": n.config.get("address"),
                         "mode": n.config.get("mode"),
                         "recipe": n.config.get("recipe"),
+                        **n.port_contract(),
                         "step_order": int(n.step_order),
                         "group_id": n.group_id,
                     }
@@ -382,6 +418,49 @@ class FlowGraph:
         }
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
+
+    def port_errors(self) -> list[str]:
+        """Validate stream wiring without resolving devices or importing drivers."""
+        errors = []
+        dependencies = TopologicalSorter()
+        connected = set()
+        for e in self.edges:
+            path = f"{e.src_node}.{e.src_port} → {e.dst_node}.{e.dst_port}"
+            src, dst = self.nodes.get(e.src_node), self.nodes.get(e.dst_node)
+            if src is None or dst is None:
+                errors.append(f"{path}: 노드 없음")
+                continue
+            dependencies.add(dst.id, src.id)
+            if not src.has_output(e.src_port):
+                errors.append(f"{path}: 출력 포트 없음")
+                continue
+            if not dst.has_input(e.dst_port):
+                errors.append(f"{path}: 입력 포트 없음")
+                continue
+            connected.add((dst.id, e.dst_port))
+            out = src.output_specs.get(e.src_port, PortSpec())
+            dtype = "record" if e.src_port == "record" else out.dtype
+            target = dst.input_specs.get(e.dst_port, PortSpec())
+            if target.dtype != "any" and dtype != target.dtype:
+                errors.append(f"{path}: 자료형 불일치 ({dtype} → {target.dtype})")
+            if target.unit and out.unit != target.unit:
+                errors.append(f"{path}: 단위 불일치 ({out.unit or '?'} → {target.unit})")
+        for n in self.nodes.values():
+            for key, spec in n.input_specs.items():
+                if not n.has_input(key):
+                    errors.append(f"{n.id}.{key}: 입력 포트 없음")
+                elif spec.required and (n.id, key) not in connected:
+                    errors.append(f"{n.id}.{key}: 필수 입력 미연결")
+            for key, spec in n.output_specs.items():
+                if not n.has_output(key):
+                    errors.append(f"{n.id}.{key}: 출력 포트 없음")
+                elif key == "record" and spec.dtype not in ("any", "record"):
+                    errors.append(f"{n.id}.record: record 자료형 필요")
+        try:
+            dependencies.prepare()
+        except CycleError as exc:
+            errors.append("순환 연결: " + " → ".join(exc.args[1]))
+        return errors
 
     def describe_plan(self, mode_registry: Any = None) -> dict[str, Any]:
         """사전 실행 계획 요약 + 동일 장비/공유 GPIB 버스 충돌 경고 생성."""
@@ -482,6 +561,7 @@ class FlowGraph:
             "free_live": [n.id for n in free_live],
             "free_oneshot": [n.id for n in free_oneshot],
             "warnings": warnings,
+            "errors": self.port_errors(),
             "lines": lines,
         }
 
@@ -587,8 +667,7 @@ class FlowGraph:
             g.add_node(FlowNode.from_dict(nd))
         for ed in data.get("edges") or []:
             e = FlowEdge.from_dict(ed)
-            if e.src_node in g.nodes and e.dst_node in g.nodes:
-                g.edges.append(e)
+            g.edges.append(e)
         return g
 
     def save_json(self, path: str | os.PathLike[str]) -> Path:
@@ -874,6 +953,12 @@ def default_iv_flow() -> FlowGraph:
                 "params": {"i_start": 1e-4, "i_stop": 0.02, "points": 12, "compliance_v": 12.0, "dwell_s": 0.05},
             },
             outputs=["record", "set_I_A", "meas_V", "meas_I_A", "I_pd_A"],
+            output_specs={
+                "set_I_A": PortSpec("number", "A", description="설정 전류"),
+                "meas_V": PortSpec("number", "V", description="측정 전압"),
+                "meas_I_A": PortSpec("number", "A", description="측정 전류"),
+                "I_pd_A": PortSpec("number", "A", description="광전류"),
+            },
         )
     )
     g.add_node(
@@ -1754,6 +1839,9 @@ class WorkflowExecutor:
         from .modes import DRIVER_ROLES, ModeContext
         from .safety import HardLimitError, SafetyGate, WarningAckRequiredError
 
+        errors = self.graph.port_errors()
+        if errors:
+            raise ValueError("\n".join(errors))
         evt = abort_event if abort_event is not None else threading.Event()
         runnable_kinds = {"instrument", "control", "source"}
 
