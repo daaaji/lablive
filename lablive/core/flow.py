@@ -298,6 +298,7 @@ class ExecutionPlan:
         return {
             "hybrid_live": self.hybrid_live,
             "math": self.references.snapshot,
+            "postprocess": self.references.postprocess,
             "param_bindings": {k: binding.snapshot() for k, binding in self.references.parameters.items()},
             "free_live": [n.id for block in self.blocks if block.group is None
                           for _, batch in block.batches() for n in batch if n.id in self.live_ids],
@@ -576,7 +577,8 @@ class FlowGraph:
                     lines.append(f"{pad}  ├─ {label} {key} ← {sources} (스텝 완료 후)")
 
             if g:
-                lines.append(f"{pad}그룹 #{g.order} {g.title} — {_loop_label(g)}")
+                label = "후처리 그룹" if g.id in plan.references.postprocess else "그룹"
+                lines.append(f"{pad}{label} #{g.order} {g.title} — {_loop_label(g)}")
             else:
                 lines.append("[자유 노드]")
             show_math(("enter", g.id if g else None))
@@ -903,7 +905,7 @@ class FlowEngine:
                     continue
             self._process_node(dst, forwarded, callbacks, depth + 1, live=live)
 
-    def finish_step(self, event, loop_vars, *, skipped_sources=()):
+    def finish_step(self, event, loop_vars, *, skipped_sources=(), abort=None):
         self.set_loop_vars(loop_vars)
         unavailable = set(skipped_sources)
         for key in self.references.after.get(event, ()):
@@ -914,6 +916,8 @@ class FlowEngine:
                 continue
             variables = self.variables
             try:
+                if abort is not None and abort.is_set():
+                    raise VariableError("CANCELLED", key)
                 spec = self.references.http.get(key)
                 if spec:
                     # Acquisition workers have joined. Never wait under the engine lock.
@@ -930,29 +934,44 @@ class FlowEngine:
                             self.history.record(key, values, self.loop_vars, callbacks)
                         self._fan_out(key, values, callbacks, depth=0)
                 else:
-                    with self._delivery() as callbacks:
+                    with self._state_lock:
                         data = {}
-                        for src, field in sorted(self.references.fields[key]):
-                            variables.resolve(src, field)
+                        fields = {(src, field): variables.resolve(src, field)
+                                  for src, field in sorted(self.references.fields[key])}
                         for edge in self.graph.incoming(key):
                             if edge.src_port == "record":
                                 data.update(variables.require(edge.src_node))
                             else:
                                 data[edge.src_port] = variables.resolve(edge.src_node, edge.src_port)
-                        self._process_node(self.graph.nodes[key], data, callbacks, 0, step=True)
+                        node = self.graph.nodes[key]
+                    # Only the frozen inputs are needed during evaluation. Let Hold polls
+                    # deliver live samples while the local formula is running.
+                    try:
+                        computed = eval_math_block(str(node.config.get("expr") or ""), {**data, **loop_vars},
+                                                   str(node.config.get("out_name") or "y"),
+                                                   resolve=lambda src, field: fields[src, field], abort=abort)
+                    except Exception as exc:
+                        if self.error_callback:
+                            self.error_callback(key, str(exc))
+                        raise
+                    with self._delivery() as callbacks:
+                        if variables is not self.variables or (abort is not None and abort.is_set()):
+                            raise VariableError("CANCELLED", key)
+                        self._process_node(node, data, callbacks, 0, step=True, computed=computed)
             except Exception as exc:
                 code = variables.fail(key, exc)
                 raise VariableError(code, f"{key}: {exc}", node_id=key) from exc
 
-    def _process_node(self, node, data, callbacks, depth, *, live=False, step=False):
+    def _process_node(self, node, data, callbacks, depth, *, live=False, step=False, computed=None):
         if node.kind == "math":
             expr = str(node.config.get("expr") or "")
             out_name = str(node.config.get("out_name") or "y")
             win = max(1, int(node.config.get("window") or 1))
             merged = dict(data)
             try:
-                local = data if live else {**data, **self.loop_vars}
-                computed = self.variables.calculate(expr, local, out_name)
+                if computed is None:
+                    local = data if live else {**data, **self.loop_vars}
+                    computed = self.variables.calculate(expr, local, out_name)
                 if not computed:
                     raise VariableError("MISSING", node.id)
                 for k, v in computed.items():
@@ -2126,7 +2145,9 @@ class WorkflowExecutor:
             bm.emergency_cancel_all(latch=True)
 
         def _emit(nid: str, record: dict[str, Any], *, live=False, invocation=None):
-            seq = self.store.save_sample(run_id, nid, record)
+            # Hold samples must not be folded into the next acquisition attempt.
+            stream = f"live:{nid}" if live and nid in plan.references.raw_sources else nid
+            seq = self.store.save_sample(run_id, stream, record)
             if invocation is not None:
                 invocation.setdefault("first_sample", seq)
                 invocation["last_sample"] = seq
@@ -2306,6 +2327,9 @@ class WorkflowExecutor:
                             suffix = f"_{attempt}" if attempt > 1 else ""
                             invocation["series_id"] = self.store.add_series(
                                 run_id, f"{n.id}_{mode_name}{suffix}", cols, trows, stream=n.id)
+                    elif n.id in plan.references.raw_sources and "first_sample" in invocation:
+                        suffix = f"_{attempt}" if attempt > 1 else ""
+                        invocation["series_id"] = self.store.seal_stream(run_id, n.id, f"raw_{n.id}{suffix}")
                 elif n.kind == "source" and recipe_registry is not None:
                     rec = recipe_registry.create(str(n.config.get("recipe") or ""))
                     from .recipe import RunContext
@@ -2438,7 +2462,7 @@ class WorkflowExecutor:
 
                 if not evt.is_set():
                     self.engine.variables.commit_batch()
-                    self.engine.finish_step(("batch", batch[0].id), _expression_vars(loop_vars))
+                    _finish_step(("batch", batch[0].id), _expression_vars(loop_vars))
 
             def _poll_once_dict(items_dict: list[tuple[str, tuple[str, Any, dict[str, Any], dict[str, Any]]]]) -> None:
                 for nid, (drv_name, mode, params, meta) in items_dict:
@@ -2511,8 +2535,8 @@ class WorkflowExecutor:
                         summary.setdefault("skipped_groups", []).append(grp.id)
                         self.log(f"[건너뜀] {grp.title}")
                     if not evt.is_set():
-                        self.engine.finish_step(("exit", grp.id), _expression_vars(loop_vars),
-                                                skipped_sources=() if selected else plan.references.owned[grp.id])
+                        _finish_step(("exit", grp.id), _expression_vars(loop_vars),
+                                     skipped_sources=() if selected else plan.references.owned[grp.id])
                 except Exception as exc:
                     if not failures:
                         key = "cancellation" if evt.is_set() else "failure"
@@ -2537,7 +2561,7 @@ class WorkflowExecutor:
 
                 def _run_body(cur_vars: dict[str, Any]) -> None:
                     self.engine.invalidate(plan.references.owned[grp.id])
-                    self.engine.finish_step(("enter", grp.id), _expression_vars(cur_vars))
+                    _finish_step(("enter", grp.id), _expression_vars(cur_vars))
                     for item in block.items:
                         if evt.is_set():
                             raise RuntimeError("실행 중단 요청됨")
@@ -2605,6 +2629,39 @@ class WorkflowExecutor:
 
             live_poll_dt = max(0.01, float(keep_alive_poll_s if keep_alive_poll_s is not None else 0.2))
             poll_free = threading.Event()
+            poll_analysis = threading.Event()
+            poll_cycle = threading.Lock()
+
+            def _ensure_polling():
+                nonlocal poll_thread
+                if poll_thread is None:
+                    poll_thread = threading.Thread(target=_bg_poll, daemon=True)
+                    poll_thread.start()
+
+            def _finish_step(event, env, *, skipped_sources=()):
+                keys = plan.references.after.get(event)
+                if not keys:
+                    self.engine.set_loop_vars(env)
+                    return
+                with self._dev_lock:
+                    monitor = any(mode.supports_poll for _, mode, _, _ in self._hold_nodes.values())
+                if monitor:
+                    _ensure_polling()
+                    poll_analysis.set()
+                try:
+                    self.engine.finish_step(event, env, skipped_sources=skipped_sources, abort=evt)
+                finally:
+                    if monitor:
+                        poll_analysis.clear()
+                # On success drain the last poll before reserving a bus. On failure
+                # go directly to cancellation and shutdown, even if a poll is blocked.
+                if monitor:
+                    while not evt.is_set():
+                        if poll_cycle.acquire(timeout=0.05):
+                            poll_cycle.release()
+                            break
+                if evt.is_set():
+                    raise VariableError("CANCELLED", keys[-1], node_id=keys[-1])
 
             def _bg_poll() -> None:
                 while not poll_stop.is_set() and not evt.is_set():
@@ -2612,30 +2669,31 @@ class WorkflowExecutor:
                     stability.wake.clear()
                     if poll_stop.is_set() or evt.is_set():
                         break
-                    sources = stability.sources()
-                    with self._dev_lock:
-                        if poll_free.is_set():
-                            sources.update(self._free_live_nodes)
-                        items = [(nid, entry) for nid, entry in self._hold_nodes.items() if nid in sources]
-                    _poll_once_dict(items)
+                    with poll_cycle:
+                        sources = stability.sources()
+                        with self._dev_lock:
+                            if poll_free.is_set():
+                                sources.update(self._free_live_nodes)
+                            if poll_analysis.is_set():
+                                sources.update(nid for nid, (_, mode, _, _) in self._hold_nodes.items()
+                                               if mode.supports_poll)
+                            items = [(nid, entry) for nid, entry in self._hold_nodes.items() if nid in sources]
+                        _poll_once_dict(items)
 
             if snapshot["wait_until"]:
-                poll_thread = threading.Thread(target=_bg_poll, daemon=True)
-                poll_thread.start()
+                _ensure_polling()
 
             for block in plan.blocks:
                 if block.group is not None:
                     _exec_group(block, {})
                     continue
-                self.engine.finish_step(("enter", None), {})
+                _finish_step(("enter", None), {})
                 for _, batch in block.batches():
                     _run_batch(batch, is_free=True)
 
                 if hybrid_live and self._free_live_nodes and not evt.is_set():
                     poll_free.set()
-                    if poll_thread is None:
-                        poll_thread = threading.Thread(target=_bg_poll, daemon=True)
-                        poll_thread.start()
+                    _ensure_polling()
 
             if hybrid_live:
                 # 3d) 그룹 완료 후 자유 상시 노드 또는 수동 유지가 있으면 중단까지 계속 유지

@@ -162,10 +162,12 @@ def statements(text, default_out="y"):
             raise ValueError("수식 또는 단일 이름 대입만 허용합니다.")
 
 
-def eval_math_block(expr_block, env, default_out="y", *, resolve=None):
+def eval_math_block(expr_block, env, default_out="y", *, resolve=None, abort=None):
     local = dict(env)
     computed = {}
     for key, tree in statements(expr_block, default_out):
+        if abort is not None and abort.is_set():
+            raise VariableError("CANCELLED", key)
         local[key] = computed[key] = _evaluate(tree, local, resolve)
     return computed
 

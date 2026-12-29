@@ -23,6 +23,8 @@ class ReferencePlan:
         self.parameter_errors = {}
         self.after = defaultdict(list)
         self.step_math = set()
+        self.postprocess = {}
+        self.raw_sources = set()
         self.owned = defaultdict(set)
         self.aliases = {}
         self.snapshot = {}
@@ -152,7 +154,11 @@ class ReferencePlan:
             check(key, refs[key] | named_inputs)
             if not inputs:
                 continue  # disconnected streaming draft
-            step = bool(key in self.http or refs[key] or len(inputs) > 1 or inputs & self.step_math
+            # A leaf group with only analysis/display nodes runs at its own entry,
+            # even for a single wire that would otherwise stream during acquisition.
+            owner = node.group_id
+            post = owner is not None and owner in self.groups and not self.boundaries[owner]
+            step = bool(post or key in self.http or refs[key] or len(inputs) > 1 or inputs & self.step_math
                         or node.config.get("evaluation") == "step")
             if not inputs <= self.positions.keys():
                 if step:
@@ -165,6 +171,8 @@ class ReferencePlan:
                 self.stream_outputs[stream_roots[key]].add(key)
             else:
                 self.step_math.add(key)
+                if post:
+                    self.postprocess.setdefault(owner, []).append(key)
                 # Explicit group ownership lifts child results to the child's exit.
                 pos = self._completion(node, pos)
                 for src in inputs & self.step_math:
@@ -188,6 +196,18 @@ class ReferencePlan:
                 for name in sorted(names[key] - self.loops[event]):
                     if sum(_has_field(graph.nodes[k], name) for k in wired[key]) > 1:
                         self.errors.append(f"{key}: 중복 입력 {name}, node_id.field 사용 필요")
+
+        # Follow intermediate Math nodes back to their original acquisition streams.
+        pending = [key for keys in self.postprocess.values() for key in keys]
+        visited = set()
+        while pending:
+            key = pending.pop()
+            if key not in visited:
+                visited.add(key)
+                if key in deps:
+                    pending.extend(deps[key])
+                else:
+                    self.raw_sources.add(key)
 
         for key, binding in self.parameters.items():
             check(key, binding.refs)

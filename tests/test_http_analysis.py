@@ -13,10 +13,11 @@ from unittest.mock import patch
 
 from extras.iv_analyzer import analyze, response
 from lablive.core.driver import DriverRegistry
-from lablive.core.flow import FlowEngine, FlowGraph, FlowGroup, WorkflowExecutor, offline_iv_flow
+from lablive.core.flow import FlowEngine, FlowGraph, FlowGroup, FlowNode, WorkflowExecutor, offline_iv_flow
 from lablive.core.modes import ModeRegistry
 from lablive.core.safety import LimitsStore
 from lablive.core.store import LabStore
+from lablive.core.variables import eval_math_block
 
 
 def stalled_process(pipe):
@@ -95,6 +96,209 @@ class TestHttpAnalysis(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.enable(server.server_port)
+
+    def postprocess_group(self, hold=False):
+        self.graph.groups["gate"].order = 3
+        self.graph.add_group(FlowGroup("post", "Analysis", order=2))
+        self.graph.nodes["analysis"].group_id = "post"
+        if hold:
+            for key in ("iv", "sweep"):
+                self.graph.nodes[key].config["address"] = "GPIB0::24::INSTR"
+            self.graph.nodes["iv"].step_order = 2
+            self.graph.add_node(FlowNode("bias", "instrument", "Bias", group_id="measure",
+                                         outputs=["meas_V"], config={
+                                             "driver": "keithley2400", "mode": "dc_bias_hold",
+                                             "address": "GPIB0::25::INSTR",
+                                             "params": {"voltage_v": 1, "settle_s": 0}}))
+
+    def test_postprocess_single_wire_and_repeated_group(self):
+        self.postprocess_group()
+        self.graph.groups["post"].repeat = 2
+        self.cfg["expr"] = "abs_V = abs(meas_V)\nfound = abs_V > 0"
+        info = self.graph.describe_plan(self.modes)
+        self.assertFalse(info["errors"])
+        self.assertIn("후처리 그룹", " ".join(info["lines"]))
+        self.assertEqual(info["execution_plan"]["postprocess"], {"post": ["analysis"]})
+        self.assertEqual(info["execution_plan"]["math"]["analysis"]["event"], ["enter", "post"])
+        rid, _, status = self.executor().execute(sim=True, expected_plan=info["execution_plan"])
+        self.assertEqual(status, "completed")
+        records = self.store.get_analysis(rid)
+        self.assertEqual([r["values"]["abs_V"] for r in records], [0.5, 0.5])
+        self.assertEqual([r["evaluation"] for r in records], ["step", "step"])
+        self.output.assert_called_once()
+
+    def test_postprocess_storage_failure_blocks_analysis(self):
+        self.postprocess_group()
+        with patch.object(self.store, "seal_stream", side_effect=OSError("disk error")), \
+                patch("lablive.core.http_analysis._post") as request:
+            self.enable(8765)
+            with self.assertRaisesRegex(RuntimeError, "disk error"):
+                self.executor().execute(sim=True)
+        request.assert_not_called()
+        self.output.assert_not_called()
+        run, = self.store.list_runs()
+        partial, = self.store.get_series(run["id"])
+        self.assertEqual((run["status"], partial["name"], len(partial["rows"])), ("failed", "partial_iv", 2))
+
+    def test_postprocess_raw_visible_before_failed_response(self):
+        self.postprocess_group()
+        seen = []
+
+        def reject(req):
+            seen.extend(LabStore(self.root / "runs.db").get_series(req["run_id"]))
+            return {}
+
+        self.serve(reject)
+        with self.assertRaisesRegex(RuntimeError, "INVALID_RESPONSE"):
+            self.executor().execute(sim=True)
+        store = LabStore(self.root / "runs.db")
+        run, = store.list_runs()
+        raw, = seen
+        self.assertGreater(raw["id"], 0)
+        self.assertEqual([r[raw["columns"].index("meas_V")] for r in raw["rows"]], [0.1, -0.5])
+        self.assertEqual(store.get_series(run["id"]), seen)
+        self.assertEqual(run["summary"]["node_runs"][0]["series_id"], raw["id"])
+        self.assertEqual(run["summary"]["failure"]["group_path"], ["post"])
+        self.output.assert_not_called()
+
+    def test_postprocess_hold_poll_and_estop(self):
+        self.postprocess_group(hold=True)
+        entered, polled, release = threading.Event(), threading.Event(), threading.Event()
+
+        def slow(req):
+            entered.set()
+            release.wait(8)
+            return response(req)
+
+        self.serve(slow)
+        self.enable(self.cfg["http_analysis"]["port"], 10)
+        ex = self.executor()
+        mode = self.modes.get("keithley2400", "dc_bias_hold")
+        original = mode.poll_once
+
+        def poll(ctx, meta, is_on):
+            result = original(ctx, meta, is_on=is_on)
+            if entered.is_set() and is_on:
+                polled.set()
+            return result
+
+        with patch.object(mode, "poll_once", side_effect=poll), ThreadPoolExecutor(2) as pool:
+            future = pool.submit(ex.execute, sim=True)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertTrue(polled.wait(2))
+                pool.submit(ex.emergency_stop).result(timeout=2)
+                with self.assertRaisesRegex(RuntimeError, "CANCELLED"):
+                    future.result(timeout=2)
+            finally:
+                release.set()
+        run, = self.store.list_runs()
+        self.assertEqual(run["status"], "aborted")
+        self.assertEqual(run["summary"]["shutdown"]["keithley2400@GPIB0::25::INSTR"], "verified_off")
+        self.assertEqual(self.store.get_analysis(run["id"]), [])
+        self.assertNotIn("analysis", ex.engine.variables.records)
+        self.output.assert_not_called()
+
+    def test_postprocess_local_math_allows_live_delivery_and_abort(self):
+        self.postprocess_group(hold=True)
+        entered, polled, abort = threading.Event(), threading.Event(), threading.Event()
+        ex = self.executor()
+
+        def local(*args, **kwargs):
+            entered.set()
+            if not polled.wait(2):
+                raise TimeoutError("Hold delivery blocked by local analysis")
+            abort.set()
+            return eval_math_block(*args, **kwargs)
+
+        def poll(ctx, meta, is_on):
+            if entered.is_set():
+                ctx.emit({"meas_V": 99.0})
+                polled.set()
+
+        mode = self.modes.get("keithley2400", "dc_bias_hold")
+        with patch.object(mode, "poll_once", side_effect=poll), \
+                patch("lablive.core.flow.eval_math_block", side_effect=local), \
+                self.assertRaisesRegex(RuntimeError, "CANCELLED"):
+            ex.execute(sim=True, abort_event=abort)
+        run, = self.store.list_runs()
+        self.assertEqual(run["status"], "aborted")
+        self.assertEqual(run["summary"]["cancellation"]["code"], "CANCELLED")
+        self.assertNotIn("failure", run["summary"])
+        self.assertEqual(self.store.get_analysis(run["id"]), [])
+        self.output.assert_not_called()
+
+    def test_postprocess_drains_hold_poll_before_next_output(self):
+        self.postprocess_group(hold=True)
+        entered, polling, release = threading.Event(), threading.Event(), threading.Event()
+        published = threading.Event()
+
+        def reply(req):
+            entered.set()
+            polling.wait(3)
+            return response(req)
+
+        def poll(ctx, meta, is_on):
+            if entered.is_set():
+                polling.set()
+                release.wait(5)
+                ctx.emit({"meas_V": 99.0})
+
+        self.serve(reply)
+        ex = self.executor()
+        mode = self.modes.get("keithley2400", "dc_bias_hold")
+        fan_out = ex.engine._fan_out
+
+        def observe(key, *args, **kwargs):
+            fan_out(key, *args, **kwargs)
+            if key == "analysis":
+                published.set()
+
+        with patch.object(mode, "poll_once", side_effect=poll), \
+                patch.object(ex.engine, "_fan_out", side_effect=observe), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(ex.execute, sim=True)
+            try:
+                self.assertTrue(polling.wait(3))
+                self.assertTrue(published.wait(2))
+                self.output.assert_not_called()
+            finally:
+                release.set()
+            rid, _, status = future.result(timeout=3)
+        self.assertEqual(status, "completed")
+        self.output.assert_called_once()
+        self.assertEqual(self.store.get_analysis(rid)[0]["values"]["abs_V"], 0.5)
+
+    def test_postprocess_hold_failure_interrupts_http(self):
+        self.postprocess_group(hold=True)
+        entered, release = threading.Event(), threading.Event()
+
+        def slow(req):
+            entered.set()
+            release.wait(8)
+            return response(req)
+
+        def fail(ctx, meta, is_on):
+            if entered.is_set():
+                raise TimeoutError("bias lost")
+
+        self.serve(slow)
+        mode = self.modes.get("keithley2400", "dc_bias_hold")
+        with patch.object(mode, "poll_once", side_effect=fail), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.executor().execute, sim=True)
+            try:
+                self.assertTrue(entered.wait(3))
+                with self.assertRaisesRegex(RuntimeError, "bias lost"):
+                    future.result(timeout=2)
+            finally:
+                release.set()
+        run, = self.store.list_runs()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["summary"]["failure"]["node_id"], "bias")
+        self.assertEqual(run["summary"]["failure"]["code"], "TIMEOUT")
+        self.assertNotIn("cancellation", run["summary"])
+        self.assertEqual(run["summary"]["http_analysis"][0]["status"], "CANCELLED")
+        self.assertEqual(run["summary"]["shutdown"]["keithley2400@GPIB0::25::INSTR"], "verified_off")
+        self.output.assert_not_called()
 
     def test_process_parity_and_unavailable(self):
         child = subprocess.Popen([sys.executable, "-B", "extras/iv_analyzer.py", "--port", "0"],

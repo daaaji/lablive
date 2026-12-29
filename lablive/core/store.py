@@ -227,6 +227,29 @@ class LabStore:
             self._mark_saved(conn, run_id, "sample", stream, seq)
             return seq
 
+    @staticmethod
+    def _copy_samples(conn, run_id, stream, name):
+        samples = [json.loads(r[0]) for r in conn.execute(
+            "SELECT payload FROM run_samples WHERE run_id=? AND stream=? ORDER BY seq",
+            (run_id, stream))]
+        if not samples:
+            return None
+        columns, rows = _sample_table(samples)
+        cur = conn.execute("INSERT INTO series (run_id, name, columns_json, rows_json) VALUES (?, ?, ?, ?)",
+                           (run_id, name, json.dumps(columns), json.dumps(rows)))
+        return cur.lastrowid
+
+    def seal_stream(self, run_id: str, stream: str, name: str) -> int:
+        """Commit emit-only step data before releasing the acquisition worker."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            sid = self._copy_samples(conn, run_id, stream, name)
+            if sid is None:
+                raise RuntimeError(f"저장할 원본 표본 없음: {stream}")
+            count = conn.execute("DELETE FROM run_samples WHERE run_id=? AND stream=?", (run_id, stream)).rowcount
+            self._mark_saved(conn, run_id, "series", name, count)
+            return sid
+
     def save_analysis(self, run_id, records):
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -256,13 +279,7 @@ class LabStore:
                 # add_series already consumed streams returned as rows. Keep the
                 # remaining emit-only samples under their original device keys.
                 for stream in preserve_streams:
-                    samples = [json.loads(r[0]) for r in conn.execute(
-                        "SELECT payload FROM run_samples WHERE run_id=? AND stream=? ORDER BY seq",
-                        (run_id, stream))]
-                    if samples:
-                        columns, rows = _sample_table(samples)
-                        conn.execute("INSERT INTO series (run_id, name, columns_json, rows_json) VALUES (?, ?, ?, ?)",
-                                     (run_id, f"raw_{stream}", json.dumps(columns), json.dumps(rows)))
+                    self._copy_samples(conn, run_id, stream, f"raw_{stream}")
                 conn.execute("DELETE FROM run_samples WHERE run_id=?", (run_id,))
                 if (result.get("last_saved") or {}).get("kind") == "sample":
                     result.pop("last_saved")
