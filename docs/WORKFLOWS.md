@@ -214,10 +214,24 @@ While 조건과 Math 수식에서 `node_id.field`로 선언된 수치 출력을 
   - 건너뛴 그룹의 종료 시점에 배정된 상위 Math 중 생략된 입력에 의존하는 계산은 제외하고 독립적인 계산은 실행한다. `test_branch_skipped_exit_runs_independent_parent_math`
   - 분기 밖의 후속 그룹은 계속 실행되며 기존 Hold도 유지된다. 판정에 따라 차단할 출력은 모두 If 안에 둔다.
 - [x] V*와 폭 ΔV로 계산한 양 끝점, 간격, 포인트 수를 명령 전 검증했다. 단위 불일치·NaN·무한대·역전 범위·장비 또는 시료 한도 초과 시 후속 Sweep 및 같은 배치의 병렬 장비가 시작되지 않는다. `test_invalid_design_before_open`, `test_invalid_results_block_entire_output_batch`, `test_runtime_step_and_local_limits`, `test_adaptive_sweep_per_iteration_and_sqlite`
-- [ ] 워크플로우 전체와 그룹·드라이버 버전, 장비 매핑, 원본 데이터 참조, 분석값, 실제 적용한 파라미터를 실행별로 저장한다. 라이브러리 변경 후에도 과거 실행 조건을 조회할 수 있어야 한다.
+- [x] 회차별로 전체 그래프, 그룹·드라이버 버전, 장비 매핑, 원본 참조, 분석값과 적용 설정을 저장했다. 라이브러리 갱신 후 조회, 중간 실패와 플러그인 없는 복사를 검증했다. `tests/test_workflow_snapshot.py`, `test_process_parity_and_unavailable`
 - [ ] 스텝 원본을 저장한 뒤 후처리 그룹을 실행한다. 분석 중에도 필요한 Hold 감시와 중단 요청이 동작하고 분석 실패 후 원본을 다시 읽을 수 있어야 한다.
 - [ ] 읽기 전용 타임라인에서 노드별 대기·실행·종료 시각, 버스 점유, 판정, 중단 원인을 확인한다.
 - [ ] 기존 동작을 테스트로 고정한 뒤 `lablive/core/flow.py`의 그래프 정의·검증·실행·기록 책임을 단계별로 분리한다.
+
+### 실행 스냅샷 조회
+
+`lablive runs show <회차ID>`는 해당 데이터 폴더의 SQLite만 읽는다. 현재 사용자 드라이버, 레시피, 그룹 라이브러리를 불러오지 않는다. 모의 실행은 같은 `--home`을 지정한다. 기본 모의 폴더를 사용했다면 그 폴더를 직접 지정한다.
+
+- `params.workflow_snapshot.graph`는 실행 시작 시 복사한 전체 워크플로우다. 그룹의 라이브러리 이름과 버전, 수식, 창 크기, HTTP 설정, 분기, 배선과 배치를 포함한다. `params.execution_plan`에서 실행 순서와 참조를 확인한다.
+- `params.bindings`와 `params.device_roles`는 노드와 장비를 연결한다. `instruments`에는 실제 주소, 물리 식별자, 해당 드라이버의 한도와 레지스트리 로드 시점의 YAML·Python 훅 SHA-256을 남긴다. 선언된 버전이 없는 내장 드라이버는 LabLive 버전을 사용한다. 사용자 드라이버의 미지정 버전은 빈 문자열이다.
+- `summary.node_runs`에서 노드 ID와 1부터 시작하는 시도 번호로 기본값·반복·동적 설정을 반영해 모드나 레시피에 전달한 파라미터와 성공 여부를 찾는다. 장비의 실제 출력 확인은 별도 검증 대상이다. 동적 입력은 `applied_params`, 성공한 실시간 변경은 `live_updates`에 남는다.
+- `analysis_results`는 실행 중 확정한 단계별 Math·HTTP 결과와 스트림 수식의 표본별 계산값이다. 화면 갱신용 백그라운드 폴링 계산은 제외한다. `inputs`의 `attempt`·`sample`은 해당 노드 실행과 입력 표본 순서이고 `analysis_seq`는 선행 계산 번호다. HTTP 전체 표본 수와 응답은 `summary.http_analysis`에 남는다. 분석값은 128건씩 기록하고 종료 시 나머지를 저장하므로 프로세스 강제 종료 시 미저장분이 있을 수 있다.
+- 분석값 중간 저장이 실패하면 경고를 남기고 측정과 원본 기록을 계속한다. 메모리 사용량을 제한하기 위해 가장 최근에 실패한 128건 한 묶음만 종료 시 한 번 재시도한다. 재시도 결과와 관계없이 마지막 128건 미만의 분석값도 별도로 저장한다. 원본 저장 자체의 오류는 기존처럼 측정 실패로 처리한다.
+- `summary.analysis_count`는 계산 건수다. 종료 시 SQLite에 남은 건수와 다르면 `summary.analysis_saved`가 거짓이다. 측정이 완료돼도 분석 결과에 누락이 있을 수 있으므로 이 값도 확인한다. `test_midrun_analysis_failure_preserves_acquisition_and_tail`에서 일시적 오류와 재시도 실패를 검증했다.
+- `summary.raw_data`는 같은 회차의 표·파형 ID와 미완료 스트림을 가리킨다. 노드의 `series_id` 또는 레시피의 `data_refs`로 대응시킨다. 표로 반환하지 않은 측정값은 정상 종료 시 `raw_<stream>`, 실패·중단 시 `partial_<stream>`으로 조회한다. 장비의 `first_sample`과 `last_sample`은 저장 스트림 안의 1부터 시작하는 표본 번호다.
+
+`--workflow-out copy.json`을 붙이면 당시 그래프만 새 파일에 복사한다. 기존 파일은 덮어쓰지 않는다. 스냅샷 도입 전 회차도 조회할 수 있으나 누락된 그래프는 복원하지 않는다. 복사본에는 플러그인 코드나 원본 측정 데이터가 포함되지 않는다. 재실행 전 현재 장비와 한도를 다시 검사한다.
 
 ## 외부 분석 노드와 IPC
 

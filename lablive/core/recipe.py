@@ -95,6 +95,7 @@ class RunContext:
     _recipe_registry: RecipeRegistry | None = None
     _step_counter: int = 0
     stream_prefix: str = ""
+    data_refs: list[dict[str, Any]] | None = None
 
     def series_buffer(self, name: str, columns: list[str]) -> SeriesBuffer:
         return SeriesBuffer(self, name, columns)
@@ -103,7 +104,10 @@ class RunContext:
         self.store.save_sample(self.run_id, self.stream_prefix + name, data)
 
     def add_series(self, name: str, columns: list[str], rows: list[list[Any]]) -> int:
-        return self.store.add_series(self.run_id, name, columns, rows, stream=self.stream_prefix + name)
+        sid = self.store.add_series(self.run_id, name, columns, rows, stream=self.stream_prefix + name)
+        if self.data_refs is not None:
+            self.data_refs.append({"kind": "series", "id": sid, "name": name})
+        return sid
 
     def add_waveform(
         self,
@@ -114,7 +118,10 @@ class RunContext:
         y_label: str = "y",
         meta: dict[str, Any] | None = None,
     ) -> int:
-        return self.store.add_waveform(self.run_id, name, x, y, x_label=x_label, y_label=y_label, meta=meta)
+        wid = self.store.add_waveform(self.run_id, name, x, y, x_label=x_label, y_label=y_label, meta=meta)
+        if self.data_refs is not None:
+            self.data_refs.append({"kind": "waveform", "id": wid, "name": name})
+        return wid
 
     def emit(self, topic: str, data: dict[str, Any], *, stream: str | None = None,
              already_saved: bool = False) -> None:

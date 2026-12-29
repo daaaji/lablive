@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import os
@@ -117,6 +118,9 @@ class DriverSpec:
     is_user: bool = False
     independent_channels: bool = False
     manual_output: bool = False
+    version: str = ""
+    yaml_sha256: str = ""
+    hook_sha256: str = ""
 
 
 class BaseDriver:
@@ -255,7 +259,8 @@ class DriverRegistry:
         return self
 
     def _load_one(self, yaml_path: Path, is_user: bool) -> None:
-        raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+        content = yaml_path.read_bytes()
+        raw = yaml.safe_load(content.decode("utf-8")) or {}
         if not isinstance(raw, dict) or not raw.get("name"):
             raise ValueError("YAML에 name 필드가 필요함")
         hook_name = str(raw.get("hook_class") or "Driver")
@@ -279,6 +284,9 @@ class DriverRegistry:
             source_path=str(yaml_path),
             hook_cls=hook_cls or BaseDriver,
             is_user=is_user,
+            version=str(raw.get("version") or ""),
+            yaml_sha256=hashlib.sha256(content).hexdigest(),
+            hook_sha256=hashlib.sha256(py_path.read_bytes()).hexdigest() if py_path.is_file() else "",
             independent_channels=raw.get("independent_channels") is True,
             manual_output=raw.get("manual_output") is True,
         )

@@ -53,9 +53,12 @@ lablive limits set keithley2400 current_A --warn 0.15 --hard 0.5 --operator kim 
 lablive limits log                                  # 상한 변경·경고 확인 감사 로그
 lablive runs list                                   # SQLite 회차 목록
 lablive runs show latest                            # 최신 회차 상세 및 하위 단계 조회
+lablive runs show latest --workflow-out copy.json   # Studio 실행 당시 그래프를 새 파일에 복사
 lablive export latest -o out.xlsx --format xlsx     # 최신 회차(자식 포함) 다중 시트 내보내기
 lablive estop --sim                                 # 모의 Hioki의 종료 상태가 미확인이므로 종료 코드 1
 ```
+
+Studio 회차의 파라미터와 분석값, 원본 표·파형 연결은 [실행 스냅샷 조회](WORKFLOWS.md#실행-스냅샷-조회)를 참고한다.
 
 ## 연구실 검증 도구
 

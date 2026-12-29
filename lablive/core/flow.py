@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from .bus import bus_key
 from .references import ReferencePlan
 from .http_analysis import AnalysisRun
+from .workflow_snapshot import AnalysisHistory, instrument_info, snapshot as workflow_snapshot
 from .workflow_format import FORMAT_VERSION, read_json, validate_workflow
 from .variables import RunVariables, VariableError, eval_math_block, eval_math_expr, number, state_locked
 from .stability import StabilityMonitor, WhileLimitReached
@@ -775,10 +776,12 @@ class FlowEngine:
         self.variables = RunVariables(self._state_lock)
         self.references = None
         self.analysis_run = None
+        self.history = None
         self.loop_vars = {}
 
     @state_locked
-    def start_run_clock(self, references=None, *, analysis_run=None) -> None:
+    def start_run_clock(self, references=None, *, analysis_run=None, history=None) -> None:
+        self.history = history
         self.analysis_run = analysis_run
         self.variables = RunVariables(self._state_lock)
         self.references = references
@@ -790,6 +793,8 @@ class FlowEngine:
 
     @state_locked
     def mark_node_start(self, node_id: str, reset_join: bool = False) -> None:
+        if self.history:
+            self.history.begin(node_id)
         if self.analysis_run:
             self.analysis_run.begin(node_id)
         now = time.monotonic()
@@ -801,6 +806,7 @@ class FlowEngine:
 
     @state_locked
     def clear_buffers(self) -> None:
+        self.history = None
         self.analysis_run = None
         self.variables = RunVariables(self._state_lock)
         self.references = None
@@ -855,6 +861,8 @@ class FlowEngine:
         data.setdefault("node_elapsed_s", round(max(0.0, elapsed - joined_at), 6))
         data.setdefault("step_elapsed_s", round(max(0.0, now - self._node_t0[source_node_id]), 6))
         if not live:
+            if self.history:
+                self.history.sample(source_node_id)
             if self.analysis_run:
                 self.analysis_run.capture(source_node_id, data)
             if self.references:
@@ -918,6 +926,8 @@ class FlowEngine:
                         if run is not self.analysis_run or variables is not self.variables or run.abort.is_set():
                             raise VariableError("CANCELLED", key)
                         variables.publish(key, values)
+                        if self.history:
+                            self.history.record(key, values, self.loop_vars, callbacks)
                         self._fan_out(key, values, callbacks, depth=0)
                 else:
                     with self._delivery() as callbacks:
@@ -963,6 +973,8 @@ class FlowEngine:
                         self.variables.fail(node.id, exc)
                 return
             if not live:
+                if self.history:
+                    self.history.record(node.id, {k: merged[k] for k in computed}, self.loop_vars, callbacks)
                 if self.references and not step:
                     self.variables.stage(node.id, merged)
                 else:
@@ -1785,6 +1797,7 @@ class WorkflowExecutor:
         # Serialize a device's toggles and Hold registration, never ESTOP or unrelated buses.
         self._output_locks: dict[str, threading.RLock] = {}
         self._hold_nodes: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any]]] = {}
+        self._live_updates = None
         self._free_live_nodes: dict[str, tuple[str, Any, dict[str, Any], dict[str, Any]]] = {}
         self._paused_drivers: Counter[str] = Counter()
 
@@ -1887,6 +1900,7 @@ class WorkflowExecutor:
             if entry is None:
                 return False, "실행 중인 라이브 노드가 아닙니다"
             dev_key, mode, _old_params, meta = entry
+            updates = self._live_updates
             dev = self._active_devices.get(dev_key)
         drv_name = _dev_key_driver(dev_key)
         if dev is None:
@@ -1904,6 +1918,10 @@ class WorkflowExecutor:
             return False, "이 모드는 실시간 설정 변경을 지원하지 않습니다."
 
         with self._dev_lock:
+            if updates is not self._live_updates:
+                return False, "실행이 종료되었습니다."
+            if updates is not None:
+                updates.append({"node_id": node_id, "device": dev_key, "params": deepcopy(params)})
             if node_id in self._hold_nodes:
                 self._hold_nodes[node_id] = (dev_key, mode, params, new_meta)
             if node_id in self._free_live_nodes:
@@ -1997,12 +2015,13 @@ class WorkflowExecutor:
         from .modes import ModeContext
         from .safety import HardLimitError, SafetyGate, WarningAckRequiredError
 
-        errors = self.graph.port_errors()
+        graph = deepcopy(self.graph)
+        errors = graph.port_errors()
         if errors:
             raise ValueError("\n".join(errors))
         evt = abort_event if abort_event is not None else threading.Event()
-        plan = self.graph.compile_plan(self.mode_reg, hybrid_live=hybrid_live)
-        errors = self.graph.dependency_errors(plan)
+        plan = graph.compile_plan(self.mode_reg, hybrid_live=hybrid_live)
+        errors = graph.dependency_errors(plan)
         if errors:
             raise ValueError("\n".join(errors))
         snapshot = plan.snapshot()
@@ -2013,21 +2032,26 @@ class WorkflowExecutor:
             "groups": sum(b.group is not None for b in plan.blocks),
             "hybrid_live": hybrid_live,
             "execution_plan": snapshot,
+            "workflow_snapshot": workflow_snapshot(graph, sim),
         }
         if not active_nodes:
             raise RuntimeError("실행할 활성 노드가 없습니다 (모든 그룹이 Mute되었거나 노드 없음).")
 
-        report = check_bindings(self.graph, plan, self.drv_reg, self.mode_reg, self.limits,
+        report = check_bindings(graph, plan, self.drv_reg, self.mode_reg, self.limits,
                                 sim=sim, recipe_registry=recipe_registry)
         run_params["bindings"] = report.bindings
 
         # 2) 필요한 장비 역할 수집 후 공유 BusManager로 1회 오픈 (주소별 독립 dev_key)
         req_roles = report.required_roles
         users = report.users
+        run_params["device_roles"] = {
+            alias: {"role": role, "nodes": [node.id for node in users.get(alias, [])]}
+            for alias, role in req_roles.items()
+        }
         bindings = {}
         expected_drivers = {}
         for nid, binding in report.bindings.items():
-            key = node_device_key(self.graph.nodes[nid])[0]
+            key = node_device_key(graph.nodes[nid])[0]
             expected_drivers[key] = binding["driver"]
             if binding["address"]:
                 bindings[key] = f"{binding['driver']}@{binding['address']}"
@@ -2054,7 +2078,11 @@ class WorkflowExecutor:
         opened_aliases: list[str] = []
         run_id = new_run_id("studio")
         status = "failed"
-        summary: dict[str, Any] = {"workflow": self.graph.name, "nodes_run": 0, "hold_active": [], "free_live": []}
+        summary: dict[str, Any] = {"workflow": graph.name, "nodes_run": 0, "hold_active": [], "free_live": [],
+                                   "node_runs": [], "live_updates": []}
+        history = AnalysisHistory(self.store, run_id, plan.references, self.log)
+        original_graph = self.engine.graph
+        inst_meta = {}
         summary["started_batches"] = []
         run_created = False
         resolving = False
@@ -2071,10 +2099,10 @@ class WorkflowExecutor:
                 if failures or "cancellation" in summary:
                     return
                 path = []
-                group = self.graph.groups.get(node.group_id)
+                group = graph.groups.get(node.group_id)
                 while group and group.id not in path:
                     path.append(group.id)
-                    group = self.graph.groups.get(group.parent_group_id)
+                    group = graph.groups.get(group.parent_group_id)
                 detail = {
                     "group_path": path[::-1], "node_id": node.id, "step": node.step_order,
                     "attempt": attempts.get(node.id, 1),
@@ -2097,8 +2125,11 @@ class WorkflowExecutor:
                 self._manual_control_ready = False
             bm.emergency_cancel_all(latch=True)
 
-        def _emit(nid: str, record: dict[str, Any], *, live=False):
-            self.store.save_sample(run_id, nid, record)
+        def _emit(nid: str, record: dict[str, Any], *, live=False, invocation=None):
+            seq = self.store.save_sample(run_id, nid, record)
+            if invocation is not None:
+                invocation.setdefault("first_sample", seq)
+                invocation["last_sample"] = seq
             mapping = report.bindings.get(nid, {}).get("output_map")
             if mapping:
                 # Read all aliases from the original sample, including swapped names.
@@ -2123,6 +2154,7 @@ class WorkflowExecutor:
                 self._output_state.pop(alias, None)
                 self._output_locks[alias] = threading.RLock()
                 opened_aliases.append(alias)
+            inst_meta[alias] = instrument_info(dev, self.limits)
 
         try:
             if already_estopped:
@@ -2150,23 +2182,23 @@ class WorkflowExecutor:
                 self._hold_nodes.clear()
                 self._free_live_nodes.clear()
                 self._paused_drivers.clear()
-            inst_meta = {
-                k: {"driver": d.spec.name, "model": d.spec.model, "address": d.address, "physical_id": d.physical_id}
-                for k, d in devices.items()
-            }
+            for alias, dev in devices.items():
+                if alias not in inst_meta:
+                    inst_meta[alias] = instrument_info(dev, self.limits)
             for nid, binding in report.bindings.items():
-                device_key = node_device_key(self.graph.nodes[nid])[0]
+                device_key = node_device_key(graph.nodes[nid])[0]
                 binding["address"] = inst_meta[device_key]["address"]
             self.store.create_run(
                 run_id=run_id,
                 recipe="studio_flow",
                 operator=operator,
-                note=self.graph.name,
+                note=graph.name,
                 params=run_params,
                 instruments=inst_meta,
             )
             run_created = True
             with self._dev_lock:
+                self._live_updates = summary["live_updates"]
                 self._manual_control_ready = not (evt.is_set() or self._estop_active)
 
             def _wait_interruptible(seconds: float) -> None:
@@ -2199,6 +2231,8 @@ class WorkflowExecutor:
                     attempts[n.id] = attempts.get(n.id, 0) + 1
                     attempt = attempts[n.id]
                 self.engine.mark_node_start(n.id)
+                invocation = dict(node_id=n.id, attempt=attempt, loop_vars=_expression_vars(loop_vars),
+                                  status="started")
                 if n.kind in ("instrument", "control"):
                     dev_key, drv_name, _addr = node_device_key(n)
                     mode_name = str(n.config.get("mode") or "")
@@ -2220,7 +2254,7 @@ class WorkflowExecutor:
                         node_id=n.id,
                         driver=dev_obj,
                         params=params,
-                        emit=lambda rec, nid=n.id: _emit(nid, rec),
+                        emit=lambda rec, nid=n.id: _emit(nid, rec, invocation=invocation),
                         wait_for_stability=_wait_for_stability,
                         hold_output_guard=lambda: _hold_activation(dev_key, dev_obj),
                         set_status=lambda txt, nid=n.id: self._set_status(nid, txt),
@@ -2229,11 +2263,15 @@ class WorkflowExecutor:
                         sim=sim,
                     )
                     mctx.check_abort()
+                    invocation.update(device=dev_key, mode=mode_name, params=deepcopy(params), stream=n.id)
+                    with summary_lock:
+                        summary["node_runs"].append(invocation)
                     if prepared is not None:
                         with summary_lock:
                             prepared.update(attempt=attempt, status="started")
                             summary.setdefault("applied_params", []).append(prepared)
                     res = mode.run(mctx)
+                    invocation["status"] = "completed"
                     with summary_lock:
                         summary["nodes_run"] += 1
                         if prepared is not None:
@@ -2266,7 +2304,8 @@ class WorkflowExecutor:
                         trows = [[r.get(c, "") for c in cols] for r in res["rows"]]
                         with store_lock:
                             suffix = f"_{attempt}" if attempt > 1 else ""
-                            self.store.add_series(run_id, f"{n.id}_{mode_name}{suffix}", cols, trows, stream=n.id)
+                            invocation["series_id"] = self.store.add_series(
+                                run_id, f"{n.id}_{mode_name}{suffix}", cols, trows, stream=n.id)
                 elif n.kind == "source" and recipe_registry is not None:
                     rec = recipe_registry.create(str(n.config.get("recipe") or ""))
                     from .recipe import RunContext
@@ -2283,10 +2322,15 @@ class WorkflowExecutor:
                         log=self.log,
                         abort_event=evt,
                         emit_callback=lambda _t, d, nid=n.id: self.engine.push_source(nid, d),
-                        stream_prefix=f"{n.id}_",
+                        stream_prefix=f"{n.id}_", data_refs=[],
                     )
                     self._set_status(n.id, "실행 중...")
+                    invocation.update(recipe=n.config["recipe"], params=deepcopy(rctx.params),
+                                      stream_prefix=rctx.stream_prefix, data_refs=rctx.data_refs)
+                    with summary_lock:
+                        summary["node_runs"].append(invocation)
                     rec.run(rctx)
+                    invocation["status"] = "completed"
                     self._set_status(n.id, "완료")
                     with summary_lock:
                         summary["nodes_run"] += 1
@@ -2363,6 +2407,11 @@ class WorkflowExecutor:
                         try:
                             _run_node(node, loop_vars=loop_vars, is_free=is_free, prepared=prepared.get(node.id))
                         except BaseException as e:  # noqa: BLE001
+                            with summary_lock:
+                                for item in reversed(summary["node_runs"]):
+                                    if item["node_id"] == node.id and item["attempt"] == attempts.get(node.id):
+                                        item["status"] = "aborted" if evt.is_set() else "failed"
+                                        break
                             _record_failure(node, e, loop_vars)
                             errors.append((node.id, e))
                             self._set_status(node.id, f"오류: {e}")
@@ -2422,7 +2471,7 @@ class WorkflowExecutor:
                     try:
                         mode.poll_once(poll_ctx, meta, is_on=is_on)
                     except Exception as exc:
-                        _record_failure(self.graph.nodes[nid], exc)
+                        _record_failure(graph.nodes[nid], exc)
                         if threading.current_thread() is poll_thread:
                             return
                         raise
@@ -2551,7 +2600,8 @@ class WorkflowExecutor:
 
             # 3) 기준 시계 시작 (elapsed_s = 0s 고정)
             analysis = AnalysisRun(plan.references.http, run_id, evt, summary) if plan.references.http else None
-            self.engine.start_run_clock(plan.references, analysis_run=analysis)
+            self.engine.graph = graph
+            self.engine.start_run_clock(plan.references, analysis_run=analysis, history=history)
 
             live_poll_dt = max(0.01, float(keep_alive_poll_s if keep_alive_poll_s is not None else 0.2))
             poll_free = threading.Event()
@@ -2666,6 +2716,7 @@ class WorkflowExecutor:
                 self.engine.variables.stop(summary.get("failure", {}).get("code", "FAILED"))
             # 전체 워크플로우 종료/오류/중단 시 Hold 장비 포함 모든 장비 단일 소유 safe_off() 후 종료
             with self._dev_lock:
+                self._live_updates = None
                 final_reason = "estop" if self._estop_active else status
                 hold_dev_by_nid = {nid: dkey for nid, (dkey, _, _, _) in self._hold_nodes.items()}
             self._shutdown_active_devices(reason=final_reason, close_after=True)
@@ -2688,16 +2739,21 @@ class WorkflowExecutor:
                         detail = summary[key]
                         path = [*detail["group_path"], detail.get("node_id", "")]
                         self.log(f"[{label}] {' / '.join(filter(None, path))} · {detail['message']}")
+            self.engine.graph = original_graph
+            self.engine.history = None
+            with guard_cleanup(run_id, "분석값 기록", self.log):
+                history.finish()
             with guard_cleanup(run_id, "종료 DB 기록", self.log):
                 if resolving and shutdown_results:
                     summary["phase"] = "resolve_devices"
                     self.store.create_run(
-                        run_id=run_id, recipe="studio_flow", operator=operator, note=self.graph.name,
+                        run_id=run_id, recipe="studio_flow", operator=operator, note=graph.name,
                         params=run_params,
-                        instruments={k: {"driver": v[0], "address": v[1]} for k, v in shutdown_results.items()},
+                        instruments={k: inst_meta.get(k, {"driver": v[0], "address": v[1]})
+                                     for k, v in shutdown_results.items()},
                     )
                     run_created = True
                 if run_created:
                     summary["shutdown"] = status_by_alias
-                    mapped = [nid for nid, binding in report.bindings.items() if binding.get("output_map")]
-                    self.store.finish_run(run_id, status, summary, log=self.log, preserve_streams=mapped)
+                    summary["analysis_count"] = history.seq
+                    self.store.finish_run(run_id, status, summary, log=self.log, workflow=True)

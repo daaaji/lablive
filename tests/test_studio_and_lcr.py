@@ -1008,6 +1008,9 @@ class TestFlowAndStudio(unittest.TestCase):
 
         # 5) PlanPreviewDialog smoke test
         saved = store.get_run(err_box["rid"])
+        update, = saved["summary"]["live_updates"]
+        self.assertEqual(update["node_id"], "free_k")
+        self.assertEqual(update["params"]["voltage_v"], 3.0)
         self.assertEqual(saved["params"]["execution_plan"], plan_info["execution_plan"])
         self.assertEqual(saved["summary"]["started_batches"], [["free_pm"], ["free_k"], ["grp_lcr"]])
         try:

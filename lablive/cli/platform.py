@@ -42,6 +42,9 @@ def _init_env(args):
         config.set_home(args.home)
     if getattr(args, "sim", False) and not getattr(args, "home", None):
         config.set_home(os.path.join(config.home(), "sim"))
+    if args.cmd == "runs":
+        # Historical records must be readable even with missing or broken plugins.
+        return None, None, LabStore(config.db_file()), None
     drv_reg = DriverRegistry().load_all(extra_dirs=(config.drivers_dir(),))
     rec_reg = RecipeRegistry().load_all(extra_dirs=(config.recipes_dir(),))
     store = LabStore(config.db_file())
@@ -132,6 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr_list.add_argument("-n", type=int, default=20)
     pr_show = rsub.add_parser("show", help="회차 상세 정보 조회 (latest / -1 지원)")
     pr_show.add_argument("run_id")
+    pr_show.add_argument("--workflow-out", metavar="PATH", help="회차에 저장된 워크플로우 JSON 복사")
 
     # export
     p_exp = sub.add_parser("export", help="선택 항목 다중 시트 .xlsx / CSV 묶음 내보내기")
@@ -338,9 +342,21 @@ def main(argv=None):
             if run is None:
                 print(f"회차를 찾지 못함: {a.run_id}")
                 return 1
+            if a.workflow_out:
+                graph = run["params"].get("workflow_snapshot", {}).get("graph")
+                if graph is None:
+                    print("이 회차에 저장된 워크플로우가 없습니다.", file=sys.stderr)
+                    return 1
+                try:
+                    with open(a.workflow_out, "x", encoding="utf-8") as target:
+                        json.dump(graph, target, ensure_ascii=False, indent=2)
+                except OSError as exc:
+                    print(f"워크플로우 저장 실패: {exc}", file=sys.stderr)
+                    return 1
             children = store.list_child_runs(rid)
             out = {
                 **run,
+                "analysis_results": store.get_analysis(rid),
                 "series": [s["name"] for s in store.get_series(rid)],
                 "waveforms": [wf["name"] for wf in store.get_waveforms(rid, include_data=False)],
                 "children": [

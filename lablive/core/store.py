@@ -127,6 +127,12 @@ class LabStore:
                     payload TEXT NOT NULL,
                     PRIMARY KEY (run_id, stream, seq)
                 );
+                CREATE TABLE IF NOT EXISTS workflow_analysis (
+                    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY(run_id, seq)
+                );
                 CREATE TABLE IF NOT EXISTS waveforms (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -208,7 +214,7 @@ class LabStore:
         if not cur.rowcount:
             raise RuntimeError(f"기록할 수 없는 회차: {run_id}")
 
-    def save_sample(self, run_id: str, stream: str, record: dict[str, Any]) -> None:
+    def save_sample(self, run_id: str, stream: str, record: dict[str, Any]) -> int:
         """측정값과 저장 지점을 같은 트랜잭션에서 확정한다."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -219,9 +225,22 @@ class LabStore:
             conn.execute("INSERT INTO run_samples VALUES (?, ?, ?, ?)",
                          (run_id, stream, seq, json.dumps(record, ensure_ascii=False, default=str)))
             self._mark_saved(conn, run_id, "sample", stream, seq)
+            return seq
+
+    def save_analysis(self, run_id, records):
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.executemany("INSERT INTO workflow_analysis VALUES (?, ?, ?)", (
+                (run_id, r["seq"], json.dumps(r, ensure_ascii=False, default=str)) for r in records
+            ))
+
+    def get_analysis(self, run_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            return [json.loads(r[0]) for r in conn.execute(
+                "SELECT payload FROM workflow_analysis WHERE run_id=? ORDER BY seq", (run_id,))]
 
     def finish_run(self, run_id: str, status: str, summary: dict[str, Any] | None = None,
-                   *, log=None, preserve_streams=()) -> None:
+                   *, log=None, preserve_streams=(), workflow=False) -> None:
         now = datetime.now().isoformat(timespec="seconds")
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -231,6 +250,9 @@ class LabStore:
             result = dict(summary or {})
             result.update(json.loads(row[0] or "{}"))
             if status == "completed":
+                if workflow:
+                    preserve_streams = [r[0] for r in conn.execute(
+                        "SELECT DISTINCT stream FROM run_samples WHERE run_id=? ORDER BY stream", (run_id,))]
                 # add_series already consumed streams returned as rows. Keep the
                 # remaining emit-only samples under their original device keys.
                 for stream in preserve_streams:
@@ -244,6 +266,17 @@ class LabStore:
                 conn.execute("DELETE FROM run_samples WHERE run_id=?", (run_id,))
                 if (result.get("last_saved") or {}).get("kind") == "sample":
                     result.pop("last_saved")
+            if workflow:
+                saved = conn.execute("SELECT COUNT(*) FROM workflow_analysis WHERE run_id=?", (run_id,)).fetchone()[0]
+                result["analysis_saved"] = saved == result["analysis_count"]
+                result["raw_data"] = [dict(r) for r in conn.execute("""
+                    SELECT 'series' AS kind, id, name FROM series WHERE run_id=?
+                    UNION ALL SELECT 'waveform', id, name FROM waveforms WHERE run_id=?
+                    UNION ALL SELECT DISTINCT 'partial', NULL, stream FROM run_samples WHERE run_id=?
+                """, (run_id, run_id, run_id))]
+                if summary is not None:
+                    summary["raw_data"] = result["raw_data"]
+                    summary["analysis_saved"] = result["analysis_saved"]
             conn.execute(
                 "UPDATE runs SET status=?, ended_at=?, summary_json=? WHERE id=?",
                 (status, now, json.dumps(result, ensure_ascii=False, default=str), run_id),

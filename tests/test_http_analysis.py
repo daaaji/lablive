@@ -114,6 +114,8 @@ class TestHttpAnalysis(unittest.TestCase):
             entry = self.store.get_run(rid)["summary"]["http_analysis"][0]
             self.assertEqual(entry["samples"], 2)
             self.assertEqual(entry["values"], analyze(self.samples))
+            saved = [r for r in self.store.get_analysis(rid) if r["node_id"] == "analysis"]
+            self.assertEqual([r["values"] for r in saved], [entry["values"]])
             local_values = {k: local.engine.variables.resolve("analysis", k) for k in entry["values"]}
             self.assertEqual(entry["values"], local_values)
             self.assertEqual(result["branch_results"], baseline["branch_results"])
