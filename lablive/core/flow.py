@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from .bus import bus_key
 from .references import ReferencePlan
+from .http_analysis import AnalysisRun
 from .variables import RunVariables, VariableError, eval_math_block, eval_math_expr, number, state_locked
 from .stability import StabilityMonitor, WhileLimitReached
 
@@ -544,7 +545,9 @@ class FlowGraph:
             def show_math(event):
                 for key in plan.references.after.get(event, ()):
                     sources = ", ".join(plan.references.snapshot[key]["sources"])
-                    lines.append(f"{pad}  ├─ Math {key} ← {sources} (스텝 완료 후)")
+                    spec = plan.references.http.get(key)
+                    label = f"HTTP 127.0.0.1:{spec['port']} ({spec['timeout_s']}s)" if spec else "Math"
+                    lines.append(f"{pad}  ├─ {label} {key} ← {sources} (스텝 완료 후)")
 
             if g:
                 lines.append(f"{pad}그룹 #{g.order} {g.title} — {_loop_label(g)}")
@@ -741,10 +744,12 @@ class FlowEngine:
         self._state_lock = threading.RLock()
         self.variables = RunVariables(self._state_lock)
         self.references = None
+        self.analysis_run = None
         self.loop_vars = {}
 
     @state_locked
-    def start_run_clock(self, references=None) -> None:
+    def start_run_clock(self, references=None, *, analysis_run=None) -> None:
+        self.analysis_run = analysis_run
         self.variables = RunVariables(self._state_lock)
         self.references = references
         self.loop_vars = {}
@@ -755,6 +760,8 @@ class FlowEngine:
 
     @state_locked
     def mark_node_start(self, node_id: str, reset_join: bool = False) -> None:
+        if self.analysis_run:
+            self.analysis_run.begin(node_id)
         now = time.monotonic()
         if self._run_t0 is None:
             self._run_t0 = now
@@ -764,6 +771,7 @@ class FlowEngine:
 
     @state_locked
     def clear_buffers(self) -> None:
+        self.analysis_run = None
         self.variables = RunVariables(self._state_lock)
         self.references = None
         self.loop_vars = {}
@@ -817,6 +825,8 @@ class FlowEngine:
         data.setdefault("node_elapsed_s", round(max(0.0, elapsed - joined_at), 6))
         data.setdefault("step_elapsed_s", round(max(0.0, now - self._node_t0[source_node_id]), 6))
         if not live:
+            if self.analysis_run:
+                self.analysis_run.capture(source_node_id, data)
             if self.references:
                 self.variables.stage(source_node_id, data, self.references.stream_outputs.get(source_node_id, ()))
             else:
@@ -856,11 +866,7 @@ class FlowEngine:
             self._process_node(dst, forwarded, callbacks, depth + 1, live=live)
 
     def finish_step(self, event, loop_vars, *, skipped_sources=()):
-        with self._delivery() as callbacks:
-            self._finish_step(event, loop_vars, callbacks, skipped_sources)
-
-    def _finish_step(self, event, loop_vars, callbacks, skipped_sources=()):
-        self.loop_vars = loop_vars
+        self.set_loop_vars(loop_vars)
         unavailable = set(skipped_sources)
         for key in self.references.after.get(event, ()):
             # Exit events also schedule parent Math in dependency order.
@@ -868,20 +874,34 @@ class FlowEngine:
                 unavailable.add(key)
                 self.invalidate({key})
                 continue
-            node = self.graph.nodes[key]
-            data = {}
+            variables = self.variables
             try:
-                for src, field in sorted(self.references.fields[key]):
-                    self.variables.resolve(src, field)
-                for edge in self.graph.incoming(key):
-                    row = self.variables.require(edge.src_node)
-                    if edge.src_port == "record":
-                        data.update(row)
-                    else:
-                        data[edge.src_port] = self.variables.resolve(edge.src_node, edge.src_port)
-                self._process_node(node, data, callbacks, 0, step=True)
+                spec = self.references.http.get(key)
+                if spec:
+                    # Acquisition workers have joined. Never wait under the engine lock.
+                    run = self.analysis_run
+                    if run is None:
+                        raise VariableError("ANALYSIS_FAILED", "HTTP 실행 정보 누락")
+                    variables.require(spec["source"])
+                    values = run.analyze(key, spec)
+                    with self._delivery() as callbacks:
+                        if run is not self.analysis_run or variables is not self.variables or run.abort.is_set():
+                            raise VariableError("CANCELLED", key)
+                        variables.publish(key, values)
+                        self._fan_out(key, values, callbacks, depth=0)
+                else:
+                    with self._delivery() as callbacks:
+                        data = {}
+                        for src, field in sorted(self.references.fields[key]):
+                            variables.resolve(src, field)
+                        for edge in self.graph.incoming(key):
+                            if edge.src_port == "record":
+                                data.update(variables.require(edge.src_node))
+                            else:
+                                data[edge.src_port] = variables.resolve(edge.src_node, edge.src_port)
+                        self._process_node(self.graph.nodes[key], data, callbacks, 0, step=True)
             except Exception as exc:
-                code = self.variables.fail(key, exc)
+                code = variables.fail(key, exc)
                 raise VariableError(code, f"{key}: {exc}", node_id=key) from exc
 
     def _process_node(self, node, data, callbacks, depth, *, live=False, step=False):
@@ -1596,7 +1616,8 @@ def offline_iv_flow() -> FlowGraph:
         config={"required_role": "source_meter", "mode": "iv_sweep",
                 "params": {"i_start": 0.0001, "i_stop": 0.001, "points": 4,
                            "compliance_v": 5.0, "dwell_s": 0.05}},
-        outputs=["record", "meas_V"], output_specs={"meas_V": PortSpec("number", "V")},
+        outputs=["record", "meas_V", "meas_I_A"],
+        output_specs={"meas_V": PortSpec("number", "V"), "meas_I_A": PortSpec("number", "A")},
     ))
     graph.add_node(FlowNode(
         "analysis", "math", "측정 전압 절댓값", 340, 80, group_id="measure",
@@ -2490,7 +2511,8 @@ class WorkflowExecutor:
                             _wait_interruptible(grp.settle_s)
 
             # 3) 기준 시계 시작 (elapsed_s = 0s 고정)
-            self.engine.start_run_clock(plan.references)
+            analysis = AnalysisRun(plan.references.http, run_id, evt, summary) if plan.references.http else None
+            self.engine.start_run_clock(plan.references, analysis_run=analysis)
 
             live_poll_dt = max(0.01, float(keep_alive_poll_s if keep_alive_poll_s is not None else 0.2))
             poll_free = threading.Event()

@@ -4,6 +4,7 @@ from graphlib import CycleError, TopologicalSorter
 
 from .stability import WAIT_UNTIL_OUTPUTS
 from .parameters import ParameterBindings
+from .http_analysis import contract
 from .variables import initial_reads, inspect_expression
 
 
@@ -18,6 +19,7 @@ class ReferencePlan:
     def __init__(self, graph, blocks, modes=None):
         self.errors = []
         self.parameters = {}
+        self.http = {}
         self.parameter_errors = {}
         self.after = defaultdict(list)
         self.step_math = set()
@@ -47,7 +49,7 @@ class ReferencePlan:
             except (KeyError, ValueError, SyntaxError, OverflowError, TypeError) as exc:
                 self.parameter_errors[key] = str(exc)
                 self.errors.append(f"{key}: {exc}")
-        self._compile(graph)
+        self._compile(graph, modes)
 
     def _event(self, key, path, names):
         self.events.append(key)
@@ -79,7 +81,7 @@ class ReferencePlan:
         end = self._event(("exit", owner), path, names)
         self.groups[owner] = start, end
 
-    def _compile(self, graph):
+    def _compile(self, graph, modes):
         deps, names, outputs = {}, {}, {}
         refs = self.fields
         wired = {}
@@ -100,6 +102,13 @@ class ReferencePlan:
                                        group=n.group_id, step=n.step_order,
                                        wires=sorted([e.src_node, e.src_port, e.dst_port] for e in incoming),
                                        sources=sorted(deps[n.id]))
+            if "http_analysis" in n.config:
+                try:
+                    spec = contract(graph, n, modes, deps[n.id], refs[n.id], names[n.id], outputs[n.id])
+                    self.http[n.id] = spec
+                    self.snapshot[n.id]["http_analysis"] = spec
+                except (ValueError, KeyError, TypeError) as exc:
+                    self.errors.append(f"{n.id}: HTTP 분석 설정 오류 ({exc})")
         try:
             dependencies = {k: sorted(v) for k, v in deps.items()}
             for k in self.positions:
@@ -132,7 +141,7 @@ class ReferencePlan:
             check(key, refs[key])
             if not inputs:
                 continue  # disconnected streaming draft
-            step = bool(refs[key] or len(inputs) > 1 or inputs & self.step_math
+            step = bool(key in self.http or refs[key] or len(inputs) > 1 or inputs & self.step_math
                         or node.config.get("evaluation") == "step")
             if not inputs <= self.positions.keys():
                 if step:

@@ -1,6 +1,6 @@
 # Antigravity 개발 인계
 
-2026-12-29 · 기준 커밋 `5c1a23d` + 작업 트리 · **P1 분광 응답도 프리셋 통합 모의 검증 완료. 전체 모의 회귀 189/189 통과. 다음은 HTTP 외부 분석 연동이다. ntfy는 보류한다.**
+2026-12-29 · 기준 커밋 `d34ad56` + 작업 트리 · **P1 중 적응형 측정 5단계 모의 검증 완료. 전체 모의 회귀 198/198 통과. 다음은 P1 타 제조사 역할 재연결이다. ntfy는 보류한다.**
 
 Studio `--sim`에서 400~800 nm 21점을 완주했다. `test_spectral_preset_matches_recipe_and_skips_zero_power`로 레시피와 유효 표본을 대조했다. 차광 해제는 수동이며 실장비 미검증이다. [모의 실행 절차](WORKFLOWS.md#분광-응답도-프리셋-모의-실행)
 
@@ -28,8 +28,9 @@ Studio `--sim`에서 그룹 모드 전환을 확인했다. `test_branch_blocks_d
    - 1차 완료: 6대 읽기 전용 확인, `smu`/`pulser` ON→OFF 및 `smu2` OFF→OFF 확인, Hioki 3532-50 `UNVERIFIED UNKNOWN` 정상 기준선, 빈 주소·전원 OFF `VI_ERROR_NLISTENERS` 안전 실패, Newport 1936-R `ECHO 1` 수정(`c614af1`). 세부 기록은 [안전 검증](SAFETY.md).
    - 잔여 대기: 워크플로우 실행 중 실장비 ESTOP, 출력 장비(`smu`/`smu2`/`pulser`)의 실제 전기적 차단 파형 계측, 현장 재시작 절차 확인. Chromex 통신·분광 응답 통합은 모의 검증만 완료.
 3. **집에서 이어갈 구현**:
+   - P1 [HTTP 외부 분석](WORKFLOWS.md#외부-분석-노드와-ipc) 완료. `tests/test_http_analysis.py` 9건 통과. 손상된 HTTP 설정은 복구 방법을 선택해 적용하기 전까지 원본을 보존한다. Studio `--sim`에서 별도 프로세스 `extras/iv_analyzer.py`와 연결해 기본 모의 입력 FAIL과 고정 표본 4개 PASS → 0.4~0.6 V 5점 Sweep을 확인했다. 강제 종료·늦은 응답·ESTOP·잘못된 결과에서 후속 출력 0건. 실제 시료의 V* 기준과 실장비는 미검증. 전체 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 198건 수집·통과, 실패·오류·건너뜀 0건 (47.682초).
    - P1 동적 장비 파라미터 검증 완료. `tests/test_dynamic_parameters.py` 15건 통과. Hioki Spot의 주파수·레벨·횟수 검사, 동적 설정의 미사용 기본값 제외, Hioki·Agilent 출력 단위를 보강했다. Studio `--sim`에서 동적 Sweep을 DC Hold로 전환한 뒤 이전 바인딩 없이 실행 완료를 확인했다. Studio `--sim`에서 예비 측정 전압 절댓값 5 V를 기준으로 4.90~5.10 V 5점 구간을 계산하고 SQLite의 `summary.applied_params`에서 입력·설정·완료 상태를 확인했다. [동적 설정 예시](WORKFLOWS.md#동적-장비-파라미터-사용법) 참조. 판정 실패·데이터 부족 시 분기와 출력 차단은 모의 검증했다. 실장비 미검증.
-   - P1 공통 변수 참조 모의 검증 완료. `lablive/core/variables.py`의 `RunVariables`와 `lablive/core/references.py`의 `ReferencePlan`을 다음 단계에서도 사용한다. `tests/test_variables.py` 15건 통과. 마지막 표본 기준으로 값과 오류를 함께 확정하며 취소 기록과 공유 상태 잠금을 검증했다. Studio `--sim`에서 병렬 입력 a·b → Math → 후속 노드 실행과 While 종료, SQLite 계획의 입력 ID를 확인했다. 암전류·파장별 응답도와 EQE는 고정 모의 표본으로 검증했다. HTTP 및 실장비 검증은 남아 있다.
+   - P1 공통 변수 참조 모의 검증 완료. `lablive/core/variables.py`의 `RunVariables`와 `lablive/core/references.py`의 `ReferencePlan`을 다음 단계에서도 사용한다. `tests/test_variables.py` 15건 통과. 마지막 표본 기준으로 값과 오류를 함께 확정하며 취소 기록과 공유 상태 잠금을 검증했다. Studio `--sim`에서 병렬 입력 a·b → Math → 후속 노드 실행과 While 종료, SQLite 계획의 입력 ID를 확인했다. 암전류·파장별 응답도와 EQE는 고정 모의 표본으로 검증했다. HTTP 모의 연동은 완료했고 실장비 검증은 남아 있다.
    - P0 보류: `LabStore(on_failure=...)`와 연결되는 `ntfy` 로컬 설정·비동기 전송기 및 전송 실패 격리 테스트([SAFETY.md](SAFETY.md)).
    - P1 오프라인 설계와 실행 전 검사 구현. `tests/test_offline_binding.py` 11건과 `test_preflight_driver_cannot_be_replaced_by_bench_alias` 통과. 버스별 폴링 분리, 반복 Hold 점유와 레시피 충돌 검사를 보강했다. Studio `--sim`에서 null 설정을 포함한 미연결 실행 차단 → 두 역할 노드에 드라이버 지정 → 예비 I-V와 분석 후 Sweep 순서를 SQLite에서 확인했다. 실장비 매핑·채널·출력은 현장 검증 대기.
    - P1 Wait Until과 While 종료 처리. `tests/test_stability.py` 13건 통과. Studio `--sim`에서 명시적 출력 목록 없이 While의 `wait.value`와 Math의 `wait.waited_s - wait.stable_s`를 검증했다. 폴링 불가 Hold 제외와 YAML 기반 모드 폴링 위임을 검증했다. Studio `--sim`에서 같은 GPIB0 보드의 bias → [lcr, wait] → next 순서와 `CONDITION_MET`을 SQLite에서 확인했다. 모의 무응답과 한도 소진 시 각각 `TIMEOUT`과 `LIMIT_REACHED`로 상위 성공 경로가 차단되고 모의 장비가 `verified_off`임을 확인했다. 실장비 공유 버스의 폴링 재개와 정상 표본 간격과 통신 단절 시 출력 종료는 현장 검증 대기. [워크플로우 검증](WORKFLOWS.md) 참조.
@@ -41,7 +42,7 @@ Studio `--sim`에서 그룹 모드 전환을 확인했다. `test_branch_blocks_d
 | 단계 | 다음 변경 단위 | 완료 조건 원본 |
 | --- | --- | --- |
 | P0 | 실장비 검증(`lablive verify --live`) → 현장 결과 회귀 반영 | [안전 검증](SAFETY.md) |
-| P1 | HTTP 외부 분석 연동 | [적응형 측정 개발 순서](WORKFLOWS.md#적응형-측정-개발-순서) |
+| P1 | 타 제조사 역할 재연결부터 남은 이식성·재현성 항목 진행 | [실행 순서와 이식성](WORKFLOWS.md#실행-순서와-이식성), [적응형 측정과 재현성](WORKFLOWS.md#적응형-측정과-재현성) |
 | P2 | 모의 온도 안정화 → 복합 Sweep과 품질 기록 → 부분 기록 보존·새 회차 재시작 및 조합 대조 | [복합 실험](ROADMAP.md) |
 
 ## 연구실에서 받을 증거

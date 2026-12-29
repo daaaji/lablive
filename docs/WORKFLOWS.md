@@ -81,7 +81,7 @@ While 식은 **계속 반복할 조건**이다. 마지막 허용 반복 후에�
 2. [x] **동적 장비 파라미터 바인딩** — 실행 직전에 확정된 값을 읽고 포트 단위·허용 범위·안전 한도를 검사한다. 검사를 통과한 실제 설정을 기록한다. 모의 검증은 `tests/test_dynamic_parameters.py` 참조.
 3. [x] **If/Else 및 판정 기반 분기** — 모의 Sweep 차단과 SQLite 판정 기록을 확인했다. `test_branch_blocks_dynamic_sweep`, `test_branch_verdict_and_sqlite`
 4. [x] **분광 응답도 프리셋으로 통합 검증** — Studio 모의 실행 21점 완료. 두 유효 파장에서 기존 레시피의 10개 열과 대조하고 0 W 분기를 검증했다. `test_spectral_preset_matches_recipe_and_skips_zero_power`
-5. [ ] **HTTP 외부 분석 연동** — 같은 변수 조회와 오류 처리를 재사용한다. 아래의 외부 분석 노드 검증 기준을 적용한다.
+5. [x] **HTTP 외부 분석 연동** — 선택한 Math에서 로컬 분석기를 호출하고 결과를 공통 변수로 제공한다. [설정과 검증](#외부-분석-노드와-ipc)
 
 ### 분광 응답도 프리셋 모의 실행
 
@@ -167,6 +167,30 @@ While 조건과 Math 수식에서 `node_id.field`로 선언된 수치 출력을 
 
 ## 외부 분석 노드와 IPC
 
-- [ ] 입력·출력 포트의 자료형, 단위, 필수 여부와 API 버전을 정의한다. 동일한 예비 I–V 데이터를 내부 함수와 별도 프로세스의 로컬 HTTP 분석기에 보내 동등한 판정과 V*를 얻는지 비교한다.
-- [ ] HTTP는 선택한 외부 분석 노드에만 적용한다. 첫 구현은 루프백 HTTP + JSON으로 제한한다. 장비 세션과 출력 권한은 기존 제어 계층에 두고, 외부 결과는 내부 범위 검사를 통과해야 한다.
-- [ ] 분석기 미실행·강제 종료·시간 초과·잘못된 응답·취소 후 늦게 온 응답을 모사한다. 후속 출력은 0건이어야 하며, ESTOP은 분석 응답을 기다리지 않아야 한다. 실행 및 요청 ID로 이전 결과의 재사용을 차단한다.
+- [x] 같은 모의 예비 I–V 표본으로 내부 Math, Python 함수, 별도 프로세스의 HTTP 분석기를 비교했다. 전압 절댓값, 두 판정 경로, 실제 적용한 Sweep 설정이 일치했다. `test_process_parity_and_unavailable`
+- [x] 선택한 Math만 루프백 HTTP로 호출한다. 포트 변경, 불완전한 표본, 응답 규격 위반, 시료 한도 초과를 차단했다. `test_contract_preflight`, `test_http_preview_change_before_open`, `test_missing_earlier_field_does_not_send_partial_series`, `test_invalid_response_replay_and_limits`
+- [x] 서버 미실행, 요청 도중 프로세스 강제 종료, 시간 초과, 이전 응답 재사용, ESTOP 뒤 늦은 응답에서 후속 Sweep 호출은 0건이었다. 응답을 보류한 상태에서 ESTOP과 실행 중단이 완료됐다. `test_killed_during_request`, `test_replay_within_run_and_fresh_samples`, `test_timeout_and_estop_discard_late_result`
+
+### Studio 모의 실행
+
+저장된 `http_analysis` 설정의 형식이나 범위가 잘못되면 속성 패널에 오류가 표시된다. **HTTP 기본값으로 다시 설정** 또는 **내부 수식 사용**을 선택하고 **수식 적용**을 눌러야 원본이 변경된다. 복구 전에는 실행 검사가 잘못된 설정을 차단한다. `test_studio_invalid_http_requires_explicit_repair`
+
+1. 저장소 루트의 별도 터미널에서 `.\.venv\Scripts\python.exe -B extras\iv_analyzer.py`를 실행한다. 기본 포트는 8765이고 종료는 Ctrl+C다. 신뢰하는 로컬 분석기만 사용한다. 루프백은 서버 신원을 인증하지 않는다.
+2. `lablive studio --sim`에서 **오프라인 · 예비 I-V → 분석 → Sweep**을 열고 두 장비 역할에 Keithley 2400을 지정한다. 예비 측정과 분석은 기존 그룹에 둔다.
+3. 분석 Math의 수식을 아래 두 줄로 바꾸고 출력 단위에 `{"abs_V":"V"}`를 입력한다. **로컬 HTTP 분석 사용**을 체크하고 **수식 적용**을 누른다. 체크하면 수식에서 입력 열과 출력 이름을 추출하며 실제 계산은 외부 프로그램이 수행한다. 실패 시 내부 수식으로 재시도하지 않는다.
+
+```python
+abs_V = abs(meas_V)
+found = abs(iv.meas_I_A) >= 0.0005
+```
+
+4. 전압 Sweep을 실행 순서 2의 별도 If 그룹에 넣고 조건을 `analysis.found == 1`로 설정한다. 선행 분석 지정만으로는 거짓 판정에서 Sweep을 차단하지 않는다. 동적 설정 예시는 `{"segments":{"start":"analysis.abs_V - 0.1","stop":"analysis.abs_V + 0.1","points":5,"min":-1,"max":1}}`이다.
+5. 예제의 V* 후보는 마지막 전압 절댓값이고 판정은 마지막 전류 절댓값이 0.5 mA 이상인지 확인한다. 실제 시료의 V* 탐색 방법은 실험자가 정의해야 한다. Studio 모의 기본 입력은 FAIL로 Sweep을 생략했다. 고정 모의 표본 4개(0.5 V, 1 mA)는 PASS로 0.4~0.6 V 5점 Sweep을 완료했다.
+
+### HTTP v1 계약
+
+- Math 설정은 `"http_analysis":{"port":8765,"timeout_s":3}`이다. 이 키가 없으면 기존 내부 계산을 사용한다. 포트는 1~65535, 응답 제한은 0.05~60초다. 주소는 `POST http://127.0.0.1:<port>/v1/analyze`로 고정하며 프록시·리디렉션을 사용하지 않는다.
+- 장비 한 대의 현재 회차에서 명시한 수치 열만 순서대로 전송한다. 개별 포트 연결과 `node_id.field` 참조를 사용한다. 전체 record, 실시간 Hold 폴링, 이전 회차, 장비 주소와 명령은 포함하지 않는다. 이동평균은 1이다. 요청 상한은 100,000개 표본과 8 MiB다.
+- 요청은 JSON 객체이며 `api_version`(정수 1), `run_id`, `request_id`, `inputs`, `outputs`, `samples`를 담는다. 입출력은 필드명별 `{"dtype":"number","unit":"V","required":true}` 형식이다. 모든 필드는 필수이고 무단위는 빈 문자열이다. 출력은 명시한 bool도 허용한다. 표본은 입력 열을 키로 한 객체의 배열이다.
+- 서버는 HTTP 200과 `application/json`으로 64 KiB 이내의 응답을 보낸다. 요청의 버전·실행 ID·요청 ID·출력 규격을 그대로 돌려주고 `values`에 출력값만 넣는다. 예제는 `{"abs_V":0.5,"found":1.0}`을 사용한다. 중복 키, 비유한 값, 자료형·단위·필드 불일치를 거부한다. [예제 서버](../extras/iv_analyzer.py)를 참조한다.
+- SQLite의 `params.execution_plan.math`에서 계약을, `summary.http_analysis`에서 요청별 표본 수·결과·오류를 확인한다. 중단 시 로컬 대기를 끝내고 늦은 응답을 폐기한다. 외부 프로세스 자체의 계산 종료는 보장하지 않는다.

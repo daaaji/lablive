@@ -61,6 +61,7 @@ from PySide6.QtWidgets import (
 from .. import __version__, config
 from .bench import emergency_shutdown, load_bench, scan_all_buses
 from .binding import check_bindings
+from .http_analysis import connection_settings
 from .driver import DriverRegistry, safe_off_status_label
 from .flow import (
     FlowEdge,
@@ -1855,8 +1856,63 @@ class StudioWindow(QMainWindow):
             win_sp.setRange(1, 200)
             win_sp.setValue(int(node.config.get("window") or 1))
             fl.addRow("이동평균:", win_sp)
+            http_on = QCheckBox("로컬 HTTP 분석 사용")
+            port = QSpinBox()
+            port.setRange(1, 65535)
+            timeout = QDoubleSpinBox()
+            timeout.setRange(0.05, 60)
+            timeout.setSingleStep(0.1)
+            port.setValue(8765)
+            timeout.setValue(3)
+            b_apply = QPushButton("수식 적용")
+            if "http_analysis" in node.config:
+                try:
+                    saved_port, saved_timeout = connection_settings(node.config["http_analysis"])
+                except ValueError as exc:
+                    warning = QLabel(f"저장된 HTTP 설정 오류 · {exc}\n수식 적용 전에 분석 방식을 선택하세요.")
+                    warning.setWordWrap(True)
+                    reset_http = QPushButton("HTTP 기본값으로 다시 설정")
+                    use_local = QPushButton("내부 수식 사용")
+                    fl.addRow(warning)
+                    fl.addRow(reset_http, use_local)
+                    http_on.setEnabled(False)
+                    b_apply.setEnabled(False)
+
+                    def repair_http(enabled):
+                        for widget in (warning, reset_http, use_local):
+                            widget.hide()
+                        http_on.setEnabled(True)
+                        http_on.setChecked(enabled)
+                        b_apply.setEnabled(True)
+
+                    reset_http.clicked.connect(lambda: repair_http(True))
+                    use_local.clicked.connect(lambda: repair_http(False))
+                else:
+                    http_on.setChecked(True)
+                    port.setValue(saved_port)
+                    timeout.setValue(saved_timeout)
+            fl.addRow(http_on)
+            fl.addRow("127.0.0.1 포트:", port)
+            fl.addRow("응답 제한 (s):", timeout)
+            note = QLabel("장비 한 대의 지정한 열만 회차별로 전송합니다. "
+                          "수식은 입출력 선언에 사용하며 로컬 계산으로 대체하지 않습니다.")
+            note.setWordWrap(True)
+            fl.addRow(note)
+
+            def toggle_http(enabled):
+                port.setEnabled(enabled)
+                timeout.setEnabled(enabled)
+                note.setVisible(enabled)
+                win_sp.setEnabled(not enabled)
+                if enabled:
+                    win_sp.setValue(1)
+
+            http_on.toggled.connect(toggle_http)
+            toggle_http(http_on.isChecked())
 
             def _apply_math() -> None:
+                if self._running:
+                    return
                 try:
                     units = json.loads(units_ed.text().strip() or "{}")
                     if not isinstance(units, dict) or not all(isinstance(u, str) for u in units.values()):
@@ -1868,6 +1924,10 @@ class StudioWindow(QMainWindow):
                 txt = expr_ed.toPlainText()
                 node.config["expr"] = txt
                 node.config["window"] = int(win_sp.value())
+                if http_on.isChecked():
+                    node.config["http_analysis"] = {"port": port.value(), "timeout_s": timeout.value()}
+                else:
+                    node.config.pop("http_analysis", None)
                 outs = ["record"]
                 for line in txt.splitlines():
                     s = line.strip()
@@ -1886,7 +1946,6 @@ class StudioWindow(QMainWindow):
                                                           spec.required, spec.description)
                 self.rebuild_scene()
 
-            b_apply = QPushButton("수식 적용")
             b_apply.clicked.connect(_apply_math)
             fl.addRow(b_apply)
 
