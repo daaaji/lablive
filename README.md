@@ -7,6 +7,7 @@ lablive는 여러 제조사의 계측기를 하나의 측정 순서로 묶고, �
 | 하려는 작업 | 문서 |
 | --- | --- |
 | 장비 연결, 레시피 실행, Studio, 데이터 내보내기 | [범용 계측 플랫폼](docs/PLATFORM.md) |
+| 외부 도구로 Studio 워크플로우 작성 | [형식 v1](docs/WORKFLOWS.md#워크플로우-json-형식-v1) · [JSON Schema](lablive/core/workflow.schema.json) · [입출력 목록](docs/workflow/ports.v1.json) · [예제](docs/workflow/example.v1.json) |
 | Keithley 2400과 Newport 1936-R로 LED 구동, 안정화 판정, 펄스 측정 | [LED 사용 설명서](docs/archive/LED.md) |
 | 기능 변경, 테스트, 배포 준비 | [작업별 개발 안내](AGENTS.md) |
 

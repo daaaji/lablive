@@ -1034,17 +1034,33 @@ class StudioWindow(QMainWindow):
 
     def load_selected_preset(self) -> None:
         item = self.preset_list.currentItem()
-        if item is None:
+        if item is None or self._running:
             return
         name = item.data(Qt.ItemDataRole.UserRole)
-        self.load_graph(PresetLibrary.load_preset(name, config.presets_dir()))
-        self._log_queue.put(f"프리셋 로드됨: {name}")
+        self._open_design(lambda: PresetLibrary.load_preset(name, config.presets_dir()), name)
+
+    def _open_design(self, read, source):
+        try:
+            graph = read()
+            errors = graph.port_errors()
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            QMessageBox.warning(self, "워크플로우 열기 실패", f"{source}\n{exc}")
+            return
+        self.load_graph(graph)
+        self._log_queue.put(f"그래프 불러옴: {source}")
+        if errors:
+            QMessageBox.warning(self, "연결 확인 필요", "연결 정보를 보존했습니다. 실행 전에 수정하세요.\n"
+                                + "\n".join(errors))
 
     def save_current_as_preset(self) -> None:
         name, ok = QInputDialog.getText(self, "프리셋 저장", "새 프리셋 이름:", text=self.graph.name)
         if not ok or not name.strip():
             return
-        path = PresetLibrary.save_preset(name.strip(), self.graph, config.presets_dir())
+        try:
+            path = PresetLibrary.save_preset(name.strip(), self.graph, config.presets_dir())
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            QMessageBox.warning(self, "프리셋 저장 실패", str(exc))
+            return
         self.refresh_preset_list()
         self._log_queue.put(f"프리셋 저장됨: {path}")
 
@@ -2418,14 +2434,19 @@ class StudioWindow(QMainWindow):
     def save_graph_dialog(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "그래프 저장", "flow.json", "JSON (*.json)")
         if path:
-            self.graph.save_json(path)
+            try:
+                self.graph.save_json(path)
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                QMessageBox.warning(self, "워크플로우 저장 실패", str(exc))
+                return
             self._log_queue.put(f"그래프 저장됨: {path}")
 
     def load_graph_dialog(self) -> None:
+        if self._running:
+            return
         path, _ = QFileDialog.getOpenFileName(self, "그래프 열기", "", "JSON (*.json)")
         if path:
-            self.load_graph(FlowGraph.load_json(path))
-            self._log_queue.put(f"그래프 불러옴: {path}")
+            self._open_design(lambda: FlowGraph.load_json(path), path)
 
     def export_origin_dialog(self, sink_id: str | None = None, fmt: str | None = None) -> None:
         if sink_id is None:

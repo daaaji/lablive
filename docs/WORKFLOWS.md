@@ -61,8 +61,38 @@
 `LabStore.get_run(id)`의 `params.execution_plan.blocks`는 반복을 펼치기 전 그룹과 배치 목록이다. `group`이 null이면 자유 노드다. `summary.started_batches`는 실제 시작한 배치별 노드 ID를 반복 순서대로 담는다. 한 배치 안의 ID 순서는 병렬 작업의 완료 순서를 뜻하지 않는다. 백그라운드 폴링은 별도 배치로 세지 않는다.
 
 - [x] 타 제조사를 가정한 모의 SMU 플러그인으로 역할을 재연결했다. 그룹·와이어·For·If와 동적 설정을 보존하고 출력 누락, 물리량·단위·설정값과 측정값·스칼라와 배열의 불일치 및 필수 입력 결손을 장비 연결 전에 차단했다. `tests/test_role_rebinding.py`의 `test_studio_reconnect_preserves_design`, `test_rebound_loop_wire_branch_and_dynamic_parameter`, `test_unsupported_outputs_block_before_open`, `test_scope_requires_array_port` 참조. 실장비 미검증.
-- [ ] 워크플로우에 형식 버전을 저장한다. 공개 스키마·노드 입출력 목록·예제 JSON으로 외부 도구가 만든 초안을 열고, 미지원 버전이나 누락된 포트를 조용히 삭제하지 않는지 검사한다.
+- [x] 워크플로우 형식 v1과 공개 스키마·노드 입출력 목록·예제 JSON을 추가했다. 외부 초안과 내장 프리셋의 왕복, 구버전 변환, 미지원 버전 거부 및 누락 포트 보존을 확인했다. `tests/test_workflow_format.py`의 `test_schema_catalog_and_builtin_roundtrips`, `test_legacy_upgrade_and_nested_version`, `test_studio_rejection_preserves_open_graph_and_warns_on_missing_port` 참조.
 - [x] While 조건 충족과 반복 한도 소진을 구분한다. 안정화에 실패해 한도에 도달하면 `LIMIT_REACHED`를 상위 그룹에 전달하고 성공 경로로 넘어가지 않는다. `test_condition_met_on_last_iteration`, `test_limit_reached_propagates_without_success_path`, `test_wait_result_decides_final_while_check`
+
+### 워크플로우 JSON 형식 v1
+
+[공개 JSON Schema (Draft 2020-12)](../lablive/core/workflow.schema.json) · [내장 노드 입출력 목록](workflow/ports.v1.json) · [장비 없는 예제](workflow/example.v1.json)
+
+저장소 루트에서 가상환경을 활성화하고 `python -m pip install -e ".[studio]"`로 검증기 의존성을 설치한다. `lablive studio --sim`에서 예제 파일을 열고 오프라인 검사 후 실행한다. 대기 노드의 0.01초가 Math를 거쳐 결과 버퍼에 `ms = 10.0`으로 남는다. 예제에는 장비 노드나 HTTP 호출이 없다.
+
+| 항목 | 외부 도구 작성 규칙 |
+| --- | --- |
+| 문서 | UTF-8 JSON 객체에 정수 `format_version: 1`, 배열 `nodes`와 `edges`를 넣는다. `name`과 `groups`는 선택 사항이다. |
+| 그룹 | `id`는 그룹 안에서 중복되지 않게 정한다. `parent_group_id`는 상위 그룹을 가리킨다. `loop_mode`는 `repeat`, `for`, `while`, `if`, `else` 중 하나이며 If와 While은 `while_expr`을 사용한다. |
+| 노드 | 노드 전체에서 고유한 `id`와 `kind`가 필요하다. `group_id`와 `step_order`로 소속과 순서를 정한다. 설정은 `config`에 넣는다. 수식에서 참조할 ID는 Python 식별자 형태를 권장한다. |
+| 포트 | `inputs`·`outputs`에는 이름을, `input_specs`·`output_specs`에는 이름별 규격을 넣는다. 장비·제어·레시피·Math에는 `record` 출력이 있고 Math·Plot·Sink의 입력 목록이 비어 있으면 `in`을 사용한다. |
+| 연결 | `src_node`, `src_port`, `dst_node`, `dst_port`를 모두 명시한다. 이름이 바뀐 장비 출력은 [역할 재연결](#다른-제조사-장비로-역할-재연결)로 복구한다. |
+
+입출력 목록의 `kinds`는 기본 포트, `operations`는 내장 장비·제어 모드의 역할, 설정 입력 및 출력 규격, `recipes`는 레시피별 장비 역할과 설정·출력 목록이다. `params.type`은 Python 설정 자료형이다. 플러그인은 포함하지 않는다. 내장 선언을 변경한 경우 `python -m lablive.core.workflow_catalog docs/workflow/ports.v1.json`으로 목록을 다시 생성한다.
+
+형식 검사는 파일 구조를 확인한다. 실행 가능 여부는 연결·수식·장비 호환성·안전 한도 검사까지 거쳐야 한다. Python에서 장비를 열지 않고 파일을 확인할 수 있다.
+
+```python
+from lablive.core.flow import FlowGraph
+from lablive.core.modes import ModeRegistry
+
+graph = FlowGraph.load_json("docs/workflow/example.v1.json")
+print(graph.describe_plan(ModeRegistry().load_all())["errors"])  # []
+```
+
+- 버전이 없는 기존 파일은 열 때만 변환한다. 과거에 생략할 수 있던 연결 포트는 `record`와 `in`으로 복원한다. 저장할 때 v1을 기록한다. 그룹 라이브러리의 바깥쪽 `format`과 내부 `graph.format_version`은 별개다.
+- 미지원 버전, 중복 JSON 키·노드 ID·그룹 ID, 존재하지 않는 소속 그룹, v1 연결의 필드 누락은 파일 열기 단계에서 거부한다. Studio에 열려 있던 작업은 유지한다.
+- 연결 필드가 모두 있지만 참조한 노드나 포트가 사라진 초안은 경고와 함께 연다. 그릴 수 없는 연결도 JSON에 남고 실행은 차단된다. 원본을 수정하거나 포트를 복구한 뒤 다시 검사한다.
 
 ### 다른 제조사 장비로 역할 재연결
 

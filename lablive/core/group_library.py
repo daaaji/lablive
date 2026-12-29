@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from .flow import FlowEdge, FlowGraph, FlowGroup, PortSpec
+from .workflow_format import read_json, validate_workflow
 
 
 @dataclass(frozen=True)
@@ -128,9 +129,9 @@ class GroupLibrary:
         group.parent_group_id = None
         group.library_name, group.library_version = name, version
         _validate(sub, root)
-        data = {"format": 1, "root": root, "graph": sub.to_dict(),
+        data = {"format": 1, "root": root, "graph": validate_workflow(sub.to_dict()),
                 "ports": [asdict(p) for p in public_ports(sub, root)]}
-        content = json.dumps(data, ensure_ascii=False, indent=2)
+        content = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
         self.directory.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8") as stream:
             stream.write(content)
@@ -140,7 +141,7 @@ class GroupLibrary:
 
     def load(self, name: str, version: int) -> tuple[FlowGraph, str]:
         name = next((n for n, v in self.versions(name) if v == version), name)
-        data = json.loads(self._path(name, version).read_text(encoding="utf-8"))
+        data = read_json(self._path(name, version))
         if data["format"] != 1:
             raise ValueError("지원하지 않는 그룹 형식입니다.")
         sub = FlowGraph.from_dict(data["graph"])

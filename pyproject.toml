@@ -8,7 +8,7 @@ version = "0.9.0b8"
 description = "Keithley 2400 (RS-232/GPIB) + Newport 1936-R LED drive / photocurrent stability monitor"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
-dependencies = ["pyserial>=3.4", "pyvisa>=1.13", "numpy>=1.21", "matplotlib>=3.6", "pyyaml>=6.0", "openpyxl>=3.1"]
+dependencies = ["pyserial>=3.4", "pyvisa>=1.13", "numpy>=1.21", "matplotlib>=3.6", "pyyaml>=6.0", "openpyxl>=3.1", "jsonschema>=4.18,<5"]
 
 [project.optional-dependencies]
 gpib = ["pyvisa>=1.13"]
@@ -29,4 +29,5 @@ lablive-selftest = "lablive.cli.selftest:entry"
 packages = ["lablive", "lablive.cli", "lablive.core", "lablive.drivers", "lablive.recipes"]
 
 [tool.setuptools.package-data]
+"lablive.core" = ["workflow.schema.json"]
 "lablive.drivers" = ["*.yaml"]

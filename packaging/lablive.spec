@@ -10,7 +10,8 @@ HIDDEN = ["matplotlib.backends.backend_agg", "matplotlib.backends.backend_tkagg"
           "lablive.core.safety", "lablive.core.store", "lablive.core.export", "lablive.core.recipe",
           "lablive.core.gui_launcher",
           "lablive.drivers", "lablive.recipes", "lablive.sim"]
-DATAS = [(os.path.join(SRC, "lablive", "drivers"), os.path.join("lablive", "drivers")),
+DATAS = [(os.path.join(SRC, "lablive", "core", "workflow.schema.json"), os.path.join("lablive", "core")),
+         (os.path.join(SRC, "lablive", "drivers"), os.path.join("lablive", "drivers")),
          (os.path.join(SRC, "lablive", "recipes"), os.path.join("lablive", "recipes"))]
 EXCL = ["PyQt5", "PyQt6", "PySide2", "PySide6", "IPython", "jupyter", "pytest", "scipy", "pandas"]
 

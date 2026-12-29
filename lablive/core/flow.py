@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from .bus import bus_key
 from .references import ReferencePlan
 from .http_analysis import AnalysisRun
+from .workflow_format import FORMAT_VERSION, read_json, validate_workflow
 from .variables import RunVariables, VariableError, eval_math_block, eval_math_expr, number, state_locked
 from .stability import StabilityMonitor, WhileLimitReached
 
@@ -184,7 +185,7 @@ class FlowGroup:
             "settle_s": float(self.settle_s),
             "muted": bool(self.muted),
             "parent_group_id": self.parent_group_id,
-            "loop_mode": str(self.loop_mode or "repeat"),
+            "loop_mode": self.loop_kind,
             "while_expr": str(self.while_expr or ""),
             "max_iters": int(self.max_iters),
             "for_var": str(self.for_var or ""),
@@ -721,6 +722,7 @@ class FlowGraph:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "format_version": FORMAT_VERSION,
             "name": self.name,
             "groups": [g.to_dict() for g in self.groups.values()],
             "nodes": [n.to_dict() for n in self.nodes.values()],
@@ -729,6 +731,7 @@ class FlowGraph:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FlowGraph:
+        data = validate_workflow(data)
         g = cls(name=str(data.get("name") or "untitled"))
         for gd in data.get("groups") or []:
             g.add_group(FlowGroup.from_dict(gd))
@@ -742,12 +745,13 @@ class FlowGraph:
     def save_json(self, path: str | os.PathLike[str]) -> Path:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        data = validate_workflow(self.to_dict())
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
         return p
 
     @classmethod
     def load_json(cls, path: str | os.PathLike[str]) -> FlowGraph:
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+        return cls.from_dict(read_json(path))
 
 
 class FlowEngine:

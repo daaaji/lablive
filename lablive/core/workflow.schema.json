@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:lablive:workflow:1",
+  "title": "lablive Studio workflow v1",
+  "description": "Portable design. Port references and instrument compatibility are checked separately by Studio.",
+  "type": "object",
+  "required": ["format_version", "nodes", "edges"],
+  "additionalProperties": false,
+  "properties": {
+    "format_version": {"type": "integer", "const": 1},
+    "name": {"type": "string", "default": "untitled"},
+    "groups": {"type": "array", "items": {"$ref": "#/$defs/group"}, "default": []},
+    "nodes": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+    "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}}
+  },
+  "$defs": {
+    "key": {"type": "string", "pattern": "\\S"},
+    "parent": {"type": ["string", "null"], "pattern": "\\S"},
+    "ports": {"type": "array", "items": {"$ref": "#/$defs/key"}},
+    "specs": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/key"},
+      "additionalProperties": {"$ref": "#/$defs/port"}
+    },
+    "port": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dtype": {"enum": ["any", "record", "number", "bool", "string"], "default": "any"},
+        "unit": {"type": "string"},
+        "required": {"type": "boolean", "default": false},
+        "description": {"type": "string"},
+        "quantity": {"type": "string"},
+        "value_kind": {"enum": ["", "measurement", "setpoint"]},
+        "shape": {"enum": ["scalar", "array"], "default": "scalar"}
+      }
+    },
+    "group": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/key"},
+        "title": {"type": "string"},
+        "x": {"type": "number"},
+        "y": {"type": "number"},
+        "w": {"type": "number", "exclusiveMinimum": 0},
+        "h": {"type": "number", "exclusiveMinimum": 0},
+        "order": {"type": "integer"},
+        "repeat": {"type": "integer", "minimum": 1},
+        "settle_s": {"type": "number", "minimum": 0},
+        "muted": {"type": "boolean"},
+        "parent_group_id": {"$ref": "#/$defs/parent"},
+        "loop_mode": {"enum": ["repeat", "for", "while", "if", "else"], "default": "repeat"},
+        "while_expr": {"type": "string", "description": "Condition for while or if"},
+        "max_iters": {"type": "integer", "minimum": 1},
+        "for_var": {"type": "string"},
+        "for_values": {"type": "string"},
+        "library_name": {"type": "string"},
+        "library_version": {"type": "integer", "minimum": 0}
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": ["id", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/key"},
+        "kind": {"enum": ["instrument", "control", "source", "math", "plot", "sink"]},
+        "title": {"type": "string"},
+        "x": {"type": "number"},
+        "y": {"type": "number"},
+        "group_id": {"$ref": "#/$defs/parent"},
+        "step_order": {"type": "integer"},
+        "inputs": {"$ref": "#/$defs/ports"},
+        "outputs": {"$ref": "#/$defs/ports"},
+        "input_specs": {"$ref": "#/$defs/specs"},
+        "output_specs": {"$ref": "#/$defs/specs"},
+        "config": {
+          "type": "object",
+          "description": "Extensible node settings. Mode parameters and expressions are validated during preflight.",
+          "properties": {
+            "driver": {"type": ["string", "null"]},
+            "address": {"type": ["string", "null"]},
+            "mode": {"type": "string"},
+            "recipe": {"type": "string"},
+            "required_role": {"type": "string"},
+            "depends_on": {"type": ["string", "null"]},
+            "params": {"type": "object"},
+            "output_map": {"type": "object", "additionalProperties": {"$ref": "#/$defs/key"}},
+            "expr": {"type": "string"}
+          }
+        }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "required": ["src_node", "src_port", "dst_node", "dst_port"],
+      "additionalProperties": false,
+      "properties": {
+        "src_node": {"$ref": "#/$defs/key"},
+        "src_port": {"$ref": "#/$defs/key"},
+        "dst_node": {"$ref": "#/$defs/key"},
+        "dst_port": {"$ref": "#/$defs/key"}
+      }
+    }
+  }
+}

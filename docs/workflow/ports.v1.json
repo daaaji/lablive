@@ -1,0 +1,1720 @@
+{
+  "format_version": 1,
+  "kinds": {
+    "instrument": {
+      "inputs": [],
+      "outputs": [
+        "record"
+      ],
+      "fields": "operations"
+    },
+    "control": {
+      "inputs": [],
+      "outputs": [
+        "record"
+      ],
+      "fields": "operations"
+    },
+    "source": {
+      "inputs": [],
+      "outputs": [
+        "record"
+      ],
+      "fields": "recipes"
+    },
+    "math": {
+      "inputs": [
+        "in"
+      ],
+      "outputs": [
+        "record"
+      ],
+      "fields": "expression"
+    },
+    "plot": {
+      "inputs": [
+        "in"
+      ],
+      "outputs": []
+    },
+    "sink": {
+      "inputs": [
+        "in"
+      ],
+      "outputs": []
+    }
+  },
+  "operations": [
+    {
+      "kind": "instrument",
+      "driver": "agilent81110a",
+      "mode": "pulse_hold",
+      "roles": [
+        "pulse_generator"
+      ],
+      "params": {
+        "high_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "period_us": {
+          "type": "float",
+          "unit": "us",
+          "required": false
+        },
+        "width_ns": {
+          "type": "float",
+          "unit": "ns",
+          "required": false
+        }
+      },
+      "outputs": {
+        "high_v": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "scalar",
+          "quantity": "voltage",
+          "value_kind": "setpoint"
+        },
+        "period_us": {
+          "dtype": "number",
+          "unit": "us",
+          "shape": "scalar",
+          "quantity": "period",
+          "value_kind": "setpoint"
+        },
+        "width_ns": {
+          "dtype": "number",
+          "unit": "ns",
+          "shape": "scalar",
+          "quantity": "pulse_width",
+          "value_kind": "setpoint"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "agilent_dso6104a",
+      "mode": "scope_capture",
+      "roles": [
+        "oscilloscope"
+      ],
+      "params": {
+        "channel": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "points": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": {
+        "t_ns": {
+          "dtype": "number",
+          "unit": "ns",
+          "shape": "array",
+          "quantity": "time",
+          "value_kind": "measurement"
+        },
+        "V": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "array",
+          "quantity": "voltage",
+          "value_kind": "measurement"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "agilent_dso6104a",
+      "mode": "scope_monitor_hold",
+      "roles": [
+        "oscilloscope"
+      ],
+      "params": {
+        "channel": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "points": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": {
+        "t_ns": {
+          "dtype": "number",
+          "unit": "ns",
+          "shape": "array",
+          "quantity": "time",
+          "value_kind": "measurement"
+        },
+        "V": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "array",
+          "quantity": "voltage",
+          "value_kind": "measurement"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "chromex250is",
+      "mode": "mono_check",
+      "roles": [
+        "monochromator"
+      ],
+      "params": {},
+      "outputs": {
+        "wavelength_nm": {
+          "dtype": "number",
+          "unit": "nm",
+          "shape": "scalar",
+          "quantity": "wavelength",
+          "value_kind": "measurement"
+        },
+        "photon_freq_THz": {
+          "dtype": "number",
+          "unit": "THz",
+          "shape": "scalar"
+        },
+        "photon_energy_eV": {
+          "dtype": "number",
+          "unit": "eV",
+          "shape": "scalar"
+        },
+        "grating": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "entrance_slit_um": {
+          "dtype": "number",
+          "unit": "um",
+          "shape": "scalar"
+        },
+        "exit_slit_um": {
+          "dtype": "number",
+          "unit": "um",
+          "shape": "scalar"
+        },
+        "scan_speed_nm_min": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "chromex250is",
+      "mode": "monochromator_hold",
+      "roles": [
+        "monochromator"
+      ],
+      "params": {
+        "wavelength_nm": {
+          "type": "float",
+          "unit": "nm",
+          "required": false
+        },
+        "grating": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "entrance_slit_um": {
+          "type": "int",
+          "unit": "um",
+          "required": false
+        },
+        "exit_slit_um": {
+          "type": "int",
+          "unit": "um",
+          "required": false
+        }
+      },
+      "outputs": {
+        "wavelength_nm": {
+          "dtype": "number",
+          "unit": "nm",
+          "shape": "scalar",
+          "quantity": "wavelength",
+          "value_kind": "setpoint"
+        },
+        "photon_freq_THz": {
+          "dtype": "number",
+          "unit": "THz",
+          "shape": "scalar"
+        },
+        "photon_energy_eV": {
+          "dtype": "number",
+          "unit": "eV",
+          "shape": "scalar"
+        },
+        "grating": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "entrance_slit_um": {
+          "dtype": "number",
+          "unit": "um",
+          "shape": "scalar"
+        },
+        "exit_slit_um": {
+          "dtype": "number",
+          "unit": "um",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "chromex250is",
+      "mode": "wavelength_sweep",
+      "roles": [
+        "monochromator"
+      ],
+      "params": {
+        "wl_start_nm": {
+          "type": "float",
+          "unit": "nm",
+          "required": false
+        },
+        "wl_stop_nm": {
+          "type": "float",
+          "unit": "nm",
+          "required": false
+        },
+        "wl_step_nm": {
+          "type": "float",
+          "unit": "nm",
+          "required": false
+        },
+        "grating": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "entrance_slit_um": {
+          "type": "int",
+          "unit": "um",
+          "required": false
+        },
+        "exit_slit_um": {
+          "type": "int",
+          "unit": "um",
+          "required": false
+        },
+        "settle_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        }
+      },
+      "outputs": {
+        "wavelength_nm": {
+          "dtype": "number",
+          "unit": "nm",
+          "shape": "scalar",
+          "quantity": "wavelength",
+          "value_kind": "setpoint"
+        },
+        "photon_freq_THz": {
+          "dtype": "number",
+          "unit": "THz",
+          "shape": "scalar"
+        },
+        "photon_energy_eV": {
+          "dtype": "number",
+          "unit": "eV",
+          "shape": "scalar"
+        },
+        "grating": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "entrance_slit_um": {
+          "dtype": "number",
+          "unit": "um",
+          "shape": "scalar"
+        },
+        "exit_slit_um": {
+          "dtype": "number",
+          "unit": "um",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "control",
+      "driver": "control",
+      "mode": "wait_delay",
+      "roles": [],
+      "params": {
+        "seconds": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "label": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": {
+        "waited_s": {
+          "dtype": "number",
+          "unit": "s",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "control",
+      "driver": "control",
+      "mode": "wait_until",
+      "roles": [],
+      "params": {
+        "source_id": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "field": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "target": {
+          "type": "float",
+          "unit": "",
+          "required": false
+        },
+        "tolerance": {
+          "type": "float",
+          "unit": "",
+          "required": false
+        },
+        "stable_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "timeout_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "max_gap_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        }
+      },
+      "outputs": {
+        "value": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "stable_s": {
+          "dtype": "number",
+          "unit": "s",
+          "shape": "scalar"
+        },
+        "waited_s": {
+          "dtype": "number",
+          "unit": "s",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "hioki3532",
+      "mode": "cf_sweep",
+      "roles": [
+        "impedance_analyzer"
+      ],
+      "params": {
+        "f_start": {
+          "type": "float",
+          "unit": "Hz",
+          "required": false
+        },
+        "f_stop": {
+          "type": "float",
+          "unit": "Hz",
+          "required": false
+        },
+        "points": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "log_scale": {
+          "type": "bool",
+          "unit": "",
+          "required": false
+        },
+        "step_hz": {
+          "type": "float",
+          "unit": "Hz",
+          "required": false
+        },
+        "freq_segments": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "level_mode": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "level_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "level_i": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "speed": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "items": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "settle_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        }
+      },
+      "outputs": {
+        "freq_Hz": {
+          "dtype": "number",
+          "unit": "Hz",
+          "shape": "scalar",
+          "quantity": "frequency",
+          "value_kind": "setpoint"
+        },
+        "Z": {
+          "dtype": "number",
+          "unit": "Ω",
+          "shape": "scalar",
+          "quantity": "impedance",
+          "value_kind": "measurement"
+        },
+        "phase_deg": {
+          "dtype": "number",
+          "unit": "deg",
+          "shape": "scalar",
+          "quantity": "phase",
+          "value_kind": "measurement"
+        },
+        "Cp": {
+          "dtype": "number",
+          "unit": "F",
+          "shape": "scalar",
+          "quantity": "parallel_capacitance",
+          "value_kind": "measurement"
+        },
+        "Cs": {
+          "dtype": "number",
+          "unit": "F",
+          "shape": "scalar",
+          "quantity": "series_capacitance",
+          "value_kind": "measurement"
+        },
+        "D": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar",
+          "quantity": "dissipation_factor",
+          "value_kind": "measurement"
+        },
+        "Q": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar",
+          "quantity": "quality_factor",
+          "value_kind": "measurement"
+        },
+        "Rs": {
+          "dtype": "number",
+          "unit": "Ω",
+          "shape": "scalar",
+          "quantity": "series_resistance",
+          "value_kind": "measurement"
+        },
+        "Rp": {
+          "dtype": "number",
+          "unit": "Ω",
+          "shape": "scalar",
+          "quantity": "parallel_resistance",
+          "value_kind": "measurement"
+        },
+        "X": {
+          "dtype": "number",
+          "unit": "Ω",
+          "shape": "scalar",
+          "quantity": "reactance",
+          "value_kind": "measurement"
+        },
+        "B": {
+          "dtype": "number",
+          "unit": "S",
+          "shape": "scalar",
+          "quantity": "susceptance",
+          "value_kind": "measurement"
+        },
+        "G": {
+          "dtype": "number",
+          "unit": "S",
+          "shape": "scalar",
+          "quantity": "conductance",
+          "value_kind": "measurement"
+        },
+        "Y": {
+          "dtype": "number",
+          "unit": "S",
+          "shape": "scalar",
+          "quantity": "admittance",
+          "value_kind": "measurement"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "hioki3532",
+      "mode": "lcr_check",
+      "roles": [
+        "impedance_analyzer"
+      ],
+      "params": {
+        "measure_once": {
+          "type": "bool",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": {
+        "freq_Hz": {
+          "dtype": "number",
+          "unit": "Hz",
+          "shape": "scalar",
+          "quantity": "frequency",
+          "value_kind": "setpoint"
+        },
+        "Z": {
+          "dtype": "number",
+          "unit": "Ω",
+          "shape": "scalar",
+          "quantity": "impedance",
+          "value_kind": "measurement"
+        },
+        "phase_deg": {
+          "dtype": "number",
+          "unit": "deg",
+          "shape": "scalar",
+          "quantity": "phase",
+          "value_kind": "measurement"
+        },
+        "Cp": {
+          "dtype": "number",
+          "unit": "F",
+          "shape": "scalar",
+          "quantity": "parallel_capacitance",
+          "value_kind": "measurement"
+        },
+        "D": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar",
+          "quantity": "dissipation_factor",
+          "value_kind": "measurement"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "hioki3532",
+      "mode": "spot_measure",
+      "roles": [
+        "impedance_analyzer"
+      ],
+      "params": {
+        "freq_hz": {
+          "type": "float",
+          "unit": "Hz",
+          "required": false
+        },
+        "level_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "count": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "interval_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "items": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": {
+        "freq_Hz": {
+          "dtype": "number",
+          "unit": "Hz",
+          "shape": "scalar",
+          "quantity": "frequency",
+          "value_kind": "setpoint"
+        },
+        "Z": {
+          "dtype": "number",
+          "unit": "Ω",
+          "shape": "scalar",
+          "quantity": "impedance",
+          "value_kind": "measurement"
+        },
+        "phase_deg": {
+          "dtype": "number",
+          "unit": "deg",
+          "shape": "scalar",
+          "quantity": "phase",
+          "value_kind": "measurement"
+        },
+        "Cp": {
+          "dtype": "number",
+          "unit": "F",
+          "shape": "scalar",
+          "quantity": "parallel_capacitance",
+          "value_kind": "measurement"
+        },
+        "D": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar",
+          "quantity": "dissipation_factor",
+          "value_kind": "measurement"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "hioki3532",
+      "mode": "spot_monitor_hold",
+      "roles": [
+        "impedance_analyzer"
+      ],
+      "params": {
+        "freq_hz": {
+          "type": "float",
+          "unit": "Hz",
+          "required": false
+        },
+        "level_mode": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "level_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "items": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "level_i": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "speed": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": {
+        "freq_Hz": {
+          "dtype": "number",
+          "unit": "Hz",
+          "shape": "scalar",
+          "quantity": "frequency",
+          "value_kind": "setpoint"
+        },
+        "Z": {
+          "dtype": "number",
+          "unit": "Ω",
+          "shape": "scalar",
+          "quantity": "impedance",
+          "value_kind": "measurement"
+        },
+        "phase_deg": {
+          "dtype": "number",
+          "unit": "deg",
+          "shape": "scalar",
+          "quantity": "phase",
+          "value_kind": "measurement"
+        },
+        "Cp": {
+          "dtype": "number",
+          "unit": "F",
+          "shape": "scalar",
+          "quantity": "parallel_capacitance",
+          "value_kind": "measurement"
+        },
+        "D": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar",
+          "quantity": "dissipation_factor",
+          "value_kind": "measurement"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "keithley2400",
+      "mode": "cc_hold",
+      "roles": [
+        "source_meter"
+      ],
+      "params": {
+        "current_a": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "compliance_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "settle_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        }
+      },
+      "outputs": {
+        "set_I_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar",
+          "quantity": "current",
+          "value_kind": "setpoint"
+        },
+        "meas_V": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "scalar",
+          "quantity": "voltage",
+          "value_kind": "measurement"
+        },
+        "meas_I_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar",
+          "quantity": "current",
+          "value_kind": "measurement"
+        },
+        "trip": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "keithley2400",
+      "mode": "dc_bias_hold",
+      "roles": [
+        "source_meter"
+      ],
+      "params": {
+        "voltage_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "ilim_a": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "settle_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        }
+      },
+      "outputs": {
+        "set_V": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "scalar",
+          "quantity": "voltage",
+          "value_kind": "setpoint"
+        },
+        "meas_V": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "scalar",
+          "quantity": "voltage",
+          "value_kind": "measurement"
+        },
+        "meas_I_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar",
+          "quantity": "current",
+          "value_kind": "measurement"
+        },
+        "trip": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "keithley2400",
+      "mode": "iv_sweep",
+      "roles": [
+        "source_meter"
+      ],
+      "params": {
+        "i_start": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "i_stop": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "points": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "compliance_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "dwell_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        }
+      },
+      "outputs": {
+        "set_I_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar",
+          "quantity": "current",
+          "value_kind": "setpoint"
+        },
+        "meas_V": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "scalar",
+          "quantity": "voltage",
+          "value_kind": "measurement"
+        },
+        "meas_I_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar",
+          "quantity": "current",
+          "value_kind": "measurement"
+        },
+        "trip": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "keithley2400",
+      "mode": "read_bias",
+      "roles": [
+        "source_meter"
+      ],
+      "params": {},
+      "outputs": {
+        "meas_V": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "scalar",
+          "quantity": "voltage",
+          "value_kind": "measurement"
+        },
+        "meas_I_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar",
+          "quantity": "current",
+          "value_kind": "measurement"
+        },
+        "trip": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "keithley2400",
+      "mode": "status_check",
+      "roles": [
+        "source_meter"
+      ],
+      "params": {},
+      "outputs": {
+        "out_on": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "keithley2400",
+      "mode": "voltage_segment_sweep",
+      "roles": [
+        "source_meter"
+      ],
+      "params": {
+        "segments": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "ilim_a": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "dwell_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "nplc": {
+          "type": "float",
+          "unit": "",
+          "required": false
+        },
+        "stop_on_trip": {
+          "type": "bool",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": {
+        "step": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "seg_idx": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "set_V": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "scalar",
+          "quantity": "voltage",
+          "value_kind": "setpoint"
+        },
+        "meas_V": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "scalar",
+          "quantity": "voltage",
+          "value_kind": "measurement"
+        },
+        "meas_I_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar",
+          "quantity": "current",
+          "value_kind": "measurement"
+        },
+        "trip": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "newport1936",
+      "mode": "continuous_read",
+      "roles": [
+        "optical_detector"
+      ],
+      "params": {
+        "units": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "lambda_nm": {
+          "type": "int",
+          "unit": "nm",
+          "required": false
+        },
+        "samples": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "interval_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "meas_mode": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "range_mode": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "range_idx": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "filter_mode": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "analog_filter": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "digital_filter": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "restore_state": {
+          "type": "bool",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": {
+        "t_s": {
+          "dtype": "number",
+          "unit": "s",
+          "shape": "scalar"
+        },
+        "reading": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "power_W": {
+          "dtype": "number",
+          "unit": "W",
+          "shape": "scalar",
+          "quantity": "optical_power",
+          "value_kind": "measurement"
+        },
+        "I_pd_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar",
+          "quantity": "current",
+          "value_kind": "measurement"
+        },
+        "lambda_nm": {
+          "dtype": "number",
+          "unit": "nm",
+          "shape": "scalar",
+          "quantity": "wavelength",
+          "value_kind": "setpoint"
+        },
+        "range_idx": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "newport1936",
+      "mode": "live_monitor",
+      "roles": [
+        "optical_detector"
+      ],
+      "params": {
+        "units": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "lambda_nm": {
+          "type": "int",
+          "unit": "nm",
+          "required": false
+        },
+        "meas_mode": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "range_mode": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "range_idx": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "filter_mode": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "analog_filter": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "digital_filter": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "restore_state": {
+          "type": "bool",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": {
+        "reading": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "power_W": {
+          "dtype": "number",
+          "unit": "W",
+          "shape": "scalar",
+          "quantity": "optical_power",
+          "value_kind": "measurement"
+        },
+        "I_pd_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar",
+          "quantity": "current",
+          "value_kind": "measurement"
+        },
+        "lambda_nm": {
+          "dtype": "number",
+          "unit": "nm",
+          "shape": "scalar",
+          "quantity": "wavelength",
+          "value_kind": "setpoint"
+        },
+        "range_idx": {
+          "dtype": "any",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    }
+  ],
+  "recipes": [
+    {
+      "recipe": "bus_check",
+      "required_roles": {},
+      "optional_roles": {},
+      "params": {},
+      "outputs": []
+    },
+    {
+      "recipe": "cf_sweep",
+      "required_roles": {
+        "lcr": "impedance_analyzer"
+      },
+      "optional_roles": {
+        "smu": "source_meter"
+      },
+      "params": {
+        "f_start": {
+          "type": "float",
+          "unit": "Hz",
+          "required": false
+        },
+        "f_stop": {
+          "type": "float",
+          "unit": "Hz",
+          "required": false
+        },
+        "points": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "log_scale": {
+          "type": "bool",
+          "unit": "",
+          "required": false
+        },
+        "step_hz": {
+          "type": "float",
+          "unit": "Hz",
+          "required": false
+        },
+        "freq_segments": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "level_mode": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "level_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "level_i": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "dc_bias_v": {
+          "type": "str",
+          "unit": "V",
+          "required": false
+        },
+        "dc_ilim_a": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "dc_settle_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "speed": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "averaging": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "settle_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "items": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "read_monitor": {
+          "type": "bool",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": [
+        "freq_Hz",
+        "Z",
+        "phase_deg",
+        "Cp",
+        "Cs",
+        "D",
+        "Q",
+        "Rs",
+        "Rp",
+        "X",
+        "B",
+        "G",
+        "Y",
+        "V_moni",
+        "I_moni",
+        "dc_bias_V"
+      ]
+    },
+    {
+      "recipe": "ito_link",
+      "required_roles": {
+        "pulser": "pulse_generator",
+        "scope": "oscilloscope"
+      },
+      "optional_roles": {},
+      "params": {
+        "mode": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "high_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "reps": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "ch2_imp": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": []
+    },
+    {
+      "recipe": "lcr_check",
+      "required_roles": {
+        "lcr": "impedance_analyzer"
+      },
+      "optional_roles": {},
+      "params": {
+        "measure_once": {
+          "type": "bool",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": [
+        "freq_Hz",
+        "Z",
+        "phase_deg",
+        "Cp",
+        "D"
+      ]
+    },
+    {
+      "recipe": "loop_example",
+      "required_roles": {
+        "smu": "source_meter"
+      },
+      "optional_roles": {
+        "detector": "optical_detector"
+      },
+      "params": {
+        "cycles": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "settle_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "i_stop": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "points": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "compliance_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        }
+      },
+      "outputs": []
+    },
+    {
+      "recipe": "precise_timing",
+      "required_roles": {
+        "pulser": "pulse_generator",
+        "scope": "oscilloscope"
+      },
+      "optional_roles": {},
+      "params": {
+        "acquisitions": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "case_filter": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "settle_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "high_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        }
+      },
+      "outputs": []
+    },
+    {
+      "recipe": "pulse_scope",
+      "required_roles": {
+        "pulser": "pulse_generator",
+        "scope": "oscilloscope"
+      },
+      "optional_roles": {},
+      "params": {
+        "shots": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "high_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        }
+      },
+      "outputs": []
+    },
+    {
+      "recipe": "smu_iv",
+      "required_roles": {
+        "smu": "source_meter"
+      },
+      "optional_roles": {
+        "detector": "optical_detector"
+      },
+      "params": {
+        "i_start": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "i_stop": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "points": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "compliance_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "dwell_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "rsense": {
+          "type": "bool",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": [
+        "set_I_A",
+        "meas_V",
+        "meas_I_A",
+        "trip",
+        "I_pd_A"
+      ]
+    },
+    {
+      "recipe": "spectral_responsivity",
+      "required_roles": {
+        "mono": "monochromator"
+      },
+      "optional_roles": {
+        "detector": "optical_detector",
+        "smu": "source_meter"
+      },
+      "params": {
+        "wl_start_nm": {
+          "type": "float",
+          "unit": "nm",
+          "required": false
+        },
+        "wl_stop_nm": {
+          "type": "float",
+          "unit": "nm",
+          "required": false
+        },
+        "wl_step_nm": {
+          "type": "float",
+          "unit": "nm",
+          "required": false
+        },
+        "grating": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "entrance_slit_um": {
+          "type": "int",
+          "unit": "um",
+          "required": false
+        },
+        "exit_slit_um": {
+          "type": "int",
+          "unit": "um",
+          "required": false
+        },
+        "bias_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "ilim_a": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "dark_i_a": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "settle_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        },
+        "sync_detector_lambda": {
+          "type": "bool",
+          "unit": "",
+          "required": false
+        }
+      },
+      "outputs": [
+        "wavelength_nm",
+        "photon_freq_THz",
+        "photon_energy_eV",
+        "grating",
+        "power_W",
+        "meas_V",
+        "meas_I_A",
+        "photocurrent_A",
+        "responsivity_A_W",
+        "eqe_pct"
+      ]
+    },
+    {
+      "recipe": "tdr",
+      "required_roles": {
+        "pulser": "pulse_generator",
+        "scope": "oscilloscope"
+      },
+      "optional_roles": {},
+      "params": {
+        "cable": {
+          "type": "str",
+          "unit": "",
+          "required": false
+        },
+        "reps": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "high_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "period_us": {
+          "type": "float",
+          "unit": "us",
+          "required": false
+        },
+        "width_ns": {
+          "type": "float",
+          "unit": "ns",
+          "required": false
+        }
+      },
+      "outputs": [
+        "t_ns",
+        "V",
+        "delay_ns",
+        "z0"
+      ]
+    }
+  ]
+}
