@@ -31,6 +31,11 @@ def _table_cell(value: Any) -> Any:
     return json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
 
 
+def _sample_table(samples):
+    columns = list(dict.fromkeys(key for sample in samples for key in sample))
+    return columns, [[_table_cell(s.get(k)) for k in columns] for s in samples]
+
+
 def _pack_waveform(x: list[float], y: list[float]) -> bytes:
     """파형(x, y)을 numpy npz + zlib 또는 JSON + zlib으로 압축."""
     try:
@@ -216,7 +221,7 @@ class LabStore:
             self._mark_saved(conn, run_id, "sample", stream, seq)
 
     def finish_run(self, run_id: str, status: str, summary: dict[str, Any] | None = None,
-                   *, log=None) -> None:
+                   *, log=None, preserve_streams=()) -> None:
         now = datetime.now().isoformat(timespec="seconds")
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -226,6 +231,16 @@ class LabStore:
             result = dict(summary or {})
             result.update(json.loads(row[0] or "{}"))
             if status == "completed":
+                # add_series already consumed streams returned as rows. Keep the
+                # remaining emit-only samples under their original device keys.
+                for stream in preserve_streams:
+                    samples = [json.loads(r[0]) for r in conn.execute(
+                        "SELECT payload FROM run_samples WHERE run_id=? AND stream=? ORDER BY seq",
+                        (run_id, stream))]
+                    if samples:
+                        columns, rows = _sample_table(samples)
+                        conn.execute("INSERT INTO series (run_id, name, columns_json, rows_json) VALUES (?, ?, ?, ?)",
+                                     (run_id, f"raw_{stream}", json.dumps(columns), json.dumps(rows)))
                 conn.execute("DELETE FROM run_samples WHERE run_id=?", (run_id,))
                 if (result.get("last_saved") or {}).get("kind") == "sample":
                     result.pop("last_saved")
@@ -381,9 +396,9 @@ class LabStore:
         for sample in pending:
             partial.setdefault(sample["stream"], []).append(json.loads(sample["payload"]))
         for index, (stream, samples) in enumerate(partial.items(), 1):
-            columns = list(dict.fromkeys(key for sample in samples for key in sample))
+            columns, rows = _sample_table(samples)
             out.append({"id": -index, "run_id": run_id, "name": f"partial_{stream}",
-                        "columns": columns, "rows": [[_table_cell(s.get(k)) for k in columns] for s in samples]})
+                        "columns": columns, "rows": rows})
         return out
 
     def get_waveforms(self, run_id: str, include_data: bool = True) -> list[dict[str, Any]]:

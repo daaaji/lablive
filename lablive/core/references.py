@@ -129,8 +129,17 @@ class ReferencePlan:
                     self.errors.append(f"{owner}: 활성 선행 노드 없음 ({key})")
                 elif (not _has_field(src, field) or field == "record"
                       or key in outputs and field not in outputs[key]
-                      or field in src.output_specs and src.output_specs[field].dtype not in ("any", "number", "bool")):
+                      or field in src.output_specs and (src.output_specs[field].dtype not in ("any", "number", "bool")
+                                                       or src.output_specs[field].shape != "scalar")):
                     self.errors.append(f"{owner}: 수치 출력 없음 ({key}.{field})")
+                elif modes and src.kind == "instrument" and src.config.get("driver"):
+                    try:
+                        mode = modes.get(src.config["driver"], src.config.get("mode"))
+                        port = src.physical_output(field)
+                        if mode.port_metadata(port).get("shape", "scalar") != "scalar":
+                            self.errors.append(f"{owner}: 스칼라 형태의 출력 필요 ({key}.{field})")
+                    except (KeyError, ValueError) as exc:
+                        self.errors.append(f"{owner}: {key}.{field} 출력 확인 실패 ({exc})")
 
         stream_roots = {}
         for key in order:
@@ -138,7 +147,9 @@ class ReferencePlan:
                 continue
             node = graph.nodes[key]
             inputs = deps[key]
-            check(key, refs[key])
+            named_inputs = {(src, field) for src in wired[key] for field in names[key]
+                            if src in graph.nodes and _has_field(graph.nodes[src], field)}
+            check(key, refs[key] | named_inputs)
             if not inputs:
                 continue  # disconnected streaming draft
             step = bool(key in self.http or refs[key] or len(inputs) > 1 or inputs & self.step_math
@@ -245,6 +256,7 @@ class ReferencePlan:
                     aliases[name] = (local or choices)[0]
                 else:
                     self.errors.append(f"{gid}: While 변수 누락 또는 중복 ({name}), node_id.field 필요")
+            check(gid, {(key, field) for field, key in aliases.items()})
             for key in sorted(initial_reads(g.while_expr, aliases) & self.owned[gid]):
                 self.errors.append(f"{gid}: 첫 While 검사 전 {key} 값이 없습니다. iter_idx 조건을 먼저 확인하세요.")
             self.aliases[gid] = aliases

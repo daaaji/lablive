@@ -62,9 +62,12 @@ def _source_unit(graph, nid, field, modes):
         raise ValueError(f"선행 노드 없음 ({nid})")
     port = node.output_specs.get(field)
     mode = _mode(node, modes) if node.kind in ("control", "instrument") else None
-    unit = mode.output_units.get(field) if mode else None
-    if mode and (field not in mode.outputs or mode.output_types.get(field, "number") not in ("number", "any")):
+    physical = node.physical_output(field)
+    unit = mode.output_units.get(physical) if mode else None
+    if mode and (physical not in mode.outputs or mode.output_types.get(physical, "number") not in ("number", "any")):
         raise ValueError(f"수치 출력 없음 ({nid}.{field})")
+    if mode and mode.port_metadata(physical).get("shape", "scalar") != "scalar":
+        raise ValueError(f"{nid}.{field}: 스칼라 형태의 출력 필요")
     if node.kind == "control" and node.config.get("mode") == "wait_until" and field == "value":
         params = node.config.get("params") or {}
         sensor = graph.nodes.get(params.get("source_id"))
@@ -72,7 +75,7 @@ def _source_unit(graph, nid, field, modes):
             raise ValueError("Wait Until 센서 누락")
         unit = _source_unit(graph, sensor.id, params.get("field"), modes)
     if port:
-        if port.dtype not in ("number", "any"):
+        if port.dtype not in ("number", "any") or port.shape != "scalar":
             raise ValueError(f"수치 출력 필요 ({nid}.{field})")
         if unit and port.unit and unit != port.unit:
             raise ValueError(f"{nid}.{field}: 선언 단위와 모드 단위 불일치")

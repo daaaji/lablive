@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 import os
 from copy import deepcopy
 import queue
@@ -60,7 +61,7 @@ from PySide6.QtWidgets import (
 
 from .. import __version__, config
 from .bench import emergency_shutdown, load_bench, scan_all_buses
-from .binding import check_bindings
+from .binding import check_bindings, mode_port, output_errors, role_specs
 from .http_analysis import connection_settings
 from .driver import DriverRegistry, safe_off_status_label
 from .flow import (
@@ -698,8 +699,9 @@ class GroupSaveDialog(QDialog):
         for port, desc, dtype, unit, required in self.rows:
             n = graph.nodes[port.node]
             specs = n.input_specs if port.direction == "input" else n.output_specs
-            specs[port.key] = PortSpec(dtype.currentText(), unit.text().strip(), required.isChecked(),
-                                       desc.text().strip() or port.spec.description)
+            specs[port.key] = replace(port.spec, dtype=dtype.currentText(), unit=unit.text().strip(),
+                                      required=required.isChecked(),
+                                      description=desc.text().strip() or port.spec.description)
 
 
 class PlanPreviewDialog(QDialog):
@@ -1069,10 +1071,19 @@ class StudioWindow(QMainWindow):
         mode = QLineEdit("iv_sweep")
         port = QLineEdit("meas_V")
         unit = QLineEdit("V")
+        quantity = QLineEdit()
+        quantity.setPlaceholderText("예: voltage, current")
+        kind = QComboBox()
+        kind.addItems(["", "measurement", "setpoint"])
+        shape = QComboBox()
+        shape.addItems(["scalar", "array"])
         form.addRow("장비 역할", role)
         form.addRow("요구 기능 (모드 ID)", mode)
         form.addRow("수치 출력 (선택)", port)
         form.addRow("출력 단위", unit)
+        form.addRow("물리량 ID", quantity)
+        form.addRow("측정값 / 설정값", kind)
+        form.addRow("출력 형태", shape)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
@@ -1091,7 +1102,8 @@ class StudioWindow(QMainWindow):
                         outputs=["record"], group_id=self._selected_group_id)
         if output:
             node.outputs.append(output)
-            node.output_specs[output] = PortSpec("number", unit.text().strip())
+            node.output_specs[output] = PortSpec("number", unit.text().strip(), quantity=quantity.text().strip(),
+                                                value_kind=kind.currentText(), shape=shape.currentText())
         self.graph.add_node(node)
         self.rebuild_scene()
         self._node_items[node.id].setSelected(True)
@@ -1571,6 +1583,59 @@ class StudioWindow(QMainWindow):
         address.setPlaceholderText("모의 자동 / 실장비 주소 필수")
         driver.currentIndexChanged.connect(lambda: address.clear())
         fl.addRow("장비 주소:", address)
+
+        def selected_mode():
+            return next((m for m in self.mode_reg.modes_for(driver.currentData()) if m.name == operation), None)
+
+        try:
+            expected = replace(node, output_specs=role_specs(node, selected_mode()))
+        except ValueError:
+            expected = node
+        selectors = {}
+        feedback = QLabel()
+        feedback.setWordWrap(True)
+
+        def output_map():
+            return {key: combo.currentData() for key, combo in selectors.items() if combo.currentData() != key}
+
+        def validate_outputs():
+            mode = selected_mode()
+            errors = output_errors(expected, mode, output_map()) if mode else ["장비 또는 기능 미연결"]
+            feedback.setText("\n".join(errors) or "출력 포트 호환")
+
+        def refresh_outputs():
+            mode = selected_mode()
+            for key, combo in selectors.items():
+                combo.blockSignals(True)
+                combo.clear()
+                mapped = key
+                if driver.currentData() == current and isinstance(cfg.get("output_map"), dict):
+                    mapped = cfg["output_map"].get(key, key)
+                for field in mode.outputs if mode else ():
+                    if field == "record":
+                        continue
+                    try:
+                        spec = mode_port(mode, field)
+                        info = " · ".join(filter(None, (spec.quantity, spec.unit, spec.value_kind, spec.shape)))
+                    except ValueError as exc:
+                        info = str(exc)
+                    combo.addItem(f"{field} ({info})", field)
+                if combo.findData(mapped) < 0:
+                    combo.insertItem(0, f"{mapped} (출력 누락)", mapped)
+                combo.setCurrentIndex(combo.findData(mapped))
+                combo.blockSignals(False)
+            validate_outputs()
+
+        for key in node.output_keys():
+            if key != "record":
+                combo = QComboBox()
+                combo.currentIndexChanged.connect(validate_outputs)
+                selectors[key] = combo
+                fl.addRow(f"출력 {key} ←", combo)
+        if selectors:
+            fl.addRow(feedback)
+            driver.currentIndexChanged.connect(refresh_outputs)
+            refresh_outputs()
         group = QComboBox()
         group.addItem("(그룹 없음)", "")
         for g in self.graph.groups.values():
@@ -1613,6 +1678,12 @@ class StudioWindow(QMainWindow):
             cfg.update(params=values, driver=driver.currentData(), depends_on=dependency.currentData(),
                        address=address.text().strip() if driver.currentData() else "")
             cfg["param_bindings"] = bindings
+            mapping = output_map()
+            if mapping:
+                cfg["output_map"] = mapping
+            else:
+                cfg.pop("output_map", None)
+            node.output_specs = expected.output_specs
             self.rebuild_scene()
 
         apply.clicked.connect(update)
@@ -1942,8 +2013,7 @@ class StudioWindow(QMainWindow):
                 for key in outs[1:]:
                     spec = node.output_specs.get(key, PortSpec("number"))
                     if key in units or spec.unit:
-                        node.output_specs[key] = PortSpec(spec.dtype, units.get(key, "").strip(),
-                                                          spec.required, spec.description)
+                        node.output_specs[key] = replace(spec, unit=units.get(key, "").strip())
                 self.rebuild_scene()
 
             b_apply.clicked.connect(_apply_math)
@@ -2220,6 +2290,16 @@ class StudioWindow(QMainWindow):
 
     def check_offline(self) -> None:
         info = self.graph.describe_plan(self.mode_reg, hybrid_live=True)
+        for node in self.graph.nodes.values():
+            cfg = node.config
+            if node.kind != "instrument" or not cfg.get("required_role") or not cfg.get("driver"):
+                continue
+            try:
+                mode = self.mode_reg.get(cfg["driver"], cfg.get("mode"))
+                errors = output_errors(node, mode, cfg.get("output_map", {}))
+                info["errors"].extend(f"{node.id}: {msg}" for msg in errors)
+            except KeyError as exc:
+                info["errors"].append(f"{node.id}: {exc}")
         if info["errors"]:
             QMessageBox.warning(self, "오프라인 검사", "\n".join(info["errors"]))
             return

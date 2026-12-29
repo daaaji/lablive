@@ -150,6 +150,9 @@ class GroupLibrary:
         if (group.library_name, group.library_version) != (name, version):
             raise ValueError("그룹 이름 또는 버전 불일치")
         # Early format 1 files listed only explicitly stored sockets.
+        for item in data["ports"]:
+            for field, default in (("quantity", ""), ("value_kind", ""), ("shape", "scalar")):
+                item["spec"].setdefault(field, default)
         if (data["ports"] != [asdict(p) for p in public_ports(sub, root)]
                 and data["ports"] != [asdict(p) for p in public_ports(sub, root, _legacy=True)]):
             raise ValueError("공개 포트와 내부 노드 선언 불일치")
@@ -231,7 +234,8 @@ class GroupLibrary:
                     after.config.pop("address", None)
 
         def contracts(g):
-            return {(p.node, p.direction, p.key): (p.spec.dtype, p.spec.unit)
+            return {(p.node, p.direction, p.key): (p.spec.dtype, p.spec.unit, p.spec.quantity,
+                                                  p.spec.value_kind, p.spec.shape)
                     for p in public_ports(g, instance)}
 
         prior, current = contracts(graph), contracts(result)

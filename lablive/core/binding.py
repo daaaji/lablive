@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .flow import FlowNode, _apply_loop_vars, _parse_for_values, node_device_key
+from .flow import FlowNode, PortSpec, _apply_loop_vars, _parse_for_values, node_device_key
 from .safety import SafetyGate
 
 
@@ -75,18 +75,50 @@ def _variants(graph, node):
     yield from expand(len(scopes) - 1, {})
 
 
-def _check_outputs(node, mode):
+def mode_port(mode, key):
+    dtype = mode.output_types.get(key, "number" if key in mode.output_units else "any")
+    return PortSpec(dtype, mode.output_units.get(key, ""), **mode.port_metadata(key))
+
+
+def role_specs(node, mode):
+    """Keep the original device's port semantics when changing a legacy binding."""
+    specs = dict(node.output_specs)
     for port in node.output_keys():
-        if port == "record":
+        if port == "record" or mode is None:
             continue
-        if port not in mode.outputs:
-            raise ValueError(f"{mode.name} 출력 누락: {port}")
-        contract = node.output_specs.get(port)
-        dtype = mode.output_types.get(port, "number" if port in mode.output_units else "any")
-        if contract and contract.dtype not in ("any", dtype):
-            raise ValueError(f"{port} 자료형 불일치: {contract.dtype} 필요")
-        if contract and contract.unit and mode.output_units.get(port) != contract.unit:
-            raise ValueError(f"{port} 단위 불일치: {contract.unit} 필요")
+        key = node.physical_output(port)
+        if key not in mode.outputs:
+            continue
+        old = specs.get(port, PortSpec())
+        actual = mode_port(mode, key)
+        specs[port] = replace(old, dtype=actual.dtype if old.dtype == "any" else old.dtype,
+                              quantity=old.quantity or actual.quantity, unit=old.unit or actual.unit,
+                              value_kind=old.value_kind or actual.value_kind,
+                              shape=old.shape if port in specs else actual.shape)
+    return specs
+
+
+def output_errors(node, mode, mapping):
+    ports = [p for p in node.output_keys() if p != "record"]
+    if not isinstance(mapping, dict) or any(k not in ports or not isinstance(v, str)
+                                            for k, v in mapping.items()):
+        return ["출력 매핑 형식 또는 포트 이름 오류"]
+    errors, used = [], set()
+    for port in ports:
+        key = mapping.get(port, port)
+        if key == "record" or key not in mode.outputs:
+            errors.append(f"{mode.name} 출력 누락: {port} ← {key}")
+            continue
+        if key in used:
+            errors.append(f"{port}: 장비 출력 중복 연결 ({key})")
+        used.add(key)
+        contract = node.output_specs.get(port, PortSpec())
+        try:
+            actual = mode_port(mode, key)
+            errors.extend(f"{port} ← {key}: {msg}" for msg in contract.mismatches(actual))
+        except ValueError as exc:
+            errors.append(str(exc))
+    return errors
 
 
 def _check_node(graph, node, drivers, modes, limits, sim, result):
@@ -106,7 +138,11 @@ def _check_node(graph, node, drivers, modes, limits, sim, result):
             raise ValueError(f"{role} 장비 주소 미지정")
     mode = modes.get(driver, operation)
     if "required_role" in cfg:
-        _check_outputs(node, mode)
+        errors = output_errors(node, mode, cfg.get("output_map", {}))
+        if errors:
+            raise ValueError(" / ".join(errors))
+    elif "output_map" in cfg:
+        raise ValueError("출력 매핑은 역할 노드에만 적용할 수 있습니다.")
     configured = limits.data.get("drivers", {}).get(driver, {})
     bounds = {**(spec.limits_defaults if spec else {}), **configured}
     channel_values = set()
@@ -128,7 +164,7 @@ def _check_node(graph, node, drivers, modes, limits, sim, result):
                 raise ValueError(f"{source.id}: Hold 모드가 필요합니다.")
             if not sensor.supports_poll:
                 raise ValueError(f"{source.id}: 폴링을 지원하지 않는 Hold 모드입니다.")
-            if params["field"] not in sensor.outputs or not source.has_output(params["field"]):
+            if source.physical_output(params["field"]) not in sensor.outputs or not source.has_output(params["field"]):
                 raise ValueError(f"{source.id}: 센서 출력 없음 ({params['field']})")
         if "channel" in raw and "channel" not in params:
             raise ValueError(f"{operation} 채널 지정 미지원")
@@ -160,6 +196,8 @@ def _check_node(graph, node, drivers, modes, limits, sim, result):
     channel = channel_values.pop()
     result.bindings[node.id] = dict(role=role, driver=driver, mode=operation,
                                     address=address, channel=channel)
+    if cfg.get("output_map"):
+        result.bindings[node.id]["output_map"] = dict(cfg["output_map"])
     result.required_roles.setdefault(key, role)
     result.users.setdefault(key, []).append(node)
     if not mode.read_only:

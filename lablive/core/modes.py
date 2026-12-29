@@ -230,6 +230,13 @@ class InstrumentMode:
     unresolved_setpoints: dict[str, Any] = {}
     output_units: dict[str, str] = {}
     output_types: dict[str, str] = {}
+    output_metadata: dict[str, dict[str, str]] = {}
+
+    def port_metadata(self, key):
+        meta = self.output_metadata.get(key, {})
+        if not isinstance(meta, dict) or set(meta) - {"quantity", "value_kind", "shape"}:
+            raise ValueError(f"{key}: 출력 메타데이터 오류")
+        return meta
 
     def update_live(self, dev, params, meta) -> bool:
         return False
@@ -281,7 +288,16 @@ class InstrumentMode:
 
 
 # ---- Keithley 2400 내장 모드 ----
+_SMU_MEASUREMENTS = {
+    "meas_V": {"quantity": "voltage", "value_kind": "measurement"},
+    "meas_I_A": {"quantity": "current", "value_kind": "measurement"},
+}
+_V_SOURCE = {**_SMU_MEASUREMENTS, "set_V": {"quantity": "voltage", "value_kind": "setpoint"}}
+_I_SOURCE = {**_SMU_MEASUREMENTS, "set_I_A": {"quantity": "current", "value_kind": "setpoint"}}
+
+
 class K2400DcBiasHoldMode(InstrumentMode):
+    output_metadata = _V_SOURCE
     unresolved_setpoints = {"voltage_v": 0.0, "ilim_a": 0.0}
     output_units = {"set_V": "V", "meas_V": "V", "meas_I_A": "A"}
 
@@ -358,6 +374,7 @@ class K2400DcBiasHoldMode(InstrumentMode):
 
 
 class K2400CcHoldMode(InstrumentMode):
+    output_metadata = _I_SOURCE
     unresolved_setpoints = {"current_a": 0.0, "compliance_v": 0.0}
     output_units = {"set_I_A": "A", "meas_V": "V", "meas_I_A": "A"}
 
@@ -436,6 +453,7 @@ _PENDING_POSITIVE = sys.float_info.min
 
 
 class K2400VoltageSegmentSweepMode(InstrumentMode):
+    output_metadata = _V_SOURCE
     unresolved_setpoints = {"segments": "0", "ilim_a": _PENDING_POSITIVE}
     output_units = {"set_V": "V", "meas_V": "V", "meas_I_A": "A"}
     driver = "keithley2400"
@@ -512,6 +530,7 @@ class K2400VoltageSegmentSweepMode(InstrumentMode):
 
 
 class K2400IvSweepMode(InstrumentMode):
+    output_metadata = _I_SOURCE
     unresolved_setpoints = dict.fromkeys(("i_start", "i_stop", "compliance_v"), _PENDING_POSITIVE)
     output_units = {"set_I_A": "A", "meas_V": "V", "meas_I_A": "A"}
     driver = "keithley2400"
@@ -582,6 +601,7 @@ class K2400IvSweepMode(InstrumentMode):
 
 
 class K2400ReadBiasMode(InstrumentMode):
+    output_metadata = _SMU_MEASUREMENTS
     read_only = True
     driver = "keithley2400"
     name = "read_bias"
@@ -631,6 +651,15 @@ _PENDING_LCR_LEVELS = {"level_v": 0.010, "level_i": 1e-5}
 
 
 class Hioki3532CfSweepMode(InstrumentMode):
+    output_metadata = {
+        "freq_Hz": {"quantity": "frequency", "value_kind": "setpoint"},
+        **{key: {"quantity": quantity, "value_kind": "measurement"} for key, quantity in {
+            "Z": "impedance", "phase_deg": "phase", "Cp": "parallel_capacitance",
+            "Cs": "series_capacitance", "D": "dissipation_factor", "Q": "quality_factor",
+            "Rs": "series_resistance", "Rp": "parallel_resistance", "X": "reactance",
+            "B": "susceptance", "G": "conductance", "Y": "admittance",
+        }.items()},
+    }
     unresolved_setpoints = _PENDING_LCR_LEVELS
     output_units = {**_SPOT_UNITS, "Cs": "F", "Rs": "Ω", "Rp": "Ω", "X": "Ω", "B": "S", "G": "S", "Y": "S"}
     driver = "hioki3532"
@@ -718,6 +747,7 @@ class Hioki3532CfSweepMode(InstrumentMode):
 
 
 class Hioki3532SpotMode(InstrumentMode):
+    output_metadata = Hioki3532CfSweepMode.output_metadata
     unresolved_setpoints = {"level_v": 0.010}
     output_units = _SPOT_UNITS
     driver = "hioki3532"
@@ -764,6 +794,7 @@ class Hioki3532SpotMode(InstrumentMode):
 
 
 class Hioki3532SpotHoldMode(InstrumentMode):
+    output_metadata = Hioki3532CfSweepMode.output_metadata
     unresolved_setpoints = _PENDING_LCR_LEVELS
     output_units = _SPOT_UNITS
 
@@ -827,6 +858,7 @@ class Hioki3532SpotHoldMode(InstrumentMode):
 
 
 class Hioki3532CheckMode(InstrumentMode):
+    output_metadata = Hioki3532CfSweepMode.output_metadata
     output_units = _SPOT_UNITS
     read_only = True
     driver = "hioki3532"
@@ -894,6 +926,11 @@ def _n1936_parse_range(raw: Any, fallback: int) -> int:
 
 
 class Newport1936ReadMode(InstrumentMode):
+    output_metadata = {
+        "power_W": {"quantity": "optical_power", "value_kind": "measurement"},
+        "I_pd_A": {"quantity": "current", "value_kind": "measurement"},
+        "lambda_nm": {"quantity": "wavelength", "value_kind": "setpoint"},
+    }
     output_units = {"t_s": "s", "power_W": "W", "I_pd_A": "A", "lambda_nm": "nm"}
     driver = "newport1936"
     name = "continuous_read"
@@ -952,6 +989,7 @@ class Newport1936ReadMode(InstrumentMode):
 
 
 class Newport1936LiveMonitorMode(InstrumentMode):
+    output_metadata = Newport1936ReadMode.output_metadata
     output_units = {"power_W": "W", "I_pd_A": "A", "lambda_nm": "nm"}
     def update_live(self, dev, params, meta):
         cfg = dev.configure(**{k: params[k] for k in (
@@ -1013,6 +1051,11 @@ class Newport1936LiveMonitorMode(InstrumentMode):
 
 
 class Agilent81110PulseHoldMode(InstrumentMode):
+    output_metadata = {
+        "high_v": {"quantity": "voltage", "value_kind": "setpoint"},
+        "period_us": {"quantity": "period", "value_kind": "setpoint"},
+        "width_ns": {"quantity": "pulse_width", "value_kind": "setpoint"},
+    }
     unresolved_setpoints = {"high_v": 0.0}
     output_units = {"high_v": "V", "period_us": "us", "width_ns": "ns"}
     driver = "agilent81110a"
@@ -1043,6 +1086,11 @@ class Agilent81110PulseHoldMode(InstrumentMode):
 
 
 class Dso6104CaptureMode(InstrumentMode):
+    output_units = {"t_ns": "ns", "V": "V"}
+    output_metadata = {
+        "t_ns": {"quantity": "time", "value_kind": "measurement", "shape": "array"},
+        "V": {"quantity": "voltage", "value_kind": "measurement", "shape": "array"},
+    }
     driver = "agilent_dso6104a"
     name = "scope_capture"
     label = "Waveform Capture"
@@ -1066,6 +1114,8 @@ class Dso6104CaptureMode(InstrumentMode):
 
 
 class Dso6104MonitorHoldMode(InstrumentMode):
+    output_units = Dso6104CaptureMode.output_units
+    output_metadata = Dso6104CaptureMode.output_metadata
     driver = "agilent_dso6104a"
     name = "scope_monitor_hold"
     label = "Live Scope Monitor (Hold)"
@@ -1138,6 +1188,7 @@ def _chromex_build_wavelengths(wl_start: float, wl_stop: float, wl_step: float) 
 
 
 class ChromexHoldMode(InstrumentMode):
+    output_metadata = {"wavelength_nm": {"quantity": "wavelength", "value_kind": "setpoint"}}
     output_units = {"wavelength_nm": "nm", "photon_freq_THz": "THz", "photon_energy_eV": "eV",
                     "entrance_slit_um": "um", "exit_slit_um": "um"}
     driver = "chromex250is"
@@ -1183,6 +1234,7 @@ class ChromexHoldMode(InstrumentMode):
 
 
 class ChromexWavelengthSweepMode(InstrumentMode):
+    output_metadata = ChromexHoldMode.output_metadata
     output_units = ChromexHoldMode.output_units
     driver = "chromex250is"
     name = "wavelength_sweep"
@@ -1227,6 +1279,7 @@ class ChromexWavelengthSweepMode(InstrumentMode):
 
 
 class ChromexCheckMode(InstrumentMode):
+    output_metadata = {"wavelength_nm": {"quantity": "wavelength", "value_kind": "measurement"}}
     output_units = ChromexHoldMode.output_units
     driver = "chromex250is"
     name = "mono_check"
@@ -1320,6 +1373,10 @@ class CustomYamlMode(InstrumentMode):
         self.unresolved_setpoints = base_mode.unresolved_setpoints if base_mode else {}
         self.output_units = dict(spec.get("output_units") or (base_mode.output_units if base_mode else {}))
         self.output_types = dict(spec.get("output_types") or (base_mode.output_types if base_mode else {}))
+        metadata = spec.get("output_metadata")
+        if metadata is None:
+            metadata = base_mode.output_metadata if base_mode else {}
+        self.output_metadata = dict(metadata)
         self.driver = str(spec["driver"])
         self.name = str(spec["name"])
         self.label = str(spec.get("label") or self.name)

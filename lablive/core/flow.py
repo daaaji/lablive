@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import time
+from copy import deepcopy
 from collections import Counter, deque
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -39,12 +40,26 @@ class PortSpec:
     unit: str = ""
     required: bool = False
     description: str = ""
+    quantity: str = ""
+    value_kind: str = ""
+    shape: str = "scalar"
 
     def __post_init__(self) -> None:
         if self.dtype not in ("any", "record", "number", "bool", "string"):
             raise ValueError(f"지원하지 않는 포트 자료형: {self.dtype}")
         if not isinstance(self.required, bool) or not isinstance(self.unit, str):
             raise ValueError("포트 required는 bool, unit은 문자열이어야 합니다.")
+        if not isinstance(self.quantity, str) or self.value_kind not in ("", "measurement", "setpoint"):
+            raise ValueError("포트 물리량 또는 값 구분 오류")
+        if self.shape not in ("scalar", "array"):
+            raise ValueError("포트 형태는 scalar 또는 array여야 합니다.")
+
+    def mismatches(self, actual):
+        for attr, label in (("dtype", "자료형"), ("unit", "단위"), ("quantity", "물리량"),
+                            ("value_kind", "값 구분"), ("shape", "형태")):
+            expected = getattr(self, attr)
+            if expected and not (attr == "dtype" and expected == "any") and expected != getattr(actual, attr):
+                yield f"{label} 불일치 ({getattr(actual, attr) or '?'} → {expected})"
 
 
 @dataclass
@@ -75,6 +90,12 @@ class FlowNode:
 
     def output_keys(self) -> list[str]:
         return [k for k in dict.fromkeys([*self.outputs, "record"]) if self.has_output(k)]
+
+    def physical_output(self, key):
+        mapping = self.config.get("output_map", {})
+        if not isinstance(mapping, dict) or not isinstance(mapping.get(key, key), str):
+            raise ValueError(f"{self.id}: 출력 매핑 형식 오류")
+        return mapping.get(key, key)
 
     def port_contract(self) -> dict[str, Any]:
         return {
@@ -285,6 +306,8 @@ class ExecutionPlan:
             "requirements": {
                 n.id: {
                     "role": n.config.get("required_role"), "mode": n.config.get("mode"),
+                    "output_map": deepcopy(n.config.get("output_map", {})),
+                    "outputs": {k: asdict(v) for k, v in n.output_specs.items()},
                     "driver": n.config.get("driver"), "address": n.config.get("address"),
                     "depends_on": n.config.get("depends_on"),
                     "channel": (n.config.get("params") or {}).get("channel"),
@@ -357,6 +380,7 @@ class FlowGraph:
                         "address": n.config.get("address"),
                         "mode": n.config.get("mode"),
                         "required_role": n.config.get("required_role"),
+                        "output_map": n.config.get("output_map"),
                         "depends_on": n.config.get("depends_on"),
                         "channel": (n.config.get("params") or {}).get("channel"),
                         "wait_until": n.config.get("params") if n.config.get("mode") == "wait_until" else None,
@@ -420,11 +444,11 @@ class FlowGraph:
             connected.add((dst.id, e.dst_port))
             out = src.output_specs.get(e.src_port, PortSpec())
             dtype = "record" if e.src_port == "record" else out.dtype
+            if e.dst_port not in dst.input_specs and dst.kind in ("plot", "sink"):
+                continue
             target = dst.input_specs.get(e.dst_port, PortSpec())
-            if target.dtype != "any" and dtype != target.dtype:
-                errors.append(f"{path}: 자료형 불일치 ({dtype} → {target.dtype})")
-            if target.unit and out.unit != target.unit:
-                errors.append(f"{path}: 단위 불일치 ({out.unit or '?'} → {target.unit})")
+            for error in target.mismatches(replace(out, dtype=dtype)):
+                errors.append(f"{path}: {error}")
         for n in self.nodes.values():
             for key, spec in n.input_specs.items():
                 if not n.has_input(key):
@@ -578,6 +602,8 @@ class FlowGraph:
                         group_keys.add(dk)
                     if n.config.get("required_role"):
                         tag = f"{n.config['required_role']} / {n.config.get('mode')} · {n.config.get('driver') or '미연결'}{('@' + addr) if addr else ''}"
+                        if n.config.get("output_map"):
+                            tag += " · 출력 매핑 " + json.dumps(n.config["output_map"], ensure_ascii=False)
                     if n.config.get("depends_on"):
                         tag += f" · {n.config['depends_on']} 분석 후"
                     if n.id in plan.references.parameters:
@@ -1617,7 +1643,8 @@ def offline_iv_flow() -> FlowGraph:
                 "params": {"i_start": 0.0001, "i_stop": 0.001, "points": 4,
                            "compliance_v": 5.0, "dwell_s": 0.05}},
         outputs=["record", "meas_V", "meas_I_A"],
-        output_specs={"meas_V": PortSpec("number", "V"), "meas_I_A": PortSpec("number", "A")},
+        output_specs={"meas_V": PortSpec("number", "V", quantity="voltage", value_kind="measurement"),
+                      "meas_I_A": PortSpec("number", "A", quantity="current", value_kind="measurement")},
     ))
     graph.add_node(FlowNode(
         "analysis", "math", "측정 전압 절댓값", 340, 80, group_id="measure",
@@ -1628,7 +1655,8 @@ def offline_iv_flow() -> FlowGraph:
         "sweep", "instrument", "전압 Sweep", 630, 80, step_order=2, group_id="measure",
         config={"required_role": "source_meter", "mode": "voltage_segment_sweep", "depends_on": "analysis",
                 "params": {"segments": "0->1:0.25", "ilim_a": 0.001, "dwell_s": 0.05}},
-        outputs=["record", "meas_I_A"], output_specs={"meas_I_A": PortSpec("number", "A")},
+        outputs=["record", "meas_I_A"],
+        output_specs={"meas_I_A": PortSpec("number", "A", quantity="current", value_kind="measurement")},
     ))
     graph.add_edge("iv", "meas_V", "analysis", "in")
     return graph
@@ -2065,10 +2093,17 @@ class WorkflowExecutor:
                 self._manual_control_ready = False
             bm.emergency_cancel_all(latch=True)
 
-        def _emit(nid: str, record: dict[str, Any], *, live=False) -> None:
+        def _emit(nid: str, record: dict[str, Any], *, live=False):
             self.store.save_sample(run_id, nid, record)
+            mapping = report.bindings.get(nid, {}).get("output_map")
+            if mapping:
+                # Read all aliases from the original sample, including swapped names.
+                raw = record
+                record = {k: v for k, v in raw.items() if k not in mapping}
+                record.update({k: raw[v] for k, v in mapping.items() if v in raw})
             if not evt.is_set() and not poll_stop.is_set():
                 self.engine.push_source(nid, record, live=live)
+            return record
 
         def _wait_for_stability(ctx):
             source = ctx.params["source_id"]
@@ -2366,7 +2401,7 @@ class WorkflowExecutor:
                     listeners = stability.listeners(nid)
 
                     def emit_poll(record, _nid=nid, callbacks=listeners, enabled=is_on):
-                        _emit(_nid, record, live=True)
+                        record = _emit(_nid, record, live=True)
                         for notify in callbacks:
                             notify(record if enabled else {})
 
@@ -2660,4 +2695,5 @@ class WorkflowExecutor:
                     run_created = True
                 if run_created:
                     summary["shutdown"] = status_by_alias
-                    self.store.finish_run(run_id, status, summary, log=self.log)
+                    mapped = [nid for nid, binding in report.bindings.items() if binding.get("output_map")]
+                    self.store.finish_run(run_id, status, summary, log=self.log, preserve_streams=mapped)

@@ -60,9 +60,33 @@
 
 `LabStore.get_run(id)`의 `params.execution_plan.blocks`는 반복을 펼치기 전 그룹과 배치 목록이다. `group`이 null이면 자유 노드다. `summary.started_batches`는 실제 시작한 배치별 노드 ID를 반복 순서대로 담는다. 한 배치 안의 ID 순서는 병렬 작업의 완료 순서를 뜻하지 않는다. 백그라운드 폴링은 별도 배치로 세지 않는다.
 
-- [ ] 다른 제조사의 장비로 역할을 다시 연결해도 그룹·조건식·반복 구조를 보존한다. 포트의 물리량·단위·설정값과 측정값·스칼라와 배열을 비교하고 사라진 포트는 표시한다. 필수 연결을 복구하기 전에는 실행을 막는다.
+- [x] 타 제조사를 가정한 모의 SMU 플러그인으로 역할을 재연결했다. 그룹·와이어·For·If와 동적 설정을 보존하고 출력 누락, 물리량·단위·설정값과 측정값·스칼라와 배열의 불일치 및 필수 입력 결손을 장비 연결 전에 차단했다. `tests/test_role_rebinding.py`의 `test_studio_reconnect_preserves_design`, `test_rebound_loop_wire_branch_and_dynamic_parameter`, `test_unsupported_outputs_block_before_open`, `test_scope_requires_array_port` 참조. 실장비 미검증.
 - [ ] 워크플로우에 형식 버전을 저장한다. 공개 스키마·노드 입출력 목록·예제 JSON으로 외부 도구가 만든 초안을 열고, 미지원 버전이나 누락된 포트를 조용히 삭제하지 않는지 검사한다.
 - [x] While 조건 충족과 반복 한도 소진을 구분한다. 안정화에 실패해 한도에 도달하면 `LIMIT_REACHED`를 상위 그룹에 전달하고 성공 경로로 넘어가지 않는다. `test_condition_met_on_last_iteration`, `test_limit_reached_propagates_without_success_path`, `test_wait_result_decides_final_while_check`
+
+### 다른 제조사 장비로 역할 재연결
+
+1. **역할 노드**의 드라이버 목록에서 같은 역할과 기능 ID를 지원하는 장비를 선택한다. 제조사 변경 시 이전 주소는 지워진다. 주소와 설정 JSON을 확인한다. 모드 파라미터 이름이나 단위는 자동 변환하지 않는다.
+2. **출력** 행의 왼쪽은 워크플로우가 사용하는 이름이고 오른쪽은 드라이버의 필드다. 예를 들어 `meas_V ← volts`, `meas_I_A ← amps`로 선택한다. 다른 이름을 자동으로 추측하지 않는다. 물리량 ID와 단위, 값 구분, 형태가 맞는지 확인한다. 같은 장비 출력을 여러 이름에 중복 연결할 수 없다.
+3. **장비 연결 설정 적용**을 누른다. 출력 누락 상태로도 설계를 저장할 수 있다. **오프라인 검사**에서 누락 또는 불일치한 필드를 확인한 뒤 모든 선언 출력과 필수 입력을 복구해야 실행할 수 있다. Math·For·If·While과 연결선은 기존 이름을 계속 사용한다.
+4. 이름이 달라진 출력은 노드의 `config.output_map`과 실행 기록 `params.bindings`에 `{"meas_V":"volts","meas_I_A":"amps"}`처럼 저장된다. 원본 장비 표본은 장비 필드명으로 보존한다. 그룹 형식 1의 이전 포트 목록도 열 수 있다. `test_mapping_preview_and_legacy_library`
+
+드라이버 YAML의 `roles`와 모드의 기능 ID가 일치해야 후보에 표시된다. 모드 YAML의 출력 선언 예시는 다음과 같다.
+
+```yaml
+outputs: [volts, amps, target]
+output_units: {volts: V, amps: A, target: V}
+output_metadata:
+  volts: {quantity: voltage, value_kind: measurement, shape: scalar}
+  amps: {quantity: current, value_kind: measurement, shape: scalar}
+  target: {quantity: voltage, value_kind: setpoint, shape: scalar}
+```
+
+Python 모드도 같은 속성을 사용한다. `shape`는 기본 `scalar`이며 파형은 `array`로 지정한다. 기존 역할에 물리량이나 값 구분이 없으면 Studio가 변경 전 모드에 선언된 정보를 가져온다. 양쪽 모두 생략한 속성은 검증할 수 없다. 요구 속성이 지정됐는데 새 장비가 누락한 경우에는 실행을 차단한다. 메타데이터는 실제 장비의 교정이나 정확도를 보증하지 않는다.
+
+- YAML의 `output_metadata`를 생략하거나 비워 두면 기본 모드의 선언을 상속한다. 기본 모드가 없으면 빈 매핑을 사용한다. 명시적인 `{}`는 상속을 해제한다. `test_yaml_empty_metadata_inherits_but_empty_mapping_clears`
+- 모드 레지스트리가 있으면 일반 장비 노드의 배열 출력도 스칼라 수식에서 사전 차단한다. 같은 장비 출력의 중복 매핑과 일반 노드의 `output_map`도 장비를 열기 전에 거부한다. `test_plain_scope_array_reference_before_open`, `test_duplicate_and_non_role_mapping_before_open`
+- 출력 매핑을 사용하고 모드가 `ctx.emit()`으로만 표본을 제공한 경우, 정상 종료 시 남은 원본 표본을 `raw_<노드 ID>` 시계열에 저장한다. 이미 시계열로 저장된 표본은 중복 저장하지 않는다. `test_rebound_loop_wire_branch_and_dynamic_parameter`에서 반복 측정한 `volts`와 `amps`를 SQLite에서 확인했다.
 
 ### 안정화 대기와 While 종료
 
