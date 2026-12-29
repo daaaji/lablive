@@ -76,6 +76,7 @@ class BusWorker:
 
     def __init__(self, key: str):
         self.key = key
+        self.timeline = None
         self._q: queue.PriorityQueue[_Task | None] = queue.PriorityQueue()
         self._seq = itertools.count()
         self._lock = threading.Lock()
@@ -183,6 +184,8 @@ class BusWorker:
                     f"버스({self.key}) 비상 정지 중 일반 명령 차단됨 (device={device_id})"
                 )
             return fn()
+        if self.timeline is not None:
+            fn = self.timeline.bus_task(self.key, device_id, pri, fn)
         with self._lock:
             if self._closed:
                 raise RuntimeError(f"버스 워커({self.key})가 이미 닫힘")
@@ -295,6 +298,7 @@ class BusManager:
     def __init__(self):
         self._lock = threading.Lock()
         self._workers: dict[str, BusWorker] = {}
+        self.timeline = None
         self._estop_latched = False
         self._reserved_addresses: set[str] = set()
         self._opening: dict[threading.Event, str] = {}
@@ -335,6 +339,7 @@ class BusManager:
             w = self._workers.get(key)
             if w is None or w._closed:
                 w = BusWorker(key)
+                w.timeline = self.timeline
                 if self._estop_latched:
                     w.emergency_cancel(None, latch=True)
                 self._workers[key] = w

@@ -24,7 +24,8 @@ def instrument_info(dev, limits):
 class AnalysisHistory:
     """Collect under the engine lock, write batches outside it via delivery callbacks."""
 
-    def __init__(self, store, run_id, references, log):
+    def __init__(self, store, run_id, references, log, timeline):
+        self.timeline = timeline
         self.store = store
         self.log = log
         # Delivery callbacks can run concurrently. Bound memory during prolonged outages.

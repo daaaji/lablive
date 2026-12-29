@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from .bus import bus_key
 from .references import ReferencePlan
 from .http_analysis import AnalysisRun
+from .timeline import RunTimeline
 from .workflow_snapshot import AnalysisHistory, instrument_info, snapshot as workflow_snapshot
 from .workflow_format import FORMAT_VERSION, read_json, validate_workflow
 from .variables import RunVariables, VariableError, eval_math_block, eval_math_expr, number, state_locked
@@ -908,6 +909,8 @@ class FlowEngine:
     def finish_step(self, event, loop_vars, *, skipped_sources=(), abort=None):
         self.set_loop_vars(loop_vars)
         unavailable = set(skipped_sources)
+        timeline = self.history.timeline if self.history else None
+        queued = timeline.now() if timeline else None
         for key in self.references.after.get(event, ()):
             # Exit events also schedule parent Math in dependency order.
             if unavailable and not unavailable.isdisjoint(self.references.snapshot[key]["sources"]):
@@ -915,6 +918,8 @@ class FlowEngine:
                 self.invalidate({key})
                 continue
             variables = self.variables
+            timing = timeline.start("analysis", key, queued, group=self.graph.nodes[key].group_id,
+                                    mode="HTTP" if key in self.references.http else "Math") if timeline else None
             try:
                 if abort is not None and abort.is_set():
                     raise VariableError("CANCELLED", key)
@@ -959,8 +964,12 @@ class FlowEngine:
                             raise VariableError("CANCELLED", key)
                         self._process_node(node, data, callbacks, 0, step=True, computed=computed)
             except Exception as exc:
+                if timeline:
+                    timeline.error(timing, exc)
                 code = variables.fail(key, exc)
                 raise VariableError(code, f"{key}: {exc}", node_id=key) from exc
+            if timeline:
+                timeline.end(timing)
 
     def _process_node(self, node, data, callbacks, depth, *, live=False, step=False, computed=None):
         if node.kind == "math":
@@ -968,6 +977,8 @@ class FlowEngine:
             out_name = str(node.config.get("out_name") or "y")
             win = max(1, int(node.config.get("window") or 1))
             merged = dict(data)
+            trace = self.history.timeline if self.history and not live and not step else None
+            timing = trace.start("stream", node.id, group=node.group_id) if trace else None
             try:
                 if computed is None:
                     local = data if live else {**data, **self.loop_vars}
@@ -981,6 +992,8 @@ class FlowEngine:
                         v = number(sum(q) / len(q), k)
                     merged[k] = v
             except Exception as exc:
+                if trace:
+                    trace.error(timing, exc)
                 if self.error_callback:
                     callbacks.append((self.error_callback, node.id, str(exc)))
                 if step:
@@ -998,6 +1011,8 @@ class FlowEngine:
                     self.variables.stage(node.id, merged)
                 else:
                     self.variables.publish(node.id, merged)
+            if trace:
+                trace.end(timing)
             self._fan_out(node.id, merged, callbacks, depth, live=live)
         elif node.kind == "plot":
             if self.plot_callback is not None:
@@ -2084,6 +2099,8 @@ class WorkflowExecutor:
             raise WarningAckRequiredError("경고 기준 초과:\n  - " + "\n  - ".join(report.warnings))
 
         bm = BusManager()
+        timeline = RunTimeline(evt)
+        bm.timeline = timeline
         with self._shutdown_lock, self._dev_lock:
             already_estopped = self._estop_active or evt.is_set()
             self._shutdown_results_by_alias = {}
@@ -2099,7 +2116,7 @@ class WorkflowExecutor:
         status = "failed"
         summary: dict[str, Any] = {"workflow": graph.name, "nodes_run": 0, "hold_active": [], "free_live": [],
                                    "node_runs": [], "live_updates": []}
-        history = AnalysisHistory(self.store, run_id, plan.references, self.log)
+        history = AnalysisHistory(self.store, run_id, plan.references, self.log, timeline)
         original_graph = self.engine.graph
         inst_meta = {}
         summary["started_batches"] = []
@@ -2166,7 +2183,14 @@ class WorkflowExecutor:
             with self._dev_lock:
                 if source not in self._hold_nodes:
                     raise RuntimeError(f"활성 Hold 센서 없음: {source}")
-            return stability.wait(ctx)
+            decision = timeline.start("branch", ctx.node_id, expression=f"{source}.{ctx.params['field']}")
+            try:
+                value = stability.wait(ctx)
+            except Exception as exc:
+                timeline.error(decision, exc)
+                raise
+            timeline.end(decision, "CONDITION_MET")
+            return value
 
         def _on_device_open(alias: str, dev: Any) -> None:
             with self._dev_lock:
@@ -2372,6 +2396,7 @@ class WorkflowExecutor:
                 if evt.is_set():
                     raise RuntimeError("실행 중단 요청됨")
                 self.engine.set_loop_vars(_expression_vars(loop_vars))
+                queued = timeline.now()
                 # Check the whole batch before any sibling can start an output.
                 prepared = {}
                 for node in batch:
@@ -2392,10 +2417,12 @@ class WorkflowExecutor:
                                                      loop_vars=_expression_vars(loop_vars),
                                                      inputs=inputs, params=params)
                     except VariableError as exc:
+                        timeline.error(timeline.start("preflight", node.id, queued), exc)
                         _record_failure(node, exc, loop_vars)
                         raise
                     except (ValueError, TypeError, ArithmeticError, KeyError) as exc:
                         error = VariableError("INVALID_PARAMETER", f"{node.id}: {exc}", node_id=node.id)
+                        timeline.error(timeline.start("preflight", node.id, queued), error)
                         _record_failure(node, error, loop_vars)
                         raise error from exc
                 if evt.is_set():
@@ -2429,7 +2456,10 @@ class WorkflowExecutor:
 
                     def _wrap(node: FlowNode) -> None:
                         try:
-                            _run_node(node, loop_vars=loop_vars, is_free=is_free, prepared=prepared.get(node.id))
+                            with timeline.track("node", node.id, queued_us=queued, group=node.group_id,
+                                                mode=node.config.get("mode") or node.config.get("recipe"),
+                                                loop_vars=_expression_vars(loop_vars)):
+                                _run_node(node, loop_vars=loop_vars, is_free=is_free, prepared=prepared.get(node.id))
                         except BaseException as e:  # noqa: BLE001
                             with summary_lock:
                                 for item in reversed(summary["node_runs"]):
@@ -2493,7 +2523,8 @@ class WorkflowExecutor:
                         sim=sim,
                     )
                     try:
-                        mode.poll_once(poll_ctx, meta, is_on=is_on)
+                        with timeline.track("poll", nid, mode=mode.name):
+                            mode.poll_once(poll_ctx, meta, is_on=is_on)
                     except Exception as exc:
                         _record_failure(graph.nodes[nid], exc)
                         if threading.current_thread() is poll_thread:
@@ -2504,12 +2535,16 @@ class WorkflowExecutor:
 
             def _selected(grp, loop_vars):
                 if grp.loop_kind == "else":
-                    return verdicts.pop(plan.references.else_sources[grp.id]) == "FAIL"
+                    source = plan.references.else_sources[grp.id]
+                    verdict = verdicts.pop(source)
+                    timeline.end(timeline.start("branch", grp.id), verdict, f"Else ← {source}")
+                    return verdict == "FAIL"
                 if grp.loop_kind != "if":
                     return True
                 env = _expression_vars(loop_vars)
                 result = {"group_id": grp.id, "expression": grp.while_expr, "loop_vars": env}
                 summary.setdefault("branch_results", []).append(result)
+                decision = timeline.start("branch", grp.id, loop_vars=env, expression=grp.while_expr)
                 try:
                     value = self.engine.variables.evaluate(grp.while_expr.strip(), env)
                     result["verdict"] = "PASS" if value else "FAIL"
@@ -2517,6 +2552,8 @@ class WorkflowExecutor:
                     result.update(verdict="PENDING" if exc.code == "MISSING" else exc.code, reason=str(exc))
                     if exc.code != "MISSING":
                         raise
+                finally:
+                    timeline.end(decision, result.get("verdict", "failed"), result.get("reason", ""))
                 verdicts[grp.id] = result["verdict"]
                 self.log(f"[If] {grp.title}: {result['verdict']}")
                 return result["verdict"] == "PASS"
@@ -2524,6 +2561,7 @@ class WorkflowExecutor:
             def _exec_group(block: PlanBlock, loop_vars: dict[str, Any]) -> None:
                 grp = block.group
                 assert grp is not None
+                group_time = timeline.start("group", grp.id, mode=grp.loop_kind, title=grp.title)
                 try:
                     self.engine.invalidate(plan.references.owned[grp.id])
                     if evt.is_set():
@@ -2537,8 +2575,12 @@ class WorkflowExecutor:
                     if not evt.is_set():
                         _finish_step(("exit", grp.id), _expression_vars(loop_vars),
                                      skipped_sources=() if selected else plan.references.owned[grp.id])
+                    timeline.end(group_time, "aborted" if evt.is_set() else "completed" if selected else "skipped")
                 except Exception as exc:
-                    if not failures:
+                    if failures:
+                        timeline.end(group_time, "failed", str(exc))
+                    else:
+                        timeline.error(group_time, exc)
                         key = "cancellation" if evt.is_set() else "failure"
                         detail = summary.setdefault(key, {
                             "group_path": [], "type": type(exc).__name__, "message": str(exc),
@@ -2593,10 +2635,16 @@ class WorkflowExecutor:
                         if evt.is_set():
                             raise RuntimeError("실행 중단 요청됨")
                         env = {**loop_vars, "iter_idx": float(idx)}
-                        continuing = not expr or bool(self.engine.variables.evaluate(
-                            expr, env, plan.references.aliases.get(grp.id, {})))
+                        decision = timeline.start("branch", grp.id, expression=expr, loop_vars=env)
+                        try:
+                            continuing = not expr or bool(self.engine.variables.evaluate(
+                                expr, env, plan.references.aliases.get(grp.id, {})))
+                        except Exception as exc:
+                            timeline.error(decision, exc)
+                            raise
+                        outcome = "CONDITION_MET" if not continuing else "LIMIT_REACHED" if idx > max_it else "CONTINUE"
+                        timeline.end(decision, outcome)
                         if not continuing or idx > max_it:
-                            outcome = "LIMIT_REACHED" if continuing else "CONDITION_MET"
                             summary.setdefault("while_results", []).append({
                                 "group_id": grp.id, "iterations": idx - 1, "outcome": outcome,
                             })
@@ -2777,11 +2825,15 @@ class WorkflowExecutor:
                 self._live_updates = None
                 final_reason = "estop" if self._estop_active else status
                 hold_dev_by_nid = {nid: dkey for nid, (dkey, _, _, _) in self._hold_nodes.items()}
+            shutdown_time = timeline.start("shutdown", final_reason)
             self._shutdown_active_devices(reason=final_reason, close_after=True)
             with self._shutdown_lock:
                 status_by_alias = {
                     alias: st for alias, (_dn, _ad, st) in shutdown_results.items()
                 }
+            uncertain = [key for key in opened_aliases
+                         if status_by_alias.get(key) not in ("verified_off", "passive")]
+            timeline.end(shutdown_time, "unverified" if uncertain else "completed", ", ".join(uncertain))
             for alias in opened_aliases:
                 st = status_by_alias.get(alias, "unverified")
                 with guard_cleanup(run_id, f"{alias} 출력 상태 표시", self.log):
@@ -2815,3 +2867,6 @@ class WorkflowExecutor:
                     summary["shutdown"] = status_by_alias
                     summary["analysis_count"] = history.seq
                     self.store.finish_run(run_id, status, summary, log=self.log, workflow=True)
+            if run_created:
+                with guard_cleanup(run_id, "타임라인 기록", self.log):
+                    self.store.save_timeline(run_id, timeline.finish(status, summary, final_reason))

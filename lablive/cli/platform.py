@@ -133,6 +133,8 @@ def build_parser() -> argparse.ArgumentParser:
     rsub = p_runs.add_subparsers(dest="rcmd", required=True)
     pr_list = rsub.add_parser("list", help="최근 회차 목록")
     pr_list.add_argument("-n", type=int, default=20)
+    pr_time = rsub.add_parser("timeline", help="저장된 Studio 실행 타임라인 조회")
+    pr_time.add_argument("run_id")
     pr_show = rsub.add_parser("show", help="회차 상세 정보 조회 (latest / -1 지원)")
     pr_show.add_argument("run_id")
     pr_show.add_argument("--workflow-out", metavar="PATH", help="회차에 저장된 워크플로우 JSON 복사")
@@ -336,6 +338,18 @@ def main(argv=None):
             return 0
 
     if a.cmd == "runs":
+        if a.rcmd == "timeline":
+            try:
+                rid = store.resolve_run_id(a.run_id)
+            except KeyError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            timeline = store.get_timeline(rid)
+            if timeline is None:
+                print(f"저장된 실행 타임라인이 없습니다 ({rid})", file=sys.stderr)
+                return 1
+            print(json.dumps({"run_id": rid, **timeline}, ensure_ascii=False, indent=2))
+            return 0
         if a.rcmd == "show":
             rid = store.resolve_run_id(a.run_id)
             run = store.get_run(rid)

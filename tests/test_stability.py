@@ -67,9 +67,12 @@ class TestStability(unittest.TestCase):
         def poll(ctx, meta, is_on):
             ctx.emit({"meas_V": next(values)})
         with patch.object(self.modes.get("keithley2400", "dc_bias_hold"), "poll_once", side_effect=poll) as p:
-            _, summary, status = ex.execute(sim=True)
+            rid, summary, status = ex.execute(sim=True)
         self.assertEqual(status, "completed")
         self.assertEqual(p.call_count, 4)
+        events = self.store.get_timeline(rid)["events"]
+        self.assertEqual([e["key"] for e in events if e["kind"] == "poll"], ["A__bias"] * 4)
+        self.assertEqual([e["status"] for e in events if e["kind"] == "branch"], ["CONDITION_MET"])
         self.assertEqual(summary["started_batches"][-1], ["A__next"])
         row, = ex.engine.sink_buffers["sink"]
         self.assertEqual(row["value"], 1.01)

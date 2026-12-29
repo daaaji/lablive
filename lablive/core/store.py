@@ -127,6 +127,10 @@ class LabStore:
                     payload TEXT NOT NULL,
                     PRIMARY KEY (run_id, stream, seq)
                 );
+                CREATE TABLE IF NOT EXISTS workflow_timeline (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+                    payload TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS workflow_analysis (
                     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
                     seq INTEGER NOT NULL,
@@ -382,6 +386,23 @@ class LabStore:
                 ),
             )
             return int(cur.lastrowid)
+
+    def save_timeline(self, run_id, timeline):
+        payload = json.dumps(timeline, ensure_ascii=False, default=str)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT INTO workflow_timeline VALUES (?, ?)", (run_id, payload))
+
+    def get_timeline(self, run_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT payload FROM workflow_timeline WHERE run_id=?", (run_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def workflow_runs(self):
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, started_at, status, note FROM runs WHERE recipe='studio_flow' "
+                "ORDER BY started_at DESC, id DESC")]
 
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._connect() as conn:

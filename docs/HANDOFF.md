@@ -1,6 +1,8 @@
 # Antigravity 개발 인계
 
-2026-12-30 · 기준 커밋 `3328514` + 작업 트리 · **P1 스텝 원본 저장과 후처리 그룹·Hold 감시 검증 완료. 전체 모의 회귀 226/226 통과. 다음은 P1 읽기 전용 실행 타임라인이다. ntfy는 보류한다.**
+2026-12-30 · 기준 커밋 `4438d51` + 작업 트리 · **P1 읽기 전용 실행 타임라인 검증 완료. 전체 모의 회귀 235/235 통과. 다음은 P1 flow.py 책임 분리다. ntfy는 보류한다.**
+
+[읽기 전용 실행 타임라인](WORKFLOWS.md#읽기-전용-실행-타임라인)과 `tests/test_timeline.py` 9건, `test_fresh_polls_and_group_remap` 참조. Studio `--sim`에서 실행 중 버튼 비활성화, 종료 후 실행 로그 옆 버튼, 예비 I–V → 판정 → Sweep의 개요 7건과 버스 필터 65건을 확인했다. `lablive runs timeline <회차ID>`로도 조회한다. 성공한 버스·폴링·스트림 세부 기록은 합계 최근 20,000건까지 남긴다. 종료 이벤트 누락 표시와 손상된 JSON 조회 후 정상 화면 복구를 확인했다. 전체 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 235건 수집·통과, 실패·오류·건너뜀 0건 (76.920초). 실장비 버스 지연, 기록 부하와 실제 출력 종료는 현장 검증 대상이다.
 
 [스텝 원본과 후처리 그룹](WORKFLOWS.md#스텝-원본과-후처리-그룹)과 `tests/test_http_analysis.py`의 `test_postprocess_*` 7건 참조. Studio `--sim`에서 공개 예제의 Math를 별도 그룹으로 옮겨 미리보기 표시, `raw_pause`와 10 ms 결과, JSON 재저장 일치를 확인했다. 원본 저장 실패 시 분석 차단, HTTP 실패 뒤 원본 재조회, 분석 중 Hold 폴링과 감시 오류, 사용자 중단·ESTOP, 폴링 종료 후 다음 출력을 검증했다. 전체 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 226건 수집·통과, 실패·오류·건너뜀 0건 (47.862초). 실장비 통신과 실제 출력 종료는 미검증이다.
 
@@ -50,7 +52,7 @@ Studio `--sim`에서 그룹 모드 전환을 확인했다. `test_branch_blocks_d
 | 단계 | 다음 변경 단위 | 완료 조건 원본 |
 | --- | --- | --- |
 | P0 | 실장비 검증(`lablive verify --live`) → 현장 결과 회귀 반영 | [안전 검증](SAFETY.md) |
-| P1 | 읽기 전용 실행 타임라인 | [적응형 측정과 재현성](WORKFLOWS.md#적응형-측정과-재현성) |
+| P1 | `flow.py`의 그래프 정의·검증·실행·기록 책임 단계별 분리 | [적응형 측정과 재현성](WORKFLOWS.md#적응형-측정과-재현성) |
 | P2 | 모의 온도 안정화 → 복합 Sweep과 품질 기록 → 부분 기록 보존·새 회차 재시작 및 조합 대조 | [복합 실험](ROADMAP.md) |
 
 ## 연구실에서 받을 증거

@@ -913,6 +913,13 @@ class StudioWindow(QMainWindow):
             badge.setStyleSheet("background-color:#1976d2;color:white;font-weight:bold;margin-left:8px;")
             tb.addWidget(badge)
 
+    def show_timeline(self):
+        if not self._running:
+            from .timeline_view import TimelineDialog
+            dialog = TimelineDialog(self.store, self)
+            dialog.exec()
+            dialog.deleteLater()
+
     def _build_layout(self) -> None:
         self.root_split = QSplitter(Qt.Orientation.Horizontal)
         self.setCentralWidget(self.root_split)
@@ -1004,7 +1011,18 @@ class StudioWindow(QMainWindow):
         self.log_box.setReadOnly(True)
         self.log_box.setMaximumHeight(150)
         self.log_box.setFont(QFont("Consolas", 9))
-        center_split.addWidget(self.log_box)
+        log_panel = QWidget()
+        log_layout = QVBoxLayout(log_panel)
+        log_layout.setContentsMargins(0, 0, 0, 0)
+        header = QHBoxLayout()
+        header.addWidget(QLabel("실행 로그"))
+        header.addStretch()
+        self.btn_timeline = QPushButton("실행 타임라인")
+        self.btn_timeline.clicked.connect(self.show_timeline)
+        header.addWidget(self.btn_timeline)
+        log_layout.addLayout(header)
+        log_layout.addWidget(self.log_box)
+        center_split.addWidget(log_panel)
         center_split.setSizes([640, 140])
         self.root_split.addWidget(center_split)
 
@@ -2277,6 +2295,7 @@ class StudioWindow(QMainWindow):
                 self._abort_event = None
                 self._active_executor = None
                 self.btn_run.setEnabled(True)
+                self.btn_timeline.setEnabled(True)
                 self.btn_stop.setEnabled(False)
                 for drv_k, btn in self._toolbar_toggles.items():
                     if self._driver_output_state.get(drv_k) is None:
@@ -2362,6 +2381,7 @@ class StudioWindow(QMainWindow):
         self._abort_event = threading.Event()
         self._running = True
         self.btn_run.setEnabled(False)
+        self.btn_timeline.setEnabled(False)
         self.btn_stop.setEnabled(True)
         for drv_k, btn in self._toolbar_toggles.items():
             self._sync_toggle_ui(drv_k, self._driver_output_state.setdefault(drv_k, False))
