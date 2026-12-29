@@ -80,8 +80,20 @@ While 식은 **계속 반복할 조건**이다. 마지막 허용 반복 후에�
 1. [x] **공통 변수 참조 및 스코프 관리** — While과 Math에 적용했다. 모의 검증은 `tests/test_variables.py` 참조.
 2. [x] **동적 장비 파라미터 바인딩** — 실행 직전에 확정된 값을 읽고 포트 단위·허용 범위·안전 한도를 검사한다. 검사를 통과한 실제 설정을 기록한다. 모의 검증은 `tests/test_dynamic_parameters.py` 참조.
 3. [x] **If/Else 및 판정 기반 분기** — 모의 Sweep 차단과 SQLite 판정 기록을 확인했다. `test_branch_blocks_dynamic_sweep`, `test_branch_verdict_and_sqlite`
-4. [ ] **분광 응답도 프리셋으로 통합 검증** — 암전류 기준, 파장 이동, Power Meter와 SMU 측정, 응답도·EQE 계산과 분기를 하나의 Studio 워크플로우로 검증한다. 기존 분광 레시피와 결과를 대조한다.
+4. [x] **분광 응답도 프리셋으로 통합 검증** — Studio 모의 실행 21점 완료. 두 유효 파장에서 기존 레시피의 10개 열과 대조하고 0 W 분기를 검증했다. `test_spectral_preset_matches_recipe_and_skips_zero_power`
 5. [ ] **HTTP 외부 분석 연동** — 같은 변수 조회와 오류 처리를 재사용한다. 아래의 외부 분석 노드 검증 기준을 적용한다.
+
+### 분광 응답도 프리셋 모의 실행
+
+1. `lablive studio --sim`에서 **광 파장/f 의존 응답도 (Chromex + 2400 + 1936-R)** 를 불러온다. **수동 유지**는 끈다. **파장별 측정 (nm)** 그룹의 For 값목록은 기본 `400->800:20`이며 `500,600,700`처럼 정수 nm 목록도 가능하다.
+2. 2400의 DC Bias Hold 첫 표본을 암전류로 사용한다. **자동 차광이나 차광 해제 확인 기능은 없다.** 현장에서는 차광 상태로 시작하고 암전류 판독 후 기본 5초 대기 중 수동으로 차광을 해제하는 절차를 별도 검증해야 한다. 모의 실행은 대기 시간을 단축한다.
+3. 파장마다 Chromex 이동과 안정화 후 실제 파장 값을 1936-R의 `lambda_nm`에 적용해 W 단위로 한 번 읽는다. 2400의 `read_bias`는 설정을 바꾸지 않고 판독하며 출력이 꺼져 있으면 실행을 실패 처리한다.
+4. 광파워가 양수이고 암전류·현재 측정 모두 Trip이 없을 때만 암전류 보정, 응답도와 EQE를 계산해 그래프와 Origin 버퍼에 보낸다. 0 W에서는 레시피가 NaN을 남기고 프리셋은 FAIL을 기록해 해당 행을 생략한다. 이는 계산 분기이며 Hold 출력 차단 기능은 아니다.
+5. 고정 모의 입력에서 암전류 1 mA, 측정 전류 3 mA를 적용했다. 500 nm·20 mW는 0.1 A/W 및 24.80%, 600 nm·10 mW는 0.2 A/W 및 41.33%다. 일반 모의 실행의 표본은 이 비교용 입력과 다를 수 있다.
+
+Studio 모의 검증에서 파장별 측정 그룹과 두 그래프·Origin 버퍼가 함께 이동하고 21점 실행이 완료됐다. `test_spectral_trip_skips_only_affected_sample`은 500 nm에서 Trip이 발생해도 600 nm의 정상 결과가 남는지 확인한다.
+
+2400 단독 판독 시 드라이버가 소스 모드를 모르면 매번 `:SOUR:FUNC?`로 확인한다. 전압 소스는 전류 보호, 전류 소스는 전압 보호 상태를 조회한다. 모드가 불명확하거나 출력이 꺼져 있으면 표본을 발행하지 않고 실패한다. `test_read_bias_external_source_and_output_off`에서 모의 응답으로 확인했다.
 
 ### 동적 장비 파라미터 사용법
 
@@ -133,7 +145,7 @@ While 조건과 Math 수식에서 `node_id.field`로 선언된 수치 출력을 
 - [x] While과 Math에서 Wait Until의 암묵 출력을 읽는다. `test_wait_implicit_fields_in_qualified_math_and_while`
 - [x] 취소와 변수 오류가 겹치면 취소 경로만 남긴다. 폴링 중 이동평균 초기화와 결과 저장을 직렬화하고 화면 콜백은 잠금을 푼 뒤 호출한다. `test_cancel_during_while_variable_error_has_no_failure`, `test_live_fanout_serializes_invalidation_and_unlocks_callbacks`
 
-- [x] 암전류 1 mA를 루프 전에 한 번 읽고 파장마다 Monochromator → Power Meter → SMU → Math 순으로 모의 표본을 공급한다. `R = (smu.meas_I_A - dark.meas_I_A) / pm.power_W`, `pct = 100 * resp.R * 1239.841984 / mono.wavelength_nm`을 사용했다. 광전류 측정값 3 mA에서 500 nm·20 mW는 0.1 A/W와 약 24.80%, 600 nm·10 mW는 0.2 A/W와 약 41.33%다. `test_dark_baseline_and_wavelength_joins`는 계산 검증용이며 장비 설정 변경과 프리셋 통합은 후속 단계다.
+- [x] 암전류 1 mA를 루프 전에 한 번 읽고 파장마다 Monochromator → Power Meter → SMU → Math 순으로 모의 표본을 공급한다. `R = (smu.meas_I_A - dark.meas_I_A) / pm.power_W`, `pct = 100 * resp.R * 1239.841984 / mono.wavelength_nm`을 사용했다. 광전류 측정값 3 mA에서 500 nm·20 mW는 0.1 A/W와 약 24.80%, 600 nm·10 mW는 0.2 A/W와 약 41.33%다. `test_dark_baseline_and_wavelength_joins`는 계산 검증용이며 장비 설정 변경과 프리셋 통합은 위의 분광 응답도 프리셋에서 검증했다.
 - [x] 동일 필드명을 쓰는 인스턴스 두 개를 배치하고 하나만 버전 교체한 뒤 저장·재개방한다. 각 While과 Math가 자기 인스턴스의 결과를 읽는다. `test_instances_while_copy_replace_roundtrip`
 - [x] 중첩 반복·새 실행·자식 생략 시 이전 값 재사용을 차단한다. `test_nested_missing_sample_blocks_next_and_new_run`, `test_while_feedback_never_falls_back_after_skipped_child`
 - [x] 병렬 합산과 실시간 스트림을 구분하고 누락·계산 오류·비정상 값·취소·시간 초과 시 후속 출력을 차단한다. `test_parallel_join_stream_and_final_record`, `test_stream_last_row_missing_blocks_entire_next_batch`, `test_invalid_values_block_output`, `test_cancel_and_timeout_discard_pending_results`

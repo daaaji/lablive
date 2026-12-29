@@ -208,9 +208,9 @@ class TestChromex250is(unittest.TestCase):
         preset_names = [p["name"] for p in PresetLibrary.list_presets()]
         self.assertIn("광 파장/f 의존 응답도 (Chromex + 2400 + 1936-R)", preset_names)
         graph = preset_spectral_responsivity_flow()
-        graph.nodes["inst_chromex_wl"].config["params"].update(
-            {"wl_start_nm": 450.0, "wl_stop_nm": 550.0, "wl_step_nm": 50.0, "settle_s": 0.0}
-        )
+        for key in ("plot_f", "plot_eqe", "sink_origin"):
+            self.assertEqual(graph.nodes[key].group_id, "scan")
+        graph.groups["scan"].for_values = "450->550:50"
         store = LabStore(self.root / "studio.db")
         limits = LimitsStore(self.root / "limits.json", defaults=self.reg.limits_defaults())
         eng = FlowEngine(graph)
@@ -229,3 +229,77 @@ class TestChromex250is(unittest.TestCase):
         sink_rows = eng.sink_buffers["sink_origin"]
         self.assertEqual(len(sink_rows), 3)
         self.assertTrue(all("photon_freq_THz" in r and "photon_energy_eV" in r for r in sink_rows))
+
+    def test_read_bias_external_source_and_output_off(self):
+        dev = self.reg.open_driver("keithley2400", "GPIB0::23::INSTR", self.bm, sim=True)
+        self.addCleanup(dev.close)
+        mode = ModeRegistry().load_all().get("keithley2400", "read_bias")
+        rows = []
+        ctx = ModeContext("smu", dev, {}, rows.append, lambda _: None, sim=True)
+        with patch.object(dev, "raw_query", return_value="0") as query:
+            with self.assertRaisesRegex(RuntimeError, "출력 OFF"):
+                mode.run(ctx)
+            self.assertEqual([c.args[0] for c in query.call_args_list], [":OUTP?"])
+        for func, limit in [('"VOLT"', "CURR"), ("CURR", "VOLT")]:
+            with patch.object(dev, "raw_query", side_effect=["1", "0,0", func, "1"]) as query:
+                mode.run(ctx)
+                self.assertEqual([c.args[0] for c in query.call_args_list],
+                                 [":OUTP?", ":READ?", ":SOUR:FUNC?", f":SENS:{limit}:PROT:TRIP?"])
+        with patch.object(dev, "raw_query", side_effect=["1", "0,0", "UNKNOWN"]):
+            with self.assertRaisesRegex(RuntimeError, "소스 모드"):
+                mode.run(ctx)
+        self.assertEqual([r["trip"] for r in rows], [1, 1])
+
+    def test_spectral_trip_skips_only_affected_sample(self):
+        graph = preset_spectral_responsivity_flow()
+        graph.groups["scan"].for_values = "500,600"
+        engine = FlowEngine(graph)
+        store = LabStore(self.root / "trip.db")
+        limits = LimitsStore(self.root / "limits.json", defaults=self.reg.limits_defaults())
+        ex = WorkflowExecutor(graph, engine, self.reg, ModeRegistry().load_all(), store, limits,
+                              self.root / "bench.yaml", log=lambda _: None)
+        with patch("lablive.drivers.keithley2400.Driver.tripped", side_effect=[False, True, False]), \
+                patch("lablive.drivers.newport1936.Driver.read_value", return_value=0.02):
+            _, summary, status = ex.execute(sim=True)
+        self.assertEqual(status, "completed")
+        self.assertEqual([r["verdict"] for r in summary["branch_results"]], ["FAIL", "PASS"])
+        self.assertEqual([r["wavelength_nm"] for r in engine.sink_rows("sink_origin")], [600])
+
+    def test_spectral_preset_matches_recipe_and_skips_zero_power(self):
+        store = LabStore(self.root / "spectral.db")
+        limits = LimitsStore(self.root / "limits.json", defaults=self.reg.limits_defaults())
+        bench = self.root / "bench.yaml"
+        runner = RecipeRunner(self.reg, store, limits, bench, log=lambda _: None)
+        recipe = RecipeRegistry().load_all().create("spectral_responsivity")
+        read = "lablive.drivers.keithley2400.Driver.read"
+        power = "lablive.drivers.newport1936.Driver.read_value"
+        with patch(read, return_value=(0.0, 0.003)), patch(power, side_effect=[0.02, 0.01, 0.0]):
+            rid, _, status = runner.execute(recipe, {
+                "wl_start_nm": 500, "wl_stop_nm": 700, "wl_step_nm": 100,
+                "dark_i_a": 0.001, "settle_s": 0.0,
+            }, sim=True)
+        self.assertEqual(status, "completed")
+        series = store.get_series(rid)[0]
+        expected = [dict(zip(series["columns"], row)) for row in series["rows"]]
+        graph = preset_spectral_responsivity_flow()
+        graph.groups["scan"].for_values = "500,600,700"
+        graph = type(graph).from_dict(graph.to_dict())
+        engine = FlowEngine(graph)
+        ex = WorkflowExecutor(graph, engine, self.reg, ModeRegistry().load_all(), store, limits,
+                              bench, log=lambda _: None)
+        with patch(read, side_effect=[(0.0, 0.001)] + [(0.0, 0.003)] * 3) as smu, \
+                patch(power, side_effect=[0.02, 0.01, 0.0]):
+            rid, _, status = ex.execute(sim=True, hybrid_live=True)
+        self.assertEqual(status, "completed")
+        self.assertEqual(smu.call_count, 4)
+        summary = store.get_run(rid)["summary"]
+        self.assertEqual([r["verdict"] for r in summary["branch_results"]], ["PASS", "PASS", "FAIL"])
+        self.assertEqual(summary["started_batches"], [["inst_2400_bias"], ["uncover"]] +
+                         [["inst_chromex_wl"], ["settle"], ["inst_1936_pm"], ["smu"]] * 3)
+        self.assertEqual([p["params"]["lambda_nm"] for p in summary["applied_params"]], [500, 600, 700])
+        rows = engine.sink_rows("sink_origin")
+        self.assertEqual(len(rows), 2)
+        for actual, reference, resp in zip(rows, expected, (0.1, 0.2)):
+            self.assertAlmostEqual(actual["responsivity_A_W"], resp)
+            for key, value in reference.items():
+                self.assertAlmostEqual(actual[key], value, msg=key)

@@ -103,7 +103,14 @@ class Driver(BaseDriver):
         return (v[0], v[1]) if len(v) >= 2 else (math.nan, math.nan)
 
     def tripped(self, priority: Priority = Priority.CONTROL) -> bool:
-        q = ":SENS:CURR:PROT:TRIP?" if self.mode == "V" else ":SENS:VOLT:PROT:TRIP?"
+        mode = self.mode
+        if mode is None:
+            # An externally configured source can change between standalone reads.
+            func = (self.raw_query(":SOUR:FUNC?", priority=priority) or "").strip().strip('"').upper()
+            mode = {"VOLT": "V", "VOLTAGE": "V", "CURR": "I", "CURRENT": "I"}.get(func)
+        if mode not in ("V", "I"):
+            raise RuntimeError("2400 소스 모드를 확인할 수 없어 Trip 판독 불가")
+        q = ":SENS:CURR:PROT:TRIP?" if mode == "V" else ":SENS:VOLT:PROT:TRIP?"
         resp = self.raw_query(q, priority=priority)
         return bool(resp and resp.strip().endswith("1"))
 

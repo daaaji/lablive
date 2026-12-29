@@ -1522,103 +1522,67 @@ def preset_iv_instrument_flow() -> FlowGraph:
 
 
 def preset_spectral_responsivity_flow() -> FlowGraph:
-    """프리셋: 광 파장/광자 주파수 의존 응답도 (Chromex 250is + 2400 + 1936-R)."""
+    """One dark reading, followed by a synchronized scan at integer wavelengths."""
     g = FlowGraph("광 파장/f 의존 응답도 (Chromex + 2400 + 1936-R)")
-    g.add_node(
-        FlowNode(
-            id="inst_2400_bias",
-            kind="instrument",
-            title="Keithley 2400",
-            x=40,
-            y=40,
-            step_order=1,
-            config={
-                "driver": "keithley2400",
-                "mode": "dc_bias_hold",
-                "params": {"voltage_v": 0.0, "ilim_a": 0.01, "settle_s": 0.1},
-            },
-            outputs=["record", "set_V", "meas_V", "meas_I_A", "trip"],
-        )
-    )
-    g.add_node(
-        FlowNode(
-            id="inst_1936_pm",
-            kind="instrument",
-            title="Newport 1936-R",
-            x=40,
-            y=210,
-            step_order=2,
-            config={
-                "driver": "newport1936",
-                "mode": "live_monitor",
-                "params": {"units": "W", "lambda_nm": 550},
-            },
-            outputs=["record", "reading", "power_W", "I_pd_A", "lambda_nm", "range_idx"],
-        )
-    )
-    g.add_node(
-        FlowNode(
-            id="inst_chromex_wl",
-            kind="instrument",
-            title="NEO Chromex 250is",
-            x=40,
-            y=380,
-            step_order=3,
-            config={
-                "driver": "chromex250is",
-                "mode": "wavelength_sweep",
-                "params": {
-                    "wl_start_nm": 400.0,
-                    "wl_stop_nm": 800.0,
-                    "wl_step_nm": 20.0,
-                    "grating": 0,
-                    "entrance_slit_um": -1,
-                    "exit_slit_um": -1,
-                    "settle_s": 0.1,
-                },
-            },
-            outputs=["record", "wavelength_nm", "photon_freq_THz", "photon_energy_eV", "grating", "entrance_slit_um", "exit_slit_um"],
-        )
-    )
-    g.add_node(
-        FlowNode(
-            id="math_resp",
-            kind="math",
-            title="광응답도 연산기",
-            x=360,
-            y=260,
-            config={
-                "expr": "photon_freq_THz = 299792.458 / wavelength_nm\nphoton_energy_eV = 1239.841984 / wavelength_nm",
-                "out_name": "photon_freq_THz",
-                "window": 1,
-            },
-            inputs=["in"],
-            outputs=["record", "photon_freq_THz", "photon_energy_eV"],
-        )
-    )
-    g.add_node(
-        FlowNode(
-            id="plot_f",
-            kind="plot",
-            title="2D Plot: E(eV) vs f(THz)",
-            x=660,
-            y=120,
-            config={"mode": "2d", "x_key": "photon_freq_THz", "y_key": "photon_energy_eV", "log_x": False, "log_y": False},
-            inputs=["in"],
-        )
-    )
-    g.add_node(
-        FlowNode(
-            id="sink_origin",
-            kind="sink",
-            title="Origin 내보내기 버퍼",
-            x=660,
-            y=320,
-            inputs=["in"],
-        )
-    )
-    g.add_edge("inst_chromex_wl", "record", "math_resp", "in")
-    g.add_edge("math_resp", "record", "plot_f", "in")
+    g.add_group(FlowGroup("baseline", "차광 상태에서 시작", 20, 20, 600, 280))
+    g.add_group(FlowGroup("scan", "파장별 측정 (nm)", 20, 320, 1340, 800, order=2,
+                          loop_mode="for", for_var="wavelength_nm", for_values="400->800:20"))
+    g.add_group(FlowGroup("valid", "광파워 양수 · Trip 없음", 50, 655, 350, 430, order=5,
+                          parent_group_id="scan", loop_mode="if",
+                          while_expr="inst_1936_pm.power_W > 0 and inst_2400_bias.trip == 0 and smu.trip == 0"))
+
+    def instrument(key, title, x, group, order, driver, mode, params, outputs):
+        return g.add_node(FlowNode(key, "instrument", title, x, 80 if group == "baseline" else 380,
+                                   group_id=group, step_order=order, outputs=["record", *outputs],
+                                   config={"driver": driver, "mode": mode, "params": params}))
+
+    def wait(key, title, x, y, group, seconds):
+        g.add_node(FlowNode(key, "control", title, x, y, group_id=group, step_order=2,
+                            outputs=["waited_s"], config={"driver": "control", "mode": "wait_delay",
+                            "params": {"seconds": seconds, "label": title}}))
+
+    instrument("inst_2400_bias", "암전류 · DC Bias Hold", 45, "baseline", 1, "keithley2400",
+               "dc_bias_hold", {"voltage_v": 0.0, "ilim_a": 0.01, "settle_s": 0.1},
+               ["set_V", "meas_V", "meas_I_A", "trip"])
+    wait("uncover", "암전류 측정 후 차광 해제", 335, 80, "baseline", 5.0)
+    instrument("inst_chromex_wl", "Chromex 250is", 45, "scan", 1, "chromex250is",
+               "monochromator_hold", {"wavelength_nm": 400.0, "grating": 0,
+               "entrance_slit_um": -1, "exit_slit_um": -1},
+               ["wavelength_nm", "photon_freq_THz", "photon_energy_eV", "grating",
+                "entrance_slit_um", "exit_slit_um"])
+    wait("settle", "파장 안정화", 345, 380, "scan", 0.1)
+    pm = instrument("inst_1936_pm", "Newport 1936-R", 645, "scan", 3, "newport1936",
+                    "continuous_read", {"units": "W", "samples": 1, "interval_s": 0.0},
+                    ["t_s", "reading", "power_W", "I_pd_A", "lambda_nm", "range_idx"])
+    pm.config["param_bindings"] = {"lambda_nm": {"expr": "inst_chromex_wl.wavelength_nm", "min": 1}}
+    instrument("smu", "2400 전압·전류 판독", 945, "scan", 4, "keithley2400",
+               "read_bias", {}, ["meas_V", "meas_I_A", "trip"])
+
+    expr = """wavelength_nm = inst_chromex_wl.wavelength_nm
+photon_freq_THz = inst_chromex_wl.photon_freq_THz
+photon_energy_eV = inst_chromex_wl.photon_energy_eV
+grating = inst_chromex_wl.grating
+power_W = inst_1936_pm.power_W
+meas_V = smu.meas_V
+meas_I_A = smu.meas_I_A
+dark_i_a = inst_2400_bias.meas_I_A
+photocurrent_A = meas_I_A - dark_i_a
+responsivity_A_W = photocurrent_A / power_W
+eqe_pct = responsivity_A_W * photon_energy_eV * 100"""
+    units = {"wavelength_nm": "nm", "photon_freq_THz": "THz", "photon_energy_eV": "eV",
+             "grating": "", "power_W": "W", "meas_V": "V", "meas_I_A": "A", "dark_i_a": "A",
+             "photocurrent_A": "A", "responsivity_A_W": "A/W", "eqe_pct": "%"}
+    g.add_node(FlowNode("math_resp", "math", "암전류 보정 · 응답도 · EQE", 75, 715, group_id="valid",
+                        config={"expr": expr, "out_name": "responsivity_A_W", "window": 1},
+                        outputs=["record", *units],
+                        output_specs={k: PortSpec("number", unit) for k, unit in units.items()}))
+    for key, title, field, x in [("plot_f", "응답도 (A/W)", "responsivity_A_W", 435),
+                                 ("plot_eqe", "EQE (%)", "eqe_pct", 750)]:
+        g.add_node(FlowNode(key, "plot", title, x, 660, group_id="scan", inputs=["in"],
+                            config={"mode": "2d", "x_key": "wavelength_nm", "y_key": field}))
+        g.add_edge("math_resp", "record", key, "in")
+    g.add_node(FlowNode("sink_origin", "sink", "Origin 내보내기 버퍼", 1080, 660,
+                        group_id="scan", inputs=["in"]))
     g.add_edge("math_resp", "record", "sink_origin", "in")
     return g
 

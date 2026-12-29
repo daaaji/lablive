@@ -581,6 +581,28 @@ class K2400IvSweepMode(InstrumentMode):
         return {"mode": self.name, "points": len(rows), "tripped": tripped_any, "rows": rows}
 
 
+class K2400ReadBiasMode(InstrumentMode):
+    read_only = True
+    driver = "keithley2400"
+    name = "read_bias"
+    label = "Read Bias (판독 전용)"
+    description = "기존 출력 설정을 유지하고 전압·전류와 Trip 상태를 한 번 판독"
+    hold = False
+    params = []
+    outputs = ["meas_V", "meas_I_A", "trip"]
+    output_units = {"meas_V": "V", "meas_I_A": "A"}
+
+    def run(self, ctx: ModeContext) -> dict[str, Any]:
+        smu = ctx.driver
+        if not smu.output_is_on():
+            raise RuntimeError("2400 출력 OFF 상태에서 바이어스 판독 불가")
+        v, i = smu.read()
+        rec = {"meas_V": v, "meas_I_A": i, "trip": int(smu.tripped())}
+        ctx.emit(rec)
+        ctx.set_status(f"{v:g} V · {i:g} A")
+        return {"mode": self.name, **rec}
+
+
 class K2400StatusCheckMode(InstrumentMode):
     read_only = True
     driver = "keithley2400"
@@ -1381,6 +1403,7 @@ class CustomYamlMode(InstrumentMode):
 
 _BUILTIN_MODES: tuple[type[InstrumentMode], ...] = (
     K2400DcBiasHoldMode,
+    K2400ReadBiasMode,
     K2400CcHoldMode,
     K2400VoltageSegmentSweepMode,
     K2400IvSweepMode,
