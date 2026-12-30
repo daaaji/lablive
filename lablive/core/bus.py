@@ -184,8 +184,7 @@ class BusWorker:
                     f"버스({self.key}) 비상 정지 중 일반 명령 차단됨 (device={device_id})"
                 )
             return fn()
-        if self.timeline is not None:
-            fn = self.timeline.bus_task(self.key, device_id, pri, fn)
+        trace = self.timeline.bus_task(self.key, device_id, pri, fn) if self.timeline is not None else None
         with self._lock:
             if self._closed:
                 raise RuntimeError(f"버스 워커({self.key})가 이미 닫힘")
@@ -196,16 +195,20 @@ class BusWorker:
                     f"버스({self.key}) 비상 정지 중 일반 명령 차단됨 (device={device_id})"
                 )
             seq = next(self._seq)
-            task = _Task(pri, seq, device_id, fn)
+            task = _Task(pri, seq, device_id, trace or fn)
             if pri > Priority.EMERGENCY:
                 self._task_gen[seq] = (
                     self._cancel_all_gen,
                     self._cancel_dev_gen.get(device_id, 0) if device_id is not None else 0,
                 )
+            if trace is not None:
+                trace.queued()
             self._q.put(task)
         if not task.done.wait(timeout):
             task.cancelled = True
             raise TimeoutError(f"버스({self.key}) 명령 타임아웃 ({timeout} s)")
+        if trace is not None:
+            trace.received()
         if task.error is not None:
             raise task.error
         return task.result

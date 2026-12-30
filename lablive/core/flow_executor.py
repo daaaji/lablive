@@ -1,6 +1,7 @@
 """Workflow device ownership, ordered execution, live polling and shutdown."""
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -275,6 +276,7 @@ class WorkflowExecutor:
         keep_alive_poll_s: float | None = None,
         hybrid_live: bool = False,
         expected_plan: dict[str, Any] | None = None,
+        poll_interval_s: float = 0.2,
     ) -> tuple[str, dict[str, Any], str]:
         from .bench import resolve_devices
         from .bus import BusManager
@@ -284,6 +286,8 @@ class WorkflowExecutor:
         from .modes import ModeContext
         from .safety import HardLimitError, SafetyGate, WarningAckRequiredError
 
+        if not math.isfinite(poll_interval_s) or poll_interval_s <= 0:
+            raise ValueError("폴링 주기는 유한한 양수여야 합니다.")
         graph = deepcopy(self.graph)
         evt = abort_event if abort_event is not None else threading.Event()
         plan, snapshot = validated_plan(graph, self.mode_reg, hybrid_live=hybrid_live, expected_plan=expected_plan)
@@ -631,7 +635,10 @@ class WorkflowExecutor:
                     self.engine.variables.commit_batch()
                     _finish_step(("batch", batch[0].id), _expression_vars(loop_vars))
 
-            def _poll_once_dict(items_dict: list[tuple[str, tuple[str, Any, dict[str, Any], dict[str, Any]]]]) -> None:
+            def _poll_once_dict(
+                items_dict: list[tuple[str, tuple[str, Any, dict[str, Any], dict[str, Any]]]],
+                scheduled_us: int,
+            ) -> None:
                 for nid, (drv_name, mode, params, meta) in items_dict:
                     if evt.is_set() or poll_stop.is_set():
                         break
@@ -645,6 +652,7 @@ class WorkflowExecutor:
                     listeners = stability.listeners(nid)
 
                     def emit_poll(record, _nid=nid, callbacks=listeners, enabled=is_on):
+                        timing.setdefault("sample_us", timeline.now())
                         record = _emit(_nid, record, live=True)
                         for notify in callbacks:
                             notify(record if enabled else {})
@@ -660,7 +668,9 @@ class WorkflowExecutor:
                         sim=sim,
                     )
                     try:
-                        with timeline.track("poll", nid, mode=mode.name):
+                        with timeline.track("poll", nid, mode=mode.name, bus=bus_key(dev.address),
+                                            scheduled_us=scheduled_us,
+                                            period_us=round(live_poll_dt * 1_000_000)) as timing:
                             mode.poll_once(poll_ctx, meta, is_on=is_on)
                     except Exception as exc:
                         _record_failure(graph.nodes[nid], exc)
@@ -797,7 +807,7 @@ class WorkflowExecutor:
             self.engine.graph = graph
             self.engine.start_run_clock(plan.references, analysis_run=analysis, history=journal.history)
 
-            live_poll_dt = max(0.01, float(keep_alive_poll_s if keep_alive_poll_s is not None else 0.2))
+            live_poll_dt = max(0.01, float(keep_alive_poll_s if keep_alive_poll_s is not None else poll_interval_s))
             poll_free = threading.Event()
             analysis_poll_due = None
             poll_cycle = threading.Lock()
@@ -845,7 +855,10 @@ class WorkflowExecutor:
                     with self._dev_lock:
                         if analysis_poll_due is not None:
                             delay = max(0.0, analysis_poll_due - time.monotonic())
-                    stability.wake.wait(delay)
+                    scheduled_us = timeline.now() + round(delay * 1_000_000)
+                    if stability.wake.wait(delay):
+                        # A newly subscribed waiter or released bus can request an earlier cycle.
+                        scheduled_us = min(scheduled_us, timeline.now())
                     stability.wake.clear()
                     if poll_stop.is_set() or evt.is_set():
                         break
@@ -859,7 +872,7 @@ class WorkflowExecutor:
                                 sources.update(nid for nid, (_, mode, _, _) in self._hold_nodes.items()
                                                if mode.supports_poll)
                             items = [(nid, entry) for nid, entry in self._hold_nodes.items() if nid in sources]
-                        _poll_once_dict(items)
+                        _poll_once_dict(items, scheduled_us)
                         if analysis_due:
                             with self._dev_lock:
                                 if analysis_poll_due is not None:
@@ -888,6 +901,7 @@ class WorkflowExecutor:
                 if stay_alive and not evt.is_set():
                     self.log("[상시 유지] 중단(■) 전까지 자유/Hold 노드 실시간 모니터링 활성")
                     while not evt.is_set():
+                        scheduled_us = timeline.now() + round(live_poll_dt * 1_000_000)
                         if evt.wait(timeout=live_poll_dt):
                             break
                         # 그룹 안 Hold 노드만 추가 폴링 (자유 상시 노드는 백그라운드 스레드가 담당)
@@ -899,17 +913,18 @@ class WorkflowExecutor:
                                     if nid not in self._free_live_nodes
                                 ]
                             if grp_hold:
-                                _poll_once_dict(grp_hold)
+                                _poll_once_dict(grp_hold, scheduled_us)
             else:
                 if keep_alive_poll_s is not None and keep_alive_poll_s > 0 and self._hold_nodes and not evt.is_set():
                     poll_dt = max(0.01, float(keep_alive_poll_s))
                     self.log("[수동 유지] 중단(■) 전까지 실시간 모니터링 및 출력 토글 활성")
                     while not evt.is_set():
+                        scheduled_us = timeline.now() + round(poll_dt * 1_000_000)
                         if evt.wait(timeout=poll_dt):
                             break
                         with self._dev_lock:
                             hold_items = list(self._hold_nodes.items())
-                        _poll_once_dict(hold_items)
+                        _poll_once_dict(hold_items, scheduled_us)
 
             if failures:
                 nid, exc = failures[0]

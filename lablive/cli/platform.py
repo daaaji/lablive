@@ -92,6 +92,11 @@ def build_parser() -> argparse.ArgumentParser:
     pb_set.add_argument("--physical-id", help="실물 확인 후 지정한 장비 고유 ID (주소가 달라도 같은 장비에는 같은 값)")
     pb_set.add_argument("--mode", choices=("auto", "manual"), default=None)
 
+    pb_poll = sub.add_parser("poll-benchmark", help="모의 Hold 폴링 간격과 후처리 부하 비교")
+    pb_poll.add_argument("--sim", action="store_true", required=True)
+    pb_poll.add_argument("--period-ms", type=int, default=50)
+    pb_poll.add_argument("--slots", type=int, default=120)
+
     # drivers / recipes
     sub.add_parser("drivers", help="로드된 드라이버 목록 (내장 + 사용자)")
     sub.add_parser("recipes", help="로드된 레시피 목록 (내장 + 사용자)")
@@ -136,6 +141,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr_quality = rsub.add_parser("quality", help="포인트별 원시값과 품질 판정 근거 조회")
     pr_quality.add_argument("run_id")
     pr_quality.add_argument("--flagged", action="store_true", help="품질 플래그가 있는 포인트만 표시")
+    pr_poll = rsub.add_parser("polling", help="저장된 폴링 비교 회차의 통계 조회")
+    pr_poll.add_argument("run_id")
     pr_time = rsub.add_parser("timeline", help="저장된 Studio 실행 타임라인 조회")
     pr_time.add_argument("run_id")
     pr_show = rsub.add_parser("show", help="회차 상세 정보 조회 (latest / -1 지원)")
@@ -187,6 +194,18 @@ def main(argv=None):
         if a.home:
             config.set_home(a.home)
         return verify_bench(sim=a.sim, aliases=a.device, off=a.off, out=a.out)
+    if a.cmd == "poll-benchmark":
+        from ..core.poll_benchmark import compare_polling
+        common._utf8_console()
+        config.set_home(a.home or os.path.join(config.home(), "sim"))
+        try:
+            runs = compare_polling(LabStore(config.db_file()), config.limits_file(), config.bench_file(),
+                                   period_ms=a.period_ms, slots=a.slots)
+        except (RuntimeError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(runs, ensure_ascii=False, indent=2))
+        return 0
     drv_reg, rec_reg, store, limits = _init_env(a)
 
     if a.cmd == "bench":
@@ -341,7 +360,7 @@ def main(argv=None):
             return 0
 
     if a.cmd == "runs":
-        if a.rcmd in ("quality", "timeline"):
+        if a.rcmd in ("quality", "timeline", "polling"):
             try:
                 rid = store.resolve_run_id(a.run_id)
             except KeyError as exc:
@@ -361,6 +380,13 @@ def main(argv=None):
             if timeline is None:
                 print(f"저장된 실행 타임라인이 없습니다 ({rid})", file=sys.stderr)
                 return 1
+            if a.rcmd == "polling":
+                from ..core.poll_benchmark import poll_report
+                try:
+                    timeline = poll_report(timeline)
+                except ValueError as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 1
             print(json.dumps({"run_id": rid, **timeline}, ensure_ascii=False, indent=2))
             return 0
         if a.rcmd == "show":

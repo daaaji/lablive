@@ -6,6 +6,38 @@ from threading import Lock, local
 from time import monotonic_ns
 
 
+class BusCall:
+    """Trace one queued call across the submitting thread and its bus worker."""
+
+    def __init__(self, timeline, bus, device, priority, fn, owner):
+        self.timeline = timeline
+        self.bus = bus
+        self.fn = fn
+        self.info = dict(device=device, priority=priority, owner=owner, scheduled_us=timeline.now())
+        self.event = None
+
+    def queued(self):
+        self.info["queued_us"] = self.timeline.now()
+
+    def __call__(self):
+        trace = self.timeline
+        event = self.event = trace.start("bus", self.bus, **self.info)
+        event["sent_us"] = trace.now()
+        try:
+            result = self.fn()
+        except BaseException as exc:
+            trace.error(event, exc)
+            raise
+        event["response_us"] = trace.now()
+        trace.end(event)
+        return result
+
+    def received(self):
+        # No fabricated response on exception, or receipt after a caller timeout.
+        if self.event is not None:
+            self.event["processed_us"] = self.timeline.now()
+
+
 class RunTimeline:
     def __init__(self, abort, detail_limit=20000):
         self.origin = datetime.now().astimezone().isoformat(timespec="microseconds")
@@ -60,20 +92,7 @@ class RunTimeline:
             self._local.owner = prev
 
     def bus_task(self, bus, device, priority, fn):
-        # Capture the submitter here. Only the worker knows when the bus is occupied.
-        owner = getattr(self._local, "owner", None)
-        queued = self.now()
-
-        def run():
-            event = self.start("bus", bus, queued, device=device, priority=priority, owner=owner)
-            try:
-                result = fn()
-            except BaseException as exc:
-                self.error(event, exc)
-                raise
-            self.end(event)
-            return result
-        return run
+        return BusCall(self, bus, device, priority, fn, getattr(self._local, "owner", None))
 
     def finish(self, status, summary, reason):
         detail = summary.get("failure") or summary.get("cancellation") or {}

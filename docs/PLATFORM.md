@@ -63,6 +63,8 @@ Studio 회차의 파라미터와 분석값, 원본 표·파형 연결은 [실행
 
 `lablive runs quality <회차ID> [--flagged]`로 모의 복합 Sweep의 원시값과 품질 판정 근거를 조회한다. [포인트별 품질 조회](WORKFLOWS.md#포인트별-품질-조회)에서 모의 데이터 폴더 지정과 중단 회차 조회 방법을 확인한다.
 
+모의 폴링 비교는 `lablive --home .\sim-data poll-benchmark --sim`으로 실행한다. `lablive --home .\sim-data runs polling <회차ID>`로 저장된 통계를 다시 계산한다. [버스별 시각과 폴링 부하 비교](WORKFLOWS.md#버스별-시각과-폴링-부하-비교)에서 P99와 누락 횟수 계산 기준을 확인한다.
+
 ## 연구실 검증 도구
 
 `lablive verify`는 전체 버스를 검색하지 않는다. `--sim`은 내장 모의 장비를, `--live`는 현재 데이터 폴더의 `bench.yaml`에서 지정한 별칭만 사용한다. 사용자 드라이버를 로드하지 않는다. 기본 검사는 식별 응답과 지원하는 출력 상태만 조회한다.

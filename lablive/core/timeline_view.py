@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogBut
 
 KINDS = {"node": "노드", "group": "그룹", "analysis": "분석", "stream": "표본 수식",
          "branch": "판정", "bus": "버스", "poll": "Hold 감시", "preflight": "사전 검사",
-         "shutdown": "장비 종료", "run": "회차 종료"}
+         "shutdown": "장비 종료", "run": "회차 종료", "benchmark": "후처리 부하 비교"}
 LABELS = {"completed": "완료", "failed": "실패", "aborted": "중단", "skipped": "건너뜀",
           "unverified": "종료 미확인", "CONDITION_MET": "조건 충족", "LIMIT_REACHED": "한도 도달",
           "CONTINUE": "반복 계속"}
@@ -50,6 +50,7 @@ class TimelineModel(QAbstractTableModel):
                      or kind == "overview" and (e["kind"] not in ("bus", "poll", "stream")
                                                 or e["status"] != "completed"))
                      and (not query or query in subject(e).casefold()
+                          or query in str(e.get("bus") or "").casefold()
                           or query in str(e.get("device") or "").casefold())]
         self.endResetModel()
 
@@ -185,10 +186,17 @@ class TimelineDialog(QDialog):
             wait = event["start_us"] - event["queued_us"]
             elapsed = event["end_us"] - event["start_us"]
             fields = {"group": "그룹", "title": "이름", "mode": "모드", "device": "장비",
+                      "bus": "버스", "period_us": "폴링 주기 (µs)", "sample_us": "표본 수신 (µs)",
+                      "scheduled_us": "예약 (µs)", "queued_us": "큐 등록 (µs)",
+                      "slots": "예정 표본 수", "blocks": "RMS 계산 횟수", "sensors": "센서별 버스",
+                      "sent_us": "작업 호출 (µs)", "response_us": "응답 반환 (µs)",
+                      "processed_us": "호출자 수신 (µs)",
                       "priority": "버스 우선순위", "loop_vars": "반복 변수", "expression": "조건",
                       "code": "코드", "reason": "사유", "group_path": "경로", "shutdown": "종료 확인"}
             lines = [f"{subject(event)}    대기 {wait / 1000:.3f} ms    실행 {elapsed / 1000:.3f} ms"]
             for key, title in fields.items():
+                if key == "queued_us" and event["kind"] != "bus":
+                    continue
                 value = event.get(key)
                 if value or value == 0:
                     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
