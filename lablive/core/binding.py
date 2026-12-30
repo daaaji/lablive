@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .flow import FlowNode, PortSpec, _apply_loop_vars, _parse_for_values, node_device_key
+from .flow_graph import FlowNode, PortSpec, _apply_loop_vars, _parse_for_values, node_device_key
 from .safety import SafetyGate
 
 

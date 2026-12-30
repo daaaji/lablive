@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from .flow import FlowEdge, FlowGraph, FlowGroup, PortSpec
+from .flow_graph import FlowEdge, FlowGraph, FlowGroup, PortSpec
 from .workflow_format import read_json, validate_workflow
 
 

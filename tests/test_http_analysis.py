@@ -111,6 +111,23 @@ class TestHttpAnalysis(unittest.TestCase):
                                              "address": "GPIB0::25::INSTR",
                                              "params": {"voltage_v": 1, "settle_s": 0}}))
 
+    def test_postprocess_bus_release_does_not_trigger_early_hold_read(self):
+        self.postprocess_group(hold=True)
+        early = threading.Event()
+
+        def local(*args, **kwargs):
+            # Allow a waiting poll worker to consume the preceding batch's wake.
+            self.assertFalse(early.wait(0.035))
+            return eval_math_block(*args, **kwargs)
+
+        mode = self.modes.get("keithley2400", "dc_bias_hold")
+        with patch.object(mode, "poll_once", side_effect=lambda *a, **kw: early.set()), \
+                patch("lablive.core.flow_engine.eval_math_block", side_effect=local) as calculate:
+            _, _, status = self.executor().execute(sim=True)
+        calculate.assert_called_once()
+        self.assertEqual(status, "completed")
+        self.output.assert_called_once()
+
     def test_postprocess_single_wire_and_repeated_group(self):
         self.postprocess_group()
         self.graph.groups["post"].repeat = 2
@@ -218,7 +235,7 @@ class TestHttpAnalysis(unittest.TestCase):
 
         mode = self.modes.get("keithley2400", "dc_bias_hold")
         with patch.object(mode, "poll_once", side_effect=poll), \
-                patch("lablive.core.flow.eval_math_block", side_effect=local), \
+                patch("lablive.core.flow_engine.eval_math_block", side_effect=local), \
                 self.assertRaisesRegex(RuntimeError, "CANCELLED"):
             ex.execute(sim=True, abort_event=abort)
         run, = self.store.list_runs()
