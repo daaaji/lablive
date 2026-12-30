@@ -1283,6 +1283,97 @@
           "shape": "scalar"
         }
       }
+    },
+    {
+      "kind": "instrument",
+      "driver": "sim_temperature",
+      "mode": "temperature_hold",
+      "roles": [
+        "temperature_controller"
+      ],
+      "params": {
+        "target": {
+          "type": "float",
+          "unit": "°C",
+          "required": false
+        },
+        "tau_s": {
+          "type": "float",
+          "unit": "s",
+          "required": false
+        }
+      },
+      "outputs": {
+        "temp_c": {
+          "dtype": "number",
+          "unit": "°C",
+          "shape": "scalar",
+          "quantity": "temperature",
+          "value_kind": "measurement"
+        },
+        "setpoint_c": {
+          "dtype": "number",
+          "unit": "°C",
+          "shape": "scalar",
+          "quantity": "temperature",
+          "value_kind": "setpoint"
+        },
+        "stage_elapsed_s": {
+          "dtype": "number",
+          "unit": "s",
+          "shape": "scalar"
+        },
+        "out_on": {
+          "dtype": "number",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "software_command_utc": {
+          "dtype": "string",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "sim_temperature",
+      "mode": "temperature_read",
+      "roles": [
+        "temperature_controller"
+      ],
+      "params": {},
+      "outputs": {
+        "temp_c": {
+          "dtype": "number",
+          "unit": "°C",
+          "shape": "scalar",
+          "quantity": "temperature",
+          "value_kind": "measurement"
+        },
+        "setpoint_c": {
+          "dtype": "number",
+          "unit": "°C",
+          "shape": "scalar",
+          "quantity": "temperature",
+          "value_kind": "setpoint"
+        },
+        "stage_elapsed_s": {
+          "dtype": "number",
+          "unit": "s",
+          "shape": "scalar"
+        },
+        "out_on": {
+          "dtype": "number",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "software_command_utc": {
+          "dtype": "string",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
     }
   ],
   "recipes": [

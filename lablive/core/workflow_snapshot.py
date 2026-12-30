@@ -15,6 +15,7 @@ def instrument_info(dev, limits):
     return {
         "driver": spec.name, "model": spec.model, "address": dev.address,
         "physical_id": dev.physical_id,
+        "hardware_trigger_supported": spec.defaults.get("hardware_trigger_supported"),
         "driver_version": spec.version or ("" if spec.is_user else __version__),
         "yaml_sha256": spec.yaml_sha256, "hook_sha256": spec.hook_sha256,
         "limits": deepcopy(limits.data.get("drivers", {}).get(spec.name, {})),

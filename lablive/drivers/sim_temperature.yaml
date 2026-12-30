@@ -1,0 +1,9 @@
+name: sim_temperature
+model: LabLive simulated temperature controller
+version: "1"
+roles: [temperature_controller]
+transports: [sim]
+defaults:
+  address: SIM-TEMP
+  hardware_trigger_supported: false
+outputs: [temperature]

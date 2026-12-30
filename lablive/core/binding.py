@@ -131,6 +131,10 @@ def _check_node(graph, node, drivers, modes, limits, sim, result):
         if not str(cfg.get("driver") or "").strip():
             raise ValueError(f"장비 미연결 · {role or '?'} / {operation}")
         spec = drivers.get(driver)
+        if spec.transports == ["sim"]:
+            if not sim:
+                raise ValueError(f"{driver}: 모의 장비는 --sim 전용입니다.")
+            address = address or spec.defaults.get("address", "")
         role = role or next(iter(spec.roles), None)
         if role not in spec.roles:
             raise ValueError(f"{driver}에서 역할 {role} 미지원")
@@ -164,6 +168,8 @@ def _check_node(graph, node, drivers, modes, limits, sim, result):
                 raise ValueError(f"{source.id}: Hold 모드가 필요합니다.")
             if not sensor.supports_poll:
                 raise ValueError(f"{source.id}: 폴링을 지원하지 않는 Hold 모드입니다.")
+            if sensor.stability_fields and source.physical_output(params["field"]) not in sensor.stability_fields:
+                raise ValueError(f"{source.id}: 안정화 감시는 측정값 {', '.join(sensor.stability_fields)}을 사용하세요.")
             if source.physical_output(params["field"]) not in sensor.outputs or not source.has_output(params["field"]):
                 raise ValueError(f"{source.id}: 센서 출력 없음 ({params['field']})")
         if "channel" in raw and "channel" not in params:

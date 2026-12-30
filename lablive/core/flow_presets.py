@@ -651,8 +651,41 @@ def offline_iv_flow() -> FlowGraph:
     return graph
 
 
+def preset_temperature_flow() -> FlowGraph:
+    """Use one For variable for the controller and the stability target."""
+    graph = FlowGraph("모의 온도 제어 및 안정화")
+    graph.add_group(FlowGroup("cycle", "목표 온도 (°C)", 20, 20, 940, 430,
+                              loop_mode="for", for_var="target", for_values="30,27"))
+    specs = {
+        "temp_c": PortSpec("number", "°C", quantity="temperature", value_kind="measurement"),
+        "setpoint_c": PortSpec("number", "°C", quantity="temperature", value_kind="setpoint"),
+        "stage_elapsed_s": PortSpec("number", "s"),
+        "out_on": PortSpec("number"),
+        "software_command_utc": PortSpec("string"),
+    }
+    for nid, title, x, step, mode, params in (
+        ("stage", "온도 제어", 45, 1, "temperature_hold", {"target": 30.0, "tau_s": 0.25}),
+        ("read", "안정화 후 온도", 665, 3, "temperature_read", {}),
+    ):
+        graph.add_node(FlowNode(nid, "instrument", title, x, 85, group_id="cycle", step_order=step,
+                                config={"driver": "sim_temperature", "mode": mode, "params": params},
+                                outputs=["record", *specs], output_specs=dict(specs)))
+    graph.add_node(FlowNode("stable", "control", "온도 안정화 대기", 355, 85,
+                            group_id="cycle", step_order=2, outputs=["value", "stable_s", "waited_s"],
+                            config={"driver": "control", "mode": "wait_until", "params": {
+                                "source_id": "stage", "field": "temp_c", "target": 30.0,
+                                "tolerance": 0.1, "stable_s": 0.4, "timeout_s": 6.0, "max_gap_s": 1.0}}))
+    graph.add_node(FlowNode("trend", "plot", "온도 추이 (°C)", 45, 505, inputs=["in"],
+                            config={"mode": "2d", "x_key": "elapsed_s", "y_key": "temp_c"}))
+    graph.add_node(FlowNode("result", "sink", "안정화 후 판독값", 665, 505, inputs=["in"]))
+    graph.add_edge("stage", "record", "trend", "in")
+    graph.add_edge("read", "record", "result", "in")
+    return graph
+
+
 _BUILTIN_PRESETS: dict[str, Callable[[], FlowGraph]] = {
     "오프라인 · 예비 I-V → 분석 → Sweep": offline_iv_flow,
+    "모의 온도 제어 → 안정화 대기 → 판독 (SIM)": preset_temperature_flow,
     "3532-50 C-f Sweep": preset_cf_instrument_flow,
     "2400 DC Bias (9268) + 3532-50 C-f": preset_bias_cf_flow,
     "2400 Voltage Segment Sweep": preset_segment_sweep_flow,

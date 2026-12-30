@@ -22,7 +22,8 @@ import yaml
 
 from .bus import BaseBusTransport, BusManager, Priority, SerialBusTransport, SimBusTransport, VisaBusTransport
 
-ROLES = ("source_meter", "optical_detector", "pulse_generator", "oscilloscope", "impedance_analyzer", "monochromator")
+ROLES = ("source_meter", "optical_detector", "pulse_generator", "oscilloscope",
+         "impedance_analyzer", "monochromator", "temperature_controller")
 
 _SAFE_OFF_LABELS: dict[str, str] = {
     "verified_off": "OFF 확인",
@@ -327,6 +328,8 @@ class DriverRegistry:
         device_id: str | None = None,
     ) -> BaseDriver:
         spec = self.get(driver_name)
+        if spec.transports == ["sim"] and not sim:
+            raise ValueError(f"{driver_name}: 모의 장비는 --sim 전용입니다.")
         worker = bus_manager.worker_for(address)
         dev_id = device_id or f"{spec.name}@{address}"
         cls = spec.hook_cls or BaseDriver

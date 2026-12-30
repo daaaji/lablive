@@ -145,9 +145,12 @@ def describe_plan(graph: FlowGraph, mode_registry: Any = None, *, hybrid_live: b
             return f"While ({g.while_expr}) max={g.iteration_limit}"
         return f"Repeat {g.iteration_limit}x"
 
-    def render(block: PlanBlock, depth: int) -> None:
+    def render(block: PlanBlock, depth: int, for_vars: frozenset[str] = frozenset()) -> None:
         pad = "  " * depth
         g = block.group
+        if g and g.loop_kind == "for":
+            for_vars = for_vars | {str(g.for_var or "x").strip()}
+
         def show_math(event):
             for key in plan.references.after.get(event, ()):
                 sources = ", ".join(plan.references.snapshot[key]["sources"])
@@ -163,7 +166,7 @@ def describe_plan(graph: FlowGraph, mode_registry: Any = None, *, hybrid_live: b
         show_math(("enter", g.id if g else None))
         for item in block.items:
             if isinstance(item, PlanBlock):
-                render(item, depth + 1)
+                render(item, depth + 1, for_vars)
                 show_math(("exit", item.group.id))
                 continue
             labels = []
@@ -192,7 +195,8 @@ def describe_plan(graph: FlowGraph, mode_registry: Any = None, *, hybrid_live: b
                 if n.id in plan.references.parameters:
                     tag += " · 동적 설정 " + json.dumps(n.config["param_bindings"], ensure_ascii=False)
                 if n.kind == "control" and n.config.get("mode") == "wait_until":
-                    p = n.config.get("params") or {}
+                    p = {key: f"For {key}" if key in for_vars else value
+                         for key, value in (n.config.get("params") or {}).items()}
                     tag = (f"{p.get('source_id')}.{p.get('field')} · {p.get('target', 0)} ± {p.get('tolerance', 0.1)}"
                            f" · {p.get('stable_s', 1)}s 유지 / {p.get('timeout_s', 30)}s 제한")
                 labels.append(f"{kind}{n.title} ({tag})")

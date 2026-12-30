@@ -1828,7 +1828,10 @@ class StudioWindow(QMainWindow):
                         w.addItem("")
                         source = self.graph.nodes.get(nid)
                         if source:
-                            w.addItems([key for key in source.output_keys() if key != "record"])
+                            sensor = self.mode_reg.get(source.config["driver"], source.config["mode"])
+                            w.addItems([key for key in source.output_keys() if key != "record"
+                                        and (not sensor.stability_fields
+                                             or source.physical_output(key) in sensor.stability_fields)])
 
                     source_box.currentTextChanged.connect(refresh_fields)
                     refresh_fields(source_box.currentText())

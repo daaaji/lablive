@@ -35,6 +35,7 @@ DRIVER_LABELS: dict[str, str] = {
     "agilent81110a": "Agilent 81110A",
     "agilent_dso6104a": "DSO6104A",
     "chromex250is": "NEO Chromex 250is",
+    "sim_temperature": "모의 온도 제어기 (SIM)",
     "control": "제어 / 대기",
 }
 
@@ -227,6 +228,7 @@ class ModeContext:
 
 
 class InstrumentMode:
+    stability_fields: tuple[str, ...] = ()
     unresolved_setpoints: dict[str, Any] = {}
     output_units: dict[str, str] = {}
     output_types: dict[str, str] = {}
@@ -1304,6 +1306,57 @@ class ChromexCheckMode(InstrumentMode):
         return {"mode": self.name, **info}
 
 
+class SimTemperatureReadMode(InstrumentMode):
+    driver = "sim_temperature"
+    name = "temperature_read"
+    label = "온도 판독 (SIM)"
+    description = "현재 모의 온도와 목표 온도를 한 번 읽습니다."
+    read_only = True
+    output_units = {"temp_c": "°C", "setpoint_c": "°C", "stage_elapsed_s": "s"}
+    output_types = {"out_on": "number", "software_command_utc": "string"}
+    output_metadata = {
+        "temp_c": {"quantity": "temperature", "value_kind": "measurement"},
+        "setpoint_c": {"quantity": "temperature", "value_kind": "setpoint"},
+    }
+    outputs = [*output_units, *output_types]
+
+    def run(self, ctx):
+        row = ctx.driver.read_temperature()
+        ctx.emit(row)
+        return row
+
+
+class SimTemperatureHoldMode(SimTemperatureReadMode):
+    name = "temperature_hold"
+    label = "온도 제어 Hold (SIM)"
+    description = "25°C에서 시작하고 목표 변경 시 직전 온도에서 가열·냉각합니다."
+    read_only = False
+    hold = True
+    stability_fields = ("temp_c",)
+    params = [
+        ModeParam("target", float, 30.0, unit="°C", label="목표 온도"),
+        ModeParam("tau_s", float, 0.25, "초기 온도 차의 약 63%가 해소되는 시간", unit="s", label="열 시정수"),
+    ]
+
+    def safety_checks(self, params, driver_name):
+        from ..drivers.sim_temperature import validate_settings
+        validate_settings(params["target"], params["tau_s"])
+        return []
+
+    def run(self, ctx):
+        with ctx.hold_output_guard():
+            row = ctx.driver.set_target(ctx.params["target"], ctx.params["tau_s"])
+        ctx.emit(row)
+        return {"hold": True, **row}
+
+    def poll_once(self, ctx, meta, is_on=True):
+        row = ctx.driver.read_temperature(poll=True)
+        if row is not None:
+            ctx.emit(row)
+            ctx.set_status(f"{row['temp_c']:.2f} °C / 목표 {row['setpoint_c']:g} °C")
+        return row
+
+
 class ControlWaitUntilMode(InstrumentMode):
     output_units = {"stable_s": "s", "waited_s": "s"}
     driver = "control"
@@ -1386,6 +1439,7 @@ class CustomYamlMode(InstrumentMode):
         self.is_custom = True
         self.source_path = source_path
         self._base_mode = base_mode
+        self.stability_fields = base_mode.stability_fields if base_mode else ()
         self._param_overrides = dict(spec.get("param_overrides") or {})
         self._scpi_sequence = [str(c) for c in (spec.get("commands") or [])]
 
@@ -1477,6 +1531,8 @@ _BUILTIN_MODES: tuple[type[InstrumentMode], ...] = (
     ChromexHoldMode,
     ChromexWavelengthSweepMode,
     ChromexCheckMode,
+    SimTemperatureHoldMode,
+    SimTemperatureReadMode,
     ControlWaitMode,
     ControlWaitUntilMode,
 )

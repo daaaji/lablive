@@ -1,6 +1,8 @@
 # Antigravity 개발 인계
 
-2026-12-30 · 기준 커밋 `70aa27f` + 작업 트리 · **P1 flow.py 책임 분리 완료. 전체 모의 회귀 238/238 통과. 다음 모의 작업은 P2 온도 제어와 안정화 대기다. ntfy는 보류한다.**
+2026-12-30 · 기준 커밋 `6cb4967` + 작업 트리 · **P2 모의 온도 제어와 안정화 대기 완료. 전체 모의 회귀 247/247 통과. 다음 작업은 복합 Sweep의 포인트별 품질 기록이다. ntfy는 보류한다.**
+
+[모의 온도 제어와 안정화](WORKFLOWS.md#모의-온도-제어와-안정화)와 `tests/test_temperature.py` 9건 참조. `test_temperature_role_registered`와 `test_direct_safe_off_bus_failure`로 역할 등록, 직접 종료 호출 중 버스 예외 시 failed 기록과 재시도 성공을 확인했다. Studio `--sim`에서 25°C부터 30°C와 27°C를 차례로 설정해 두 번의 CONDITION_MET, 판독값 29.996°C와 27.006°C, 온도 제어기 verified_off를 확인했다. 미리보기는 For target을 표시하고 안정화 센서에는 temp_c만 노출한다. 모의 하드웨어 트리거 미지원과 소프트웨어 명령 UTC를 따로 기록한다. 시간 초과·사용자 중단 시 부분 표본 보존과 후속 판독 차단을 검증했다. Studio 대기 중 ESTOP에서도 partial_stage만 남고 온도 제어기는 verified_off였다. 추가 탐색된 모의 HIOKI 3532는 unverified이므로 전체 ESTOP 감사 기록은 ok=false였다. 전체 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 247건 수집·통과 (76.925초). 실장비 연결과 온도 응답, 하드웨어 트리거, 실제 출력 종료는 미검증이다.
 
 [워크플로우 코드 구성](WORKFLOWS.md#워크플로우-코드-구성)과 `tests/test_flow_contract.py` 2건 참조. 기존 `lablive.core.flow` 경로를 유지하고 구현을 7개 모듈로 분리했다. 함수·메서드 82개 시그니처와 내장 그래프 8개의 직렬화 및 일반·하이브리드 계획이 이전과 일치했다. Studio `--sim`에서 Hold → Wait Until → 후속 노드의 CONDITION_MET, 예비 I–V → PASS → Sweep과 모의 장비 verified_off를 확인했다. 버스 해제 신호가 후처리 Hold 판독을 앞당기던 문제는 수식에 35 ms 지연을 넣은 분광 프리셋으로 재현했다. 수정 후 3회 통과, `test_postprocess_bus_release_does_not_trigger_early_hold_read` 추가. 전체 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 238건 수집·통과, 실패·오류·건너뜀 0건 (74.518초). 실장비 검증은 남아 있다.
 
@@ -55,7 +57,7 @@ Studio `--sim`에서 그룹 모드 전환을 확인했다. `test_branch_blocks_d
 | --- | --- | --- |
 | P0 | 실장비 검증(`lablive verify --live`) → 현장 결과 회귀 반영 | [안전 검증](SAFETY.md) |
 | P1 | 모의 검증 완료. 장비별 통신·폴링과 출력 종료는 현장 검증 대기 | [워크플로우 검증](WORKFLOWS.md) |
-| P2 | 모의 온도 안정화 → 복합 Sweep과 품질 기록 → 부분 기록 보존·새 회차 재시작 및 조합 대조 | [복합 실험](ROADMAP.md) |
+| P2 | 복합 Sweep과 포인트별 품질 기록 → 부분 기록 보존·새 회차 재시작 및 조합 대조 | [복합 실험](ROADMAP.md) |
 
 ## 연구실에서 받을 증거
 
