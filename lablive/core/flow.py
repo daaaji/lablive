@@ -11,6 +11,7 @@ from .flow_presets import (
     PresetLibrary, _BUILTIN_PRESETS, default_cf_flow, default_iv_flow, offline_iv_flow,
     preset_bias_cf_flow, preset_cf_instrument_flow, preset_iv_instrument_flow,
     preset_segment_sweep_flow, preset_spectral_responsivity_flow, preset_temperature_flow,
+    preset_admittance_flow,
 )
 from .http_analysis import AnalysisRun
 from .references import ReferencePlan
@@ -26,6 +27,7 @@ __all__ = [
     "PresetLibrary", "default_cf_flow", "default_iv_flow", "offline_iv_flow",
     "preset_bias_cf_flow", "preset_cf_instrument_flow", "preset_iv_instrument_flow",
     "preset_segment_sweep_flow", "preset_spectral_responsivity_flow", "preset_temperature_flow",
+    "preset_admittance_flow",
     "RunVariables", "VariableError", "eval_math_block", "eval_math_expr", "FORMAT_VERSION",
     "AnalysisRun", "AnalysisHistory", "StabilityMonitor", "WhileLimitReached",
     "RunTimeline", "bus_key", "instrument_info", "number", "read_json", "state_locked",

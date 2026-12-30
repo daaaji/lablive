@@ -133,6 +133,9 @@ def build_parser() -> argparse.ArgumentParser:
     rsub = p_runs.add_subparsers(dest="rcmd", required=True)
     pr_list = rsub.add_parser("list", help="최근 회차 목록")
     pr_list.add_argument("-n", type=int, default=20)
+    pr_quality = rsub.add_parser("quality", help="포인트별 원시값과 품질 판정 근거 조회")
+    pr_quality.add_argument("run_id")
+    pr_quality.add_argument("--flagged", action="store_true", help="품질 플래그가 있는 포인트만 표시")
     pr_time = rsub.add_parser("timeline", help="저장된 Studio 실행 타임라인 조회")
     pr_time.add_argument("run_id")
     pr_show = rsub.add_parser("show", help="회차 상세 정보 조회 (latest / -1 지원)")
@@ -338,12 +341,22 @@ def main(argv=None):
             return 0
 
     if a.cmd == "runs":
-        if a.rcmd == "timeline":
+        if a.rcmd in ("quality", "timeline"):
             try:
                 rid = store.resolve_run_id(a.run_id)
             except KeyError as exc:
                 print(str(exc), file=sys.stderr)
                 return 1
+            if a.rcmd == "quality":
+                points = store.get_quality_points(rid)
+                if not points:
+                    print(f"저장된 품질 판정이 없습니다 ({rid})", file=sys.stderr)
+                    return 1
+                flagged = [p for p in points if p["quality_flags"] != "OK"]
+                print(json.dumps({"run_id": rid, "status": store.get_run(rid)["status"],
+                                  "total": len(points), "flagged": len(flagged),
+                                  "points": flagged if a.flagged else points}, ensure_ascii=False, indent=2))
+                return 0
             timeline = store.get_timeline(rid)
             if timeline is None:
                 print(f"저장된 실행 타임라인이 없습니다 ({rid})", file=sys.stderr)

@@ -472,6 +472,19 @@ class LabStore:
                         "columns": columns, "rows": rows})
         return out
 
+    def get_quality_points(self, run_id: str) -> list[dict[str, Any]]:
+        """Return recorded evidence, including unsealed samples, without re-evaluating it."""
+        points = []
+        for series in self.get_series(run_id):
+            columns = series["columns"]
+            if "quality_flags" not in columns:
+                continue
+            for index, values in enumerate(series["rows"], 1):
+                row = dict(zip(columns, values))
+                if row.get("quality_flags"):
+                    points.append({"series": series["name"], "row": index, **row})
+        return points
+
     def get_waveforms(self, run_id: str, include_data: bool = True) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM waveforms WHERE run_id=? ORDER BY id", (run_id,)).fetchall()

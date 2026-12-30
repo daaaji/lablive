@@ -1287,6 +1287,179 @@
     {
       "kind": "instrument",
       "driver": "sim_temperature",
+      "mode": "admittance_sweep",
+      "roles": [
+        "temperature_controller"
+      ],
+      "params": {
+        "light": {
+          "type": "float",
+          "unit": "",
+          "required": false
+        },
+        "bias_v": {
+          "type": "float",
+          "unit": "V",
+          "required": false
+        },
+        "f_start": {
+          "type": "float",
+          "unit": "Hz",
+          "required": false
+        },
+        "f_stop": {
+          "type": "float",
+          "unit": "Hz",
+          "required": false
+        },
+        "points": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "repeats": {
+          "type": "int",
+          "unit": "",
+          "required": false
+        },
+        "range_s": {
+          "type": "float",
+          "unit": "S",
+          "required": false
+        },
+        "limit_a": {
+          "type": "float",
+          "unit": "A",
+          "required": false
+        },
+        "tolerance_c": {
+          "type": "float",
+          "unit": "°C",
+          "required": false
+        }
+      },
+      "outputs": {
+        "temp_c": {
+          "dtype": "number",
+          "unit": "°C",
+          "shape": "scalar",
+          "quantity": "temperature",
+          "value_kind": "measurement"
+        },
+        "setpoint_c": {
+          "dtype": "number",
+          "unit": "°C",
+          "shape": "scalar",
+          "quantity": "temperature",
+          "value_kind": "setpoint"
+        },
+        "stage_elapsed_s": {
+          "dtype": "number",
+          "unit": "s",
+          "shape": "scalar"
+        },
+        "bias_V": {
+          "dtype": "number",
+          "unit": "V",
+          "shape": "scalar",
+          "quantity": "voltage",
+          "value_kind": "setpoint"
+        },
+        "freq_Hz": {
+          "dtype": "number",
+          "unit": "Hz",
+          "shape": "scalar",
+          "quantity": "frequency",
+          "value_kind": "setpoint"
+        },
+        "G": {
+          "dtype": "number",
+          "unit": "S",
+          "shape": "scalar",
+          "quantity": "conductance",
+          "value_kind": "measurement"
+        },
+        "B": {
+          "dtype": "number",
+          "unit": "S",
+          "shape": "scalar",
+          "quantity": "susceptance",
+          "value_kind": "measurement"
+        },
+        "Y": {
+          "dtype": "number",
+          "unit": "S",
+          "shape": "scalar",
+          "quantity": "admittance",
+          "value_kind": "measurement"
+        },
+        "raw_I_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar",
+          "quantity": "current",
+          "value_kind": "measurement"
+        },
+        "range_S": {
+          "dtype": "number",
+          "unit": "S",
+          "shape": "scalar"
+        },
+        "limit_A": {
+          "dtype": "number",
+          "unit": "A",
+          "shape": "scalar"
+        },
+        "tolerance_c": {
+          "dtype": "number",
+          "unit": "°C",
+          "shape": "scalar"
+        },
+        "out_on": {
+          "dtype": "number",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "software_command_utc": {
+          "dtype": "string",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "light": {
+          "dtype": "number",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "repeat": {
+          "dtype": "number",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "overload": {
+          "dtype": "number",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "trip": {
+          "dtype": "number",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "temp_deviation": {
+          "dtype": "number",
+          "unit": "",
+          "shape": "scalar"
+        },
+        "quality_flags": {
+          "dtype": "string",
+          "unit": "",
+          "shape": "scalar"
+        }
+      }
+    },
+    {
+      "kind": "instrument",
+      "driver": "sim_temperature",
       "mode": "temperature_hold",
       "roles": [
         "temperature_controller"

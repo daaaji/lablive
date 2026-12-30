@@ -683,9 +683,36 @@ def preset_temperature_flow() -> FlowGraph:
     return graph
 
 
+def preset_admittance_flow() -> FlowGraph:
+    """Stabilize once per temperature, then sweep illumination, bias and frequency."""
+    from .binding import mode_port
+    from .modes import SimAdmittanceSweepMode
+
+    graph = preset_temperature_flow()
+    graph.name = "모의 광어드미턴스 복합 Sweep"
+    graph.remove_node("read")
+    graph.groups["cycle"].w = 1150
+    graph.groups["cycle"].h = 800
+    graph.add_group(FlowGroup("illumination", "상대 조명", 655, 75, 480, 715, order=3,
+                              parent_group_id="cycle", loop_mode="for", for_var="light", for_values="0,1"))
+    graph.add_group(FlowGroup("bias", "바이어스 (V)", 685, 130, 420, 630,
+                              parent_group_id="illumination", loop_mode="for", for_var="bias_v",
+                              for_values="0,-1"))
+    mode = SimAdmittanceSweepMode()
+    graph.add_node(FlowNode("sweep", "instrument", "광어드미턴스 Sweep", 725, 190,
+                            group_id="bias", step_order=1, outputs=["record", *mode.outputs],
+                            output_specs={k: mode_port(mode, k) for k in mode.outputs},
+                            config={"driver": mode.driver, "mode": mode.name, "params": mode.resolve_params()}))
+    graph.nodes["trend"].y = graph.nodes["result"].y = 870
+    graph.nodes["result"].title = "포인트별 원시값과 품질"
+    graph.add_edge("sweep", "record", "result", "in")
+    return graph
+
+
 _BUILTIN_PRESETS: dict[str, Callable[[], FlowGraph]] = {
     "오프라인 · 예비 I-V → 분석 → Sweep": offline_iv_flow,
     "모의 온도 제어 → 안정화 대기 → 판독 (SIM)": preset_temperature_flow,
+    "모의 광어드미턴스 복합 Sweep (SIM)": preset_admittance_flow,
     "3532-50 C-f Sweep": preset_cf_instrument_flow,
     "2400 DC Bias (9268) + 3532-50 C-f": preset_bias_cf_flow,
     "2400 Voltage Segment Sweep": preset_segment_sweep_flow,

@@ -1357,6 +1357,72 @@ class SimTemperatureHoldMode(SimTemperatureReadMode):
         return row
 
 
+class SimAdmittanceSweepMode(InstrumentMode):
+    driver = "sim_temperature"
+    name = "admittance_sweep"
+    label = "광어드미턴스 복합 Sweep (SIM)"
+    description = "온도 Hold 중 조명·바이어스 조건별로 모의 주파수 응답과 품질 근거를 기록합니다."
+    read_only = True
+    params = [
+        ModeParam("light", float, 0.0, label="상대 조명 (0~1)"),
+        ModeParam("bias_v", float, 0.0, unit="V", label="바이어스"),
+        ModeParam("f_start", float, 100.0, unit="Hz", label="시작 주파수"),
+        ModeParam("f_stop", float, 1e5, unit="Hz", label="종료 주파수"),
+        ModeParam("points", int, 5, label="로그 주파수 점수"),
+        ModeParam("repeats", int, 2, label="반복 횟수"),
+        ModeParam("range_s", float, 0.0005, unit="S", label="어드미턴스 범위"),
+        ModeParam("limit_a", float, 0.000015, unit="A", label="컴플라이언스"),
+        ModeParam("tolerance_c", float, 0.1, unit="°C", label="온도 허용 오차"),
+    ]
+    output_units = {**SimTemperatureReadMode.output_units, "bias_V": "V", "freq_Hz": "Hz",
+                    "G": "S", "B": "S", "Y": "S", "raw_I_A": "A", "range_S": "S",
+                    "limit_A": "A", "tolerance_c": "°C"}
+    output_metadata = {**SimTemperatureReadMode.output_metadata,
+                       **{k: Hioki3532CfSweepMode.output_metadata[k] for k in ("freq_Hz", "G", "B", "Y")},
+                       "bias_V": {"quantity": "voltage", "value_kind": "setpoint"},
+                       "raw_I_A": {"quantity": "current", "value_kind": "measurement"}}
+    output_types = {**SimTemperatureReadMode.output_types, "light": "number", "repeat": "number",
+                    "overload": "number", "trip": "number", "temp_deviation": "number",
+                    "quality_flags": "string"}
+    outputs = [*output_units, *output_types]
+
+    def resolve_params(self, raw=None):
+        for key in ("points", "repeats"):
+            value = (raw or {}).get(key)
+            if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
+                raise ValueError("점수와 반복 횟수는 정수여야 합니다.")
+        return super().resolve_params(raw)
+
+    def safety_checks(self, params, driver_name):
+        p = params
+        if not 0 <= p["light"] <= 1:
+            raise ValueError("상대 조명은 0~1 사이여야 합니다.")
+        if p["range_s"] <= 0 or p["limit_a"] <= 0 or p["tolerance_c"] < 0:
+            raise ValueError("범위와 컴플라이언스는 양수, 온도 허용 오차는 0 이상이어야 합니다.")
+        if min(p["points"], p["repeats"]) < 1 or p["points"] * p["repeats"] > MAX_POINTS:
+            raise ValueError(f"주파수 점수 × 반복 횟수는 1~{MAX_POINTS} 범위여야 합니다.")
+        _validate_3532_frequencies([p["f_start"], p["f_stop"]])
+        if p["points"] > 1 and p["f_start"] == p["f_stop"]:
+            raise ValueError("같은 주파수에서는 점수를 1로 지정하세요.")
+        return []
+
+    def run(self, ctx):
+        from .point_quality import simulate_point
+        p = ctx.params
+        freqs = build_freq_sweep(p["f_start"], p["f_stop"], p["points"])
+        rows = []
+        flagged = 0
+        for repeat in range(1, p["repeats"] + 1):
+            for frequency in freqs:
+                ctx.check_abort()
+                row = simulate_point(ctx.driver.read_temperature(), p, frequency, repeat)
+                ctx.emit(row)
+                rows.append(row)
+                flagged += row["quality_flags"] != "OK"
+        ctx.set_status(f"완료 {len(rows)}점 · 품질 플래그 {flagged}점")
+        return {"mode": self.name, "points": len(rows), "flagged": flagged, "rows": rows}
+
+
 class ControlWaitUntilMode(InstrumentMode):
     output_units = {"stable_s": "s", "waited_s": "s"}
     driver = "control"
@@ -1533,6 +1599,7 @@ _BUILTIN_MODES: tuple[type[InstrumentMode], ...] = (
     ChromexCheckMode,
     SimTemperatureHoldMode,
     SimTemperatureReadMode,
+    SimAdmittanceSweepMode,
     ControlWaitMode,
     ControlWaitUntilMode,
 )
