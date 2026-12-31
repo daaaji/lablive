@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from lablive import config
 from lablive.cli.platform import main
 from lablive.core.bus import SimBusTransport
 from lablive.core.store import LabStore
@@ -14,9 +15,11 @@ class TestVerify(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.addCleanup(config.set_home, config._home)
 
     def run_check(self, *args):
-        rc = main(["verify", "--sim", "--out", str(self.root), *args])
+        rc = main(["--home", str(self.root), "verify", "--sim", "--out", str(self.root), *args])
+        self.assertTrue((self.root / "reservations.db").is_file())
         path, = self.root.glob("*/report.json")
         self.assertTrue(path.with_name("summary.csv").exists())
         data = json.loads(path.read_text(encoding="utf8"))
@@ -56,11 +59,11 @@ class TestVerify(unittest.TestCase):
     def test_configured_target_with_fake_visa_only(self):
         entries = {"slot": {"driver": "keithley2400", "address": "GPIB0::24::INSTR"},
                    "unused": {"driver": "hioki3532", "address": "GPIB0::1::INSTR"}}
-        with patch("lablive.core.verify.config"), \
-                patch("lablive.core.verify.load_bench", return_value={"devices": entries}), \
+        with patch("lablive.core.verify.load_bench", return_value={"devices": entries}), \
                 patch("lablive.core.driver.VisaBusTransport") as transport:
             transport.return_value.query.side_effect = ["KEITHLEY,MODEL 2400,TEST123,1", "1"]
-            rc = main(["verify", "--live", "--device", "slot", "--out", str(self.root)])
+            rc = main(["--home", str(self.root), "verify", "--live", "--device", "slot", "--out", str(self.root)])
+            self.assertTrue((self.root / "reservations.db").is_file())
             transport.assert_called_once()
             self.assertEqual(transport.call_args.args[0], entries["slot"]["address"])
             transport.return_value.write.assert_not_called()
@@ -76,8 +79,8 @@ class TestVerify(unittest.TestCase):
         with patch("lablive.core.driver.DriverRegistry.open_driver") as opened:
             for args in ([], ["--live"], ["--sim", "--off"], ["--sim", "--live"]):
                 with self.assertRaises(SystemExit):
-                    main(["verify", *args])
-            self.assertEqual(main(["verify", "--sim", "--device", "lcr", "--off"]), 2)
+                    main(["--home", str(self.root), "verify", *args])
+            self.assertEqual(main(["--home", str(self.root), "verify", "--sim", "--device", "lcr", "--off"]), 2)
             opened.assert_not_called()
 
     def test_notice_hook_after_commit_and_isolated(self):

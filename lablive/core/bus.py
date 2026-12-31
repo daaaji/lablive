@@ -301,6 +301,7 @@ class BusManager:
     def __init__(self):
         self._lock = threading.Lock()
         self._workers: dict[str, BusWorker] = {}
+        self.device_lease = None
         self.timeline = None
         self._estop_latched = False
         self._reserved_addresses: set[str] = set()
@@ -373,8 +374,19 @@ class BusManager:
         with self._lock:
             ws = list(self._workers.values())
             self._workers.clear()
+            lease, self.device_lease = self.device_lease, None
         for w in ws:
             w.close()
+        if lease is not None:
+            def release_after_exit():
+                for worker in ws:
+                    worker._thread.join()
+                lease.release()
+
+            if any(w.is_alive() for w in ws):
+                threading.Thread(target=release_after_exit, daemon=True).start()
+            else:
+                lease.release()
 
 
 class BaseBusTransport:

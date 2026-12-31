@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from lablive import config
 from lablive.cli.platform import main
 from lablive.core.bus import BusManager, SimBusTransport
 from lablive.core.driver import DriverRegistry
@@ -64,6 +65,7 @@ class TestChromex250is(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.addCleanup(config.set_home, config._home)
         self.reg = DriverRegistry().load_all()
         self.bm = BusManager()
         self.addCleanup(self.bm.close_all)
@@ -128,14 +130,16 @@ class TestChromex250is(unittest.TestCase):
         self.assertAlmostEqual(dev.wavelength(), 2500.0, places=2)
 
     def test_verify_sim_mono_pass_and_off_rejected(self):
-        rc = main(["verify", "--sim", "--device", "mono", "--out", str(self.root)])
+        args = ["--home", str(self.root), "verify", "--sim", "--device", "mono", "--out", str(self.root)]
+        rc = main(args)
+        self.assertTrue((self.root / "reservations.db").is_file())
         self.assertEqual(rc, 0)
         path, = self.root.glob("*/report.json")
         data = json.loads(path.read_text(encoding="utf-8"))
         dev = data["devices"][0]
         self.assertEqual((dev["alias"], dev["result"], dev["state"]), ("mono", "PASS", "N/A"))
         self.assertEqual(data["remaining_workers"], [])
-        self.assertEqual(main(["verify", "--sim", "--device", "mono", "--off", "--out", str(self.root)]), 2)
+        self.assertEqual(main([*args, "--off"]), 2)
 
     def test_modes_hold_and_sweep(self):
         modes = ModeRegistry().load_all()

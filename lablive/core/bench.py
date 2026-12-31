@@ -11,6 +11,7 @@ import yaml
 from .bus import BusCancelledError, BusManager, bus_key
 from .driver import BaseDriver, DriverRegistry, shutdown_devices_by_bus
 from .identity import MappingError, address_key, identity_keys, manual_ids
+from .reservations import DeviceLease, OccupiedError, endpoint_keys
 
 
 class EstopRequest(NamedTuple):
@@ -380,27 +381,51 @@ def scan_all_buses(
     warn: Callable[[str], None] | None = None,
     skip_addresses: set[str] | None = None,
     eligible: Callable[[str], bool] | None = None,
+    bench_path=None,
 ) -> list[dict[str, Any]]:
-    """전체 물리 버스(GPIB, USBTMC, RS-232)를 읽기 전용으로 스캔한다."""
-    if sim:
-        out = []
-        for item in SIM_DEVICES:
-            if eligible is not None and not eligible(item["address"]):
-                continue
-            if skip_addresses and item["address"].upper() in skip_addresses:
-                continue
-            spec = registry.match_idn(item["idn"])
-            out.append(
-                {
-                    "address": item["address"],
-                    "transport": item["transport"],
-                    "desc": "SIMULATOR",
-                    "idn": item["idn"],
-                    "driver": spec.name if spec else item["driver"],
-                    "roles": list(spec.roles) if spec else [],
-                }
-            )
-        return out
+    """Protect live probes. ESTOP supplies its own eligibility and must never wait on bookings."""
+    if not sim and eligible is None:
+        from .. import config
+        path = bench_path or config.bench_file()
+        confirmed = manual_ids(load_bench(path).get("devices") or {})
+        lease = DeviceLease(path, False, "scan")
+
+        def available(address):
+            try:
+                lease.claim(endpoint_keys(address, confirmed))
+                return True
+            except OccupiedError as exc:
+                if warn:
+                    warn(f"{address} 탐색 제외 · {exc}")
+                return False
+
+        try:
+            return _scan_live(registry, warn, skip_addresses, available)
+        finally:
+            lease.release()
+    if not sim:
+        return _scan_live(registry, warn, skip_addresses, eligible)
+    out = []
+    for item in SIM_DEVICES:
+        if eligible is not None and not eligible(item["address"]):
+            continue
+        if skip_addresses and item["address"].upper() in skip_addresses:
+            continue
+        spec = registry.match_idn(item["idn"])
+        out.append(
+            {
+                "address": item["address"],
+                "transport": item["transport"],
+                "desc": "SIMULATOR",
+                "idn": item["idn"],
+                "driver": spec.name if spec else item["driver"],
+                "roles": list(spec.roles) if spec else [],
+            }
+        )
+    return out
+
+
+def _scan_live(registry, warn, skip_addresses, eligible):
     results = _scan_visa(registry, warn=warn, skip_addresses=skip_addresses, eligible=eligible)
     cx_hits = _scan_chromex(registry, skip_addresses, eligible)
     cx_addrs = {h["address"].upper() for h in cx_hits}
@@ -431,6 +456,7 @@ def resolve_devices(
     abort_event: threading.Event | None = None,
     abort_exc: type[BaseException] = RuntimeError,
     expected_drivers: dict[str, str] | None = None,
+    operator: str = "",
 ) -> dict[str, BaseDriver]:
     """역할 요구사항을 실제 드라이버 인스턴스로 바인딩해 연다.
 
@@ -451,7 +477,7 @@ def resolve_devices(
     def _get_scan() -> list[dict[str, Any]]:
         nonlocal scan_cache
         if scan_cache is None:
-            scan_cache = scan_all_buses(registry, sim=sim)
+            scan_cache = scan_all_buses(registry, sim=sim, bench_path=bench_path)
         return scan_cache
 
     resolved_specs: dict[str, tuple[str, str]] = {}
@@ -540,6 +566,18 @@ def resolve_devices(
         resolved_specs[alias] = found
         used_addresses[key] = alias
 
+    if resolved_specs:
+        lease = bus_manager.device_lease or DeviceLease(bench_path, sim, operator)
+        previous = lease.held.copy()
+        resources = set()
+        for _, addr in resolved_specs.values():
+            resources.update(endpoint_keys(addr, confirmed))
+        try:
+            lease.claim(resources)
+        except OccupiedError as exc:
+            raise MappingError(str(exc), *resolved_specs) from exc
+        bus_manager.device_lease = lease
+
     opened: dict[str, BaseDriver] = {}
     owners: dict[str, str] = {}
     try:
@@ -563,6 +601,10 @@ def resolve_devices(
                         if key in owners:
                             raise MappingError("동일 물리 장비를 두 주소로 중복 점유했습니다.", owners[key], alias)
                         owners[key] = alias
+                    try:
+                        lease.claim(keys, identified_address=addr)
+                    except OccupiedError as exc:
+                        raise MappingError(str(exc), alias) from exc
                     dev.physical_id = keys[0]
                 except BusCancelledError:
                     # ESTOP during the identification query still owns the opened transport.
@@ -590,5 +632,9 @@ def resolve_devices(
                     d.close()
                 except Exception:  # noqa: BLE001
                     pass
+            if resolved_specs:
+                lease.release(keep=previous)
+                if not lease.held:
+                    bus_manager.device_lease = None
         raise
     return opened

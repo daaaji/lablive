@@ -559,6 +559,7 @@ class RecipeRunner:
                 on_open=_on_device_open,
                 abort_event=evt,
                 abort_exc=RunAbortedError,
+                operator=operator,
             )
             resolving = False
             with self._active_lock:

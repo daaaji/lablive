@@ -401,6 +401,7 @@ class WorkflowExecutor:
             devices = resolve_devices(
                 required_roles=req_roles,
                 expected_drivers=expected_drivers,
+                operator=operator,
                 registry=self.drv_reg,
                 bus_manager=bm,
                 bench_path=self.bench_path,

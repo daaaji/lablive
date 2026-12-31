@@ -13,6 +13,7 @@ from .bus import BusManager, Priority, bus_key
 from .driver import DriverRegistry
 from .identity import address_key, identity_keys, manual_ids
 from .store import new_run_id
+from .reservations import DeviceLease, endpoint_keys
 
 
 MODELS = {
@@ -56,12 +57,14 @@ def _probe(registry, bm, row, sim, off, manual, owners):
         return values
 
     try:
+        bm.device_lease.claim(endpoint_keys(addr, manual))
         dev = timed("open", lambda: registry.open_driver(name, addr, bm, sim=sim))
         row["timeout_s"] = None if sim else float(dev.spec.defaults.get("timeout_s", 5.0))
         reply = timed("*IDN?", dev.idn)
         if not re.match(MODELS[name], reply.strip(), re.I):
             raise ValueError("장비 모델 불일치")
-        keys = identity_keys(dev, manual, sim, row["alias"], idn=reply)
+        keys = identity_keys(dev, manual.get((name, address_key(addr)), ""), sim, row["alias"], idn=reply)
+        bm.device_lease.claim(keys, identified_address=addr)
         row["physical_id"] = keys[0]
         for key in keys:
             if key in owners:
@@ -103,11 +106,12 @@ def _probe(registry, bm, row, sim, off, manual, owners):
                 row.update(result="FAIL", close_error=str(exc))
 
 
-def verify_bench(*, sim: bool, aliases: list[str], off: bool = False, out=None) -> int:
+def verify_bench(*, sim: bool, aliases: list[str], off: bool = False, out=None, bench_path=None) -> int:
     if (not sim and not aliases) or (off and len(aliases) != 1):
         raise ValueError("검증 대상 별칭을 확인하세요.")
+    bench_path = bench_path or config.bench_file()
     entries = ({d["alias"]: d for d in SIM_DEVICES} if sim
-               else load_bench(config.bench_file()).get("devices", {}))
+               else load_bench(bench_path).get("devices", {}))
     registry = DriverRegistry().load_all()
     rows, owners, addresses = [], {}, set()
     confirmed = manual_ids(entries)
@@ -131,10 +135,10 @@ def verify_bench(*, sim: bool, aliases: list[str], off: bool = False, out=None) 
     folder = Path(out or Path(config.home()) / "verification") / new_run_id(mode)
     folder.mkdir(parents=True)
     bm = BusManager()
+    bm.device_lease = DeviceLease(bench_path, sim, "verify")
     try:
         for row in rows:
-            manual = confirmed.get((row["driver"], address_key(row["address"])), "")
-            _probe(registry, bm, row, sim, off, manual, owners)
+            _probe(registry, bm, row, sim, off, confirmed, owners)
     finally:
         workers = bm.workers()
         bm.close_all()

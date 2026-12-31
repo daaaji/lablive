@@ -23,6 +23,7 @@ import argparse
 import getpass
 import json
 import os
+import sqlite3
 import sys
 
 from .. import __version__, config
@@ -84,6 +85,19 @@ def build_parser() -> argparse.ArgumentParser:
     monitor.add_argument("--port", type=int, default=8766)
     monitor.add_argument("--cert", help="TLS 인증서 체인 PEM 파일")
     monitor.add_argument("--key", help="TLS 개인 키 PEM 파일")
+
+    reserve = sub.add_parser("reserve", help="공유 벤치 장비 예약 및 점유 조회")
+    actions = reserve.add_subparsers(dest="action", required=True)
+    create = actions.add_parser("create", help="장비를 한 번에 예약")
+    create.add_argument("--device", action="append", required=True, help="벤치 별칭 (여러 번 지정 가능)")
+    create.add_argument("--operator", required=True, help="예약자 표시 이름")
+    create.add_argument("--start", help="ISO 8601 시작 시각 (기본 현재, 시간대 생략 시 로컬)")
+    create.add_argument("--minutes", type=int, default=60)
+    cancel = actions.add_parser("cancel", help="예약 토큰으로 예약 취소")
+    cancel.add_argument("id")
+    listing = actions.add_parser("list", help="유효한 예약과 실행 점유 조회")
+    for action in (create, listing, cancel):
+        action.add_argument("--sim", action="store_true", help="모의 장비 전용")
 
     # bench
     p_bench = sub.add_parser("bench", help="벤치 장비 구성 및 자동/수동 바인딩")
@@ -201,8 +215,19 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     ap = build_parser()
     a = ap.parse_args(argv)
+    if a.cmd == "reserve":
+        from ..core.reservations import command
+        common._utf8_console()
+        if a.home:
+            config.set_home(a.home)
+        elif a.sim:
+            config.set_home(os.path.join(config.home(), "sim"))
+        try:
+            return command(a, config.bench_file())
+        except (ValueError, RuntimeError, OverflowError, OSError, sqlite3.Error) as exc:
+            print(f"예약 처리 실패 · {exc}", file=sys.stderr)
+            return 1
     if a.cmd == "monitor":
-        import sqlite3
         from ..core.monitor import serve
 
         common._utf8_console()
@@ -228,7 +253,9 @@ def main(argv=None):
         common._utf8_console()
         if a.home:
             config.set_home(a.home)
-        return verify_bench(sim=a.sim, aliases=a.device, off=a.off, out=a.out)
+        bench_path = (os.path.join(config.home(), "sim", "bench.yaml")
+                      if a.sim and not a.home else config.bench_file())
+        return verify_bench(sim=a.sim, aliases=a.device, off=a.off, out=a.out, bench_path=bench_path)
     if a.cmd == "fault-replay":
         from ..core.fault_replay import run_suite
         common._utf8_console()
@@ -503,7 +530,7 @@ def main(argv=None):
     if a.cmd == "gui":
         from ..core.gui_launcher import run_platform_gui
 
-        run_platform_gui(home=a.home, sim=a.sim)
+        run_platform_gui(home=config.home(), sim=a.sim)
         return 0
 
     if a.cmd == "studio":
@@ -513,7 +540,7 @@ def main(argv=None):
             print(f"lablive studio 실행에는 PySide6-Essentials와 pyqtgraph가 필요합니다: {e}")
             print("설치 명령: pip install PySide6-Essentials pyqtgraph")
             return 1
-        run_studio(home=a.home, sim=a.sim)
+        run_studio(home=config.home(), sim=a.sim)
         return 0
 
     if a.cmd == "estop":
