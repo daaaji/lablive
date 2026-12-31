@@ -1,0 +1,33 @@
+{
+  "format_version": 1,
+  "name": "Offline example: seconds to milliseconds",
+  "groups": [
+    {"id": "sequence", "title": "Timing", "x": 20, "y": 20, "w": 920, "h": 320}
+  ],
+  "nodes": [
+    {
+      "id": "pause", "kind": "control", "title": "Wait", "group_id": "sequence",
+      "x": 50, "y": 90, "step_order": 1,
+      "config": {"driver": "control", "mode": "wait_delay", "params": {"seconds": 0.01}},
+      "outputs": ["waited_s"],
+      "output_specs": {"waited_s": {"dtype": "number", "unit": "s"}}
+    },
+    {
+      "id": "convert", "kind": "math", "title": "Milliseconds", "group_id": "sequence",
+      "x": 360, "y": 90, "step_order": 2,
+      "config": {"expr": "ms = waited_s * 1000", "evaluation": "step"},
+      "inputs": ["in"], "outputs": ["ms"],
+      "input_specs": {"in": {"dtype": "number", "unit": "s", "required": true}},
+      "output_specs": {"ms": {"dtype": "number", "unit": "ms"}}
+    },
+    {
+      "id": "result", "kind": "sink", "title": "Result", "group_id": "sequence",
+      "x": 670, "y": 90, "inputs": ["in"],
+      "input_specs": {"in": {"dtype": "number", "unit": "ms", "required": true}}
+    }
+  ],
+  "edges": [
+    {"src_node": "pause", "src_port": "waited_s", "dst_node": "convert", "dst_port": "in"},
+    {"src_node": "convert", "src_port": "ms", "dst_node": "result", "dst_port": "in"}
+  ]
+}

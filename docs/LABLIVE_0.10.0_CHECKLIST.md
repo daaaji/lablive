@@ -28,9 +28,17 @@
 
 ## 00 · P0 · 기준선 확보
 
-- [ ] 현재 브랜치, HEAD, 변경 파일, Python 및 의존성 버전, 실행 환경을 기록한다. PySide6와 pyqtgraph가 포함된 Studio 개발 환경을 사용한다.
-- [ ] 전체 테스트를 한 번 실행하고 수집·통과·실패·오류·건너뜀 수를 기록한다. 기준 커밋의 개발 기록은 290건이다. 현재 테스트 수를 고정하지 말고 수집 누락과 import 오류를 확인한다.
-- [ ] 기존 워크플로우 JSON, 그룹, 측정 기록, 설정 파일의 비식별 사본을 준비한다. 업그레이드 전후 비교에 사용한다.
+- [x] 현재 브랜치, HEAD, 변경 파일, Python 및 의존성 버전, 실행 환경을 기록한다. PySide6와 pyqtgraph가 포함된 Studio 개발 환경을 사용한다. · 2026-12-31 확인: `main` @ `5880aa5` (변경 파일 0건), Windows 11 10.0.26300 x64, `.venv` Python 3.13.7, lablive 0.9.0b8, PySide6-Essentials 6.12.1, pyqtgraph 0.14.0, numpy 2.5.5, matplotlib 3.11.2, pyserial 3.5, pyvisa 1.16.2, PyYAML 6.0.5, openpyxl 3.1.5, jsonschema 4.26.0 (`lablive.core.studio` import 확인)
+- [x] 전체 테스트를 한 번 실행하고 수집·통과·실패·오류·건너뜀 수를 기록한다. 기준 커밋의 개발 기록은 290건이다. 현재 테스트 수를 고정하지 말고 수집 누락과 import 오류를 확인한다. · `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 실행: `tests/test_*.py` 25개 모듈(수집 누락·import 오류 0건), 290건 수집 / 290 통과 / 0 실패 / 0 오류 / 0 건너뜀 (92.259초)
+- [x] 기존 워크플로우 JSON, 그룹, 측정 기록, 설정 파일의 비식별 사본을 준비한다. 업그레이드 전후 비교에 사용한다. · [0.9.0b8 사본](upgrade-0.9.0b8/) 및 [test_upgrade_copy](../tests/test_upgrade_baseline.py) 통과.
+
+**00-3 비교 방법** · 공개 `workflow/example.v1.json`을 `workflow.json`으로 복사하고 sequence 그룹을 `groups/Timing.v1.json`으로 저장했다. 기존 모의 `build/poll-20261231`에서 PIN 없는 장비별 상한만 `limits.json`에 담았다. 같은 폴더 DB의 첫 raw_live:bias1 숫자 표 553행을 새 `lablive.db`에 완료 회차 sim-001로 저장했다. 원본 회차 ID·작업자·주소·메모·감사 로그는 복사하지 않았다. 공개 예제와 측정 표는 서로 독립적이다.
+
+09에서는 이 폴더 전체를 별도 시험용 데이터 폴더에 복사하고 설치판이 해당 경로를 사용하는지 확인한다. 실제 운영 설정에 덮어쓰지 않는다. 업데이트 전후 앱을 종료하고 각각 별도 사본을 떠서 아래 명령의 마지막 인수에 사본 경로를 지정한다. JSON 세 파일의 내용, 그래프와 그룹 로드, SQLite 무결성, 회차 상태와 전체 표를 검사한다. 프로파일과 결과 파일 보존은 09에서 따로 확인한다.
+
+```powershell
+.\.venv\Scripts\python.exe -B -c "import sys; from pathlib import Path; sys.path.insert(0,'tests'); from test_upgrade_baseline import UpgradeBaselineTest; UpgradeBaselineTest().check_copy(Path(sys.argv[1])); print('OK')" .\build\upgrade-copy
+```
 
 저장소 루트에서 사용하는 PowerShell 명령이다. 아래 예시의 가상환경 경로는 실제 환경에 맞춘다.
 
@@ -165,3 +173,10 @@
 남은 문제 / 차단된 기능 / 다음 작업 번호
 현재 출시 판정과 근거
 ```
+
+### 2026-12-31 · 00-3 완료 · 기준 5880aa5
+
+- 체크리스트·HANDOFF 갱신, `docs/upgrade-0.9.0b8/` 사본 4개와 `tests/test_upgrade_baseline.py` 추가. 제품 코드 변경 및 결함 재현 없음.
+- 사본 준비 전 비교 자료 없음 → 준비 후 임시 폴더에서 `test_upgrade_copy` 및 별도 비교 명령 통과.
+- `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 결과 291건 수집·통과, 실패·오류·건너뜀 0건 (93.915초, unittest OK). PowerShell 로그 수집 파이프라인은 정상 테스트의 stderr를 NativeCommandError로 표시하고 코드 1을 반환했다.
+- 모의 검증만 완료. Windows 설치판과 실장비 미검증. 다음은 01이며 P0 01–05 및 09–11 미완료로 출시 보류.

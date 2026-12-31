@@ -1,0 +1,48 @@
+{
+  "admin_pin_hash": null,
+  "drivers": {
+    "agilent81110a": {
+      "high_V": {
+        "warn": 2.0,
+        "hard": 5.0,
+        "unit": "V"
+      }
+    },
+    "agilent_dso6104a": {
+      "input_50ohm_V": {
+        "warn": 3.0,
+        "hard": 5.0,
+        "unit": "V"
+      }
+    },
+    "hioki3532": {
+      "voltage_V": {
+        "warn": 1.0,
+        "hard": 5.0,
+        "unit": "V"
+      },
+      "current_A": {
+        "warn": 0.02,
+        "hard": 0.1,
+        "unit": "A"
+      }
+    },
+    "keithley2400": {
+      "current_A": {
+        "warn": 0.2,
+        "hard": 1.0,
+        "unit": "A"
+      },
+      "voltage_V": {
+        "warn": 15.0,
+        "hard": 21.0,
+        "unit": "V"
+      },
+      "power_W": {
+        "warn": 21.0,
+        "hard": 22.0,
+        "unit": "W"
+      }
+    }
+  }
+}

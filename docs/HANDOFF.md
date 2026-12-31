@@ -1,6 +1,8 @@
 # Antigravity 개발 인계
 
-2026-12-31 · 기준 커밋 `7609140` · **0.10.0 개발·배포 전환. [0.10.0 개발·배포 체크리스트](LABLIVE_0.10.0_CHECKLIST.md)의 00(기준선 확보)부터 번호순으로 진행한다. AI 실험 설계는 0.10.0 출시 범위에서 제외(12단계 이관)하고 ntfy는 보류한다.**
+2026-12-31 · 기준 커밋 `5880aa5` + 작업 트리 · **0.10.0 `00` 기준선 확보 완료. 기존 290건에 비식별 사본 검사 1건을 추가한 전체 모의 회귀 291/291 통과 (93.915초). 다음은 `01`(레시피 노드의 안전 상한 우회 차단)이다. AI 실험 설계는 0.10.0 출시 범위에서 제외(12단계 이관)하고 ntfy는 보류한다.**
+
+[00 · 기준선 확보](LABLIVE_0.10.0_CHECKLIST.md) 참조. `main` @ `5880aa5`(기록 전 작업 트리 깨끗함), Windows 11 10.0.26300 x64, `.venv` Python 3.13.7, lablive 0.9.0b8, PySide6-Essentials 6.12.1(shiboken6 6.12.1), pyqtgraph 0.14.0, numpy 2.5.5, matplotlib 3.11.2, pyserial 3.5, pyvisa 1.16.2, PyYAML 6.0.5, openpyxl 3.1.5, jsonschema 4.26.0을 확인했고 `lablive.core.studio` import가 정상 동작한다. `tests/test_*.py` 25개 모듈에서 수집 누락·import 오류 0건을 확인하고 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 실행 결과 290건 수집 / 290 통과 / 0 실패 / 0 오류 / 0 건너뜀 (92.259초)였다. [비식별 사본](upgrade-0.9.0b8/)의 로드와 모의 표본 553개 보존은 `test_upgrade_copy`로 확인했다. 설치판 업그레이드는 09에서 별도 검증한다.
 
 [다중 사용자 장비 예약](PLATFORM.md#다중-사용자-장비-예약)과 `tests/test_reservations.py` 16건 참조. 같은 PC의 공용 데이터 폴더에서 예약 경쟁, 별도 프로세스 간 점유 차단과 비정상 종료 후 회수, 예약 만료 중 측정 유지, 워커 종료 지연, 모의 비상 정지를 확인했다. Studio `--sim`에서 토큰이 없으면 회차 생성 전에 차단됐고, 토큰을 설정하면 온도 제어기가 실행 중 `in_use`, 종료 시 `verified_off`로 확인되고 예약만 남았다. Windows 생성 시각 기록과 PID 재사용 모의, 기존 DB 갱신, 직접 연결 실패 시 새 점유만 회수, 예약 CLI 저장소 오류 처리를 확인했다. 기본 홈에 쓰지 못하도록 설정한 상태에서 검증 관련 9건이 각자 임시 홈을 사용하고 설정을 복원했다. `test_windows_access_denied_retries_query_only_and_keeps_unknown_owner`로 접근 거부 시 조회 권한 재시도와 점유 보호를 확인했다. Windows 모의 점유 프로세스를 `os._exit(42)`로 종료한 뒤 첫 CLI 조회에서 점유가 회수됐다. [비정상 종료 후 Windows 점유 확인](PLATFORM.md#비정상-종료-후-windows-점유-확인) 참조. 전체 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 290건 통과 (81.306초). 다중 PC는 지원 범위 밖이다. 실제 재부팅과 별도 Windows 사용자 계정의 접근 권한과 실장비의 복수 주소 식별·종료는 현장 검증 대상이다.
 
@@ -46,6 +48,8 @@ Studio `--sim`에서 그룹 모드 전환을 확인했다. `test_branch_blocks_d
 전체 모의 회귀 검증은 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v`로 실행했다. 177건 수집 / 177 통과 / 0 실패 / 0 오류 / 0 건너뜀 (`31.753s`). 초기 표본 전송 후 Hold 등록이 수동 OFF를 ON으로 덮어쓰던 경합을 재현해 수정했다. 장비별로 토글과 등록을 직렬화하고 복원 설정을 보존한다. `test_dual_keithley2400_independent_addresses_and_toggles` 10회 연속 통과. Keithley 2400 설정 중 OFF가 먼저 완료된 경우에는 ON 명령을 차단하고 해당 실행을 실패 처리한다. 1차 현장 실장비 검증 결과와 잔여 미검증 범위는 [안전 검증](SAFETY.md)에 있다.
 
 ## 다음 세션에서 할 일
+
+**현재 개발 순서는 [체크리스트](LABLIVE_0.10.0_CHECKLIST.md)의 01부터 적용한다.** 격리된 모의 2400에서 절대 상한을 1 mA로 지정하고 2 mA를 요청한다. instrument/iv_sweep, source/smu_iv, 독립 레시피의 수정 전 명령 기록을 먼저 비교한다. 공통 안전 검사를 재사용하고 동적 반복·하위 레시피·수동 변경·비정상 입력을 포함해 위반 설정과 출력 ON이 각각 0건인지 확인한다. 정상·실패·사용자 중단과 전체 회귀를 검증하고 증거를 남긴다. 00 사본의 기본 상한은 그대로 보존한다.
 
 1. 저장소 루트에서 `git status --short --branch`와 `git log -1 --oneline`으로 로컬 변경과 기준 버전을 확인한다.
 2. **연구실 현장 검증 (1차 완료, 잔여 대기)**:
