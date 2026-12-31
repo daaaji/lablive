@@ -8,7 +8,7 @@
 - [x] 과부하·컴플라이언스·온도 이탈을 포인트별 품질 플래그로 저장한다. 원시값과 판정 근거를 함께 조회한다. [포인트별 품질 조회](WORKFLOWS.md#포인트별-품질-조회) · `test_default_combinations_and_flagged_cli`, `test_fresh_temperature_and_multiple_flags`
 - [x] 버스별로 예약·큐 등록·전송·응답·처리 완료 시각을 기록한다. 후처리 부하를 켜고 끈 두 조건에서 폴링 간격의 P99와 최댓값, 누락 횟수를 비교한다. [모의 비교 결과](WORKFLOWS.md#버스별-시각과-폴링-부하-비교) · `test_benchmark_roundtrip_and_bus_stages`, `test_nearest_rank_p99_and_max`
 - [x] 모의 광어드미턴스 실험에서 온도 13개 × 조명 2개 × 바이어스 4개 × 주파수 81개 × 반복 3회 = 25,272점을 검증한다. 중단 회차는 부분 데이터로 남기고 처음부터 다시 실행한 새 회차에서만 전체 조합의 누락·중복을 검사한다. [대규모 조합 검증](WORKFLOWS.md#대규모-조합-검증) · `test_partial_then_new_run`
-- [ ] 모의 장비와 기록 재생으로 공유 버스 지연, 응답 누락·손상, 온도 이탈, 분석기 중단을 재현한다. 실제 시간 대기 없이 가상 시계로 장시간 시나리오를 반복하고 정상 실행과 처음부터 다시 시작한 새 회차의 포인트 키 집합 및 중복 건수를 비교한다.
+- [x] 모의 장비와 기록 재생으로 공유 버스 지연, 응답 누락·손상, 온도 이탈, 분석기 중단을 재현한다. 실제 시간 대기 없이 가상 시계로 장시간 시나리오를 반복하고 정상 실행과 처음부터 다시 시작한 새 회차의 포인트 키 집합 및 중복 건수를 비교한다. [가상 시계와 장애 재현](WORKFLOWS.md#가상-시계와-장애-재현) · `test_faults_and_fresh_restart`, `test_repeated_source_and_boundary_injection`, `test_changed_command_stops_and_preserves_failure`
 
 ### P2 성능 검토 후보
 

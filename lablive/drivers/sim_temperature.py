@@ -14,6 +14,10 @@ def validate_settings(target, tau_s):
         raise ValueError("모의 열 시정수는 양수여야 합니다.")
 
 
+def thermal_response(initial, target, elapsed_s, tau_s):
+    return target + (initial - target) * math.exp(-max(0.0, elapsed_s) / tau_s)
+
+
 class Driver(BaseDriver):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -25,8 +29,7 @@ class Driver(BaseDriver):
         self._enabled = False
 
     def _temperature(self, now):
-        elapsed = max(0.0, now - self._start)
-        return self._target + (self._initial - self._target) * math.exp(-elapsed / self._tau)
+        return thermal_response(self._initial, self._target, now - self._start, self._tau)
 
     def _sample(self, now):
         return {"temp_c": self._temperature(now), "setpoint_c": self._target,

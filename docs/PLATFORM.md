@@ -65,6 +65,8 @@ Studio 회차의 파라미터와 분석값, 원본 표·파형 연결은 [실행
 
 모의 폴링 비교는 `lablive --home .\sim-data poll-benchmark --sim`으로 실행한다. `lablive --home .\sim-data runs polling <회차ID>`로 저장된 통계를 다시 계산한다. [버스별 시각과 폴링 부하 비교](WORKFLOWS.md#버스별-시각과-폴링-부하-비교)에서 P99와 누락 횟수 계산 기준을 확인한다.
 
+가상 장애 실험은 `lablive --home .\sim-data fault-replay --sim`으로 실행한다. `runs virtual-trace <회차ID> [--point N]`은 포인트별 가상 명령과 응답, 종료 순서를 표시한다. [가상 시계와 장애 재현](WORKFLOWS.md#가상-시계와-장애-재현)에서 전체 조합과 기존 기록 재생 명령을 확인한다.
+
 ## 연구실 검증 도구
 
 `lablive verify`는 전체 버스를 검색하지 않는다. `--sim`은 내장 모의 장비를, `--live`는 현재 데이터 폴더의 `bench.yaml`에서 지정한 별칭만 사용한다. 사용자 드라이버를 로드하지 않는다. 기본 검사는 식별 응답과 지원하는 출력 상태만 조회한다.

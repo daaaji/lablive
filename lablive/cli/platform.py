@@ -92,6 +92,13 @@ def build_parser() -> argparse.ArgumentParser:
     pb_set.add_argument("--physical-id", help="실물 확인 후 지정한 장비 고유 ID (주소가 달라도 같은 장비에는 같은 값)")
     pb_set.add_argument("--mode", choices=("auto", "manual"), default=None)
 
+    replay = sub.add_parser("fault-replay", help="가상 시계로 모의 장애와 재시작 검증")
+    replay.add_argument("--sim", action="store_true", required=True)
+    replay.add_argument("--at", type=int, default=4, help="장애 주입 포인트 번호 (1부터)")
+    plan = replay.add_mutually_exclusive_group()
+    plan.add_argument("--full", action="store_true", help="25,272점 전체 조합")
+    plan.add_argument("--source", help="저장된 정상 가상 회차 ID 사용")
+
     pb_poll = sub.add_parser("poll-benchmark", help="모의 Hold 폴링 간격과 후처리 부하 비교")
     pb_poll.add_argument("--sim", action="store_true", required=True)
     pb_poll.add_argument("--period-ms", type=int, default=50)
@@ -141,6 +148,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr_quality = rsub.add_parser("quality", help="포인트별 원시값과 품질 판정 근거 조회")
     pr_quality.add_argument("run_id")
     pr_quality.add_argument("--flagged", action="store_true", help="품질 플래그가 있는 포인트만 표시")
+    pr_trace = rsub.add_parser("virtual-trace", help="가상 측정 요청·응답과 종료 순서 조회")
+    pr_trace.add_argument("run_id")
+    pr_trace.add_argument("--point", type=int, help="포인트 번호 (기본값은 장애 지점 또는 1)")
     pr_poll = rsub.add_parser("polling", help="저장된 폴링 비교 회차의 통계 조회")
     pr_poll.add_argument("run_id")
     pr_time = rsub.add_parser("timeline", help="저장된 Studio 실행 타임라인 조회")
@@ -194,6 +204,17 @@ def main(argv=None):
         if a.home:
             config.set_home(a.home)
         return verify_bench(sim=a.sim, aliases=a.device, off=a.off, out=a.out)
+    if a.cmd == "fault-replay":
+        from ..core.fault_replay import run_suite
+        common._utf8_console()
+        config.set_home(a.home or os.path.join(config.home(), "sim"))
+        try:
+            report = run_suite(LabStore(config.db_file()), full=a.full, at=a.at, source=a.source)
+        except (KeyError, RuntimeError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["passed"] else 1
     if a.cmd == "poll-benchmark":
         from ..core.poll_benchmark import compare_polling
         common._utf8_console()
@@ -360,6 +381,15 @@ def main(argv=None):
             return 0
 
     if a.cmd == "runs":
+        if a.rcmd == "virtual-trace":
+            from ..core.fault_replay import virtual_trace
+            try:
+                trace = virtual_trace(store, store.resolve_run_id(a.run_id), a.point)
+            except (KeyError, ValueError) as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            print(json.dumps(trace, ensure_ascii=False, indent=2))
+            return 0
         if a.rcmd in ("quality", "timeline", "polling"):
             try:
                 rid = store.resolve_run_id(a.run_id)
