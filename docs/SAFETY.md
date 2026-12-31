@@ -1,6 +1,6 @@
 # P0 중단과 장비 식별
 
-[개발 기록](archive/DEVELOPMENT_LOG.md) · [개발 체크리스트](../IMPROVEMENTS.md)
+[개발 기록](archive/DEVELOPMENT_LOG.md) · [개발 체크리스트](../IMPROVEMENTS.md) · [0.10.0 체크리스트](LABLIVE_0.10.0_CHECKLIST.md)
 
 - [x] 모의 Keithley 2400 두 대에서 초기 표본 전송 후 Hold 등록 전에 수동 OFF를 완료한다. 23번은 잘못된 ON 통지 없이 `out_on=0` 표본을 보내고 24번은 계속 측정한다. 23번을 명시적으로 다시 켜면 2 V 설정을 복원한다. `test_dual_keithley2400_independent_addresses_and_toggles`에서 작업 스레드를 해당 시점에 멈춰 수정 전 실패와 수정 후 10회 연속 통과를 확인했다.
 - [x] 모의 Keithley 2400의 전압·전류 Hold 설정 중 수동 OFF가 먼저 완료되면 뒤늦은 출력 ON 명령을 차단하고 실행을 실패로 종료한다. `test_k2400_manual_off_during_setup_blocks_late_hold_on` 참조. 모의 OFF 표본은 실장비의 전기적 출력 차단을 입증하지 않는다.

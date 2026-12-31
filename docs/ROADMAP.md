@@ -1,6 +1,6 @@
 # 복합 실험과 확장 후보
 
-[개발 기록](archive/DEVELOPMENT_LOG.md) · [개발 체크리스트](../IMPROVEMENTS.md)
+[개발 기록](archive/DEVELOPMENT_LOG.md) · [개발 체크리스트](../IMPROVEMENTS.md) · [0.10.0 체크리스트](LABLIVE_0.10.0_CHECKLIST.md)
 
 ## P2 · 복합 실험 검증
 
@@ -19,3 +19,5 @@
 - [x] 원격 읽기 전용 모니터링에서 제어 명령이 전달되지 않는지 확인한다. [원격 읽기 전용 모니터](PLATFORM.md#원격-읽기-전용-모니터) · `test_control_requests_never_reach_devices_or_store`, `test_database_read_only_even_without_query_only`, `test_remote_requires_tls`
 - [x] 다중 사용자 예약 시 동일 장비의 중복 점유를 차단한다. [다중 사용자 장비 예약](PLATFORM.md#다중-사용자-장비-예약) · 같은 PC와 데이터 폴더에서 모의 검증 · `test_concurrent_booking_atomic`, `test_cross_process_exclusion_and_dead_process`, `test_release_waits_for_worker_exit`, `test_estop_bypasses_active_lease`
 - [ ] AI가 제안한 실험도 동일한 사전 검사를 거치고 사용자가 실행을 선택하기 전까지 초안으로 유지한다.
+
+0.10.0 출시 작업 순서와 이후 버전 이관 범위(AI 실험 설계 포함)는 [0.10.0 개발·배포 체크리스트](LABLIVE_0.10.0_CHECKLIST.md)에서 관리한다.
