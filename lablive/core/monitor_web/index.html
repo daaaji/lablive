@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>lablive · 측정 모니터</title>
+  <link rel="stylesheet" href="/monitor.css">
+  <script src="/monitor.js" defer></script>
+</head>
+<body>
+<header><div><b>lablive</b><span>측정 모니터</span><small>읽기 전용</small></div></header>
+<main>
+  <section id="login">
+    <h1>모니터 연결</h1>
+    <p>측정 PC에서 발급한 접속 토큰을 입력하세요.</p>
+    <form id="access" autocomplete="off">
+      <label for="token">접속 토큰</label>
+      <input id="token" type="password" autocomplete="off" required>
+      <button>연결</button>
+    </form>
+    <p id="notice" role="alert"></p>
+  </section>
+  <section id="dashboard" hidden>
+    <div class="bar"><h1>측정 현황</h1><span id="connection" role="status"></span><button id="exit">연결 해제</button></div>
+    <p>저장된 기록을 2초마다 조회합니다. 실행 중 표시는 마지막 저장 상태이며 장비의 현재 출력은 현장에서 확인하세요.</p>
+    <div class="layout">
+      <article><h2>최근 회차</h2><div id="runs"></div></article>
+      <article><h2>선택한 회차</h2><div id="detail"></div></article>
+    </div>
+  </section>
+</main>
+</body>
+</html>

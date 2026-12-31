@@ -29,5 +29,5 @@ lablive-selftest = "lablive.cli.selftest:entry"
 packages = ["lablive", "lablive.cli", "lablive.core", "lablive.drivers", "lablive.recipes"]
 
 [tool.setuptools.package-data]
-"lablive.core" = ["workflow.schema.json"]
+"lablive.core" = ["workflow.schema.json", "monitor_web/*"]
 "lablive.drivers" = ["*.yaml"]

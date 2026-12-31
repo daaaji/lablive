@@ -16,6 +16,6 @@
 
 ## P3 · 확장 후보
 
-- [ ] 원격 읽기 전용 모니터링에서 제어 명령이 전달되지 않는지 확인한다.
+- [x] 원격 읽기 전용 모니터링에서 제어 명령이 전달되지 않는지 확인한다. [원격 읽기 전용 모니터](PLATFORM.md#원격-읽기-전용-모니터) · `test_control_requests_never_reach_devices_or_store`, `test_database_read_only_even_without_query_only`, `test_remote_requires_tls`
 - [ ] 다중 사용자 예약 시 동일 장비의 중복 점유를 차단한다.
 - [ ] AI가 제안한 실험도 동일한 사전 검사를 거치고 사용자가 실행을 선택하기 전까지 초안으로 유지한다.

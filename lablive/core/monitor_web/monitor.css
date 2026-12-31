@@ -1,0 +1,46 @@
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; background: #f3f6f7; color: #132e37; font: 15px/1.55 system-ui, sans-serif }
+header { background: #103841; color: white }
+header div, main { max-width: 1160px; margin: auto; padding: 0 24px }
+header div, .bar { display: flex; align-items: center; gap: 16px; flex-wrap: wrap }
+header div { min-height: 72px }
+header b { font-size: 23px; letter-spacing: -.8px }
+header small { margin-left: auto; color: #abeee0; border: 1px solid #49756f; border-radius: 18px; padding: 3px 12px }
+main { margin: 36px auto }
+h1, h2, p { margin: 0 }
+h1 { font-size: 25px }
+h2 { font-size: 16px; padding: 18px 22px; border-bottom: 1px solid #e1e8ea }
+p { margin: 10px 0 24px; color: #526a72 }
+#login, article { border: 1px solid #dbe5e7; background: white; border-radius: 14px; overflow: hidden }
+#login { max-width: 440px; margin: 10vh auto; padding: 32px }
+#login p:last-child { margin-bottom: 0 }
+button, input { font: inherit; padding: 10px 15px; border-radius: 7px; border: 1px solid #bacdd1 }
+button { cursor: pointer; color: #154451; background: white }
+button:hover { background: #eff9f7 }
+input, #access button { width: 100%; margin-top: 8px }
+#access button { color: white; background: #08685e; border: none; margin-top: 18px }
+#connection { margin-left: auto; color: #087166; font-size: 14px }
+#notice, #connection.error, .failed, .aborted { color: #a83921 }
+.layout { display: grid; grid-template-columns: minmax(300px, 2fr) minmax(0, 3fr); gap: 20px; align-items: start }
+#runs button { width: 100%; display: block; text-align: left; padding: 14px 20px; border: none; border-bottom: 1px solid #e8eeef; border-radius: 0 }
+#runs button[aria-pressed=true] { background: #e0f4ef; box-shadow: inset 4px 0 #068877 }
+#runs small { display: block; color: #61727a; margin-top: 4px }
+#runs span { float: right; font-size: 13px; font-weight: 600 }
+.running { color: #007163 }
+#runs, #detail { overflow-wrap: anywhere }
+#detail { padding: 20px 22px }
+dl { margin: 0; display: grid; grid-template-columns: 92px 1fr; gap: 9px }
+dt { color: #526a72 }
+dd { margin: 0 }
+.metrics { margin-top: 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(145px,1fr)); gap: 10px }
+.metrics div { border-radius: 9px; background: #f2f6f7; padding: 12px; color: #526a72; font-size: 13px }
+.metrics b { display: block; color: #103841; font-size: 21px; font-variant-numeric: tabular-nums }
+@media (max-width: 740px) {
+  main, header div { padding: 0 14px }
+  .layout { grid-template-columns: 1fr }
+  article:last-child { grid-row: 1 }
+  .bar { gap: 8px }
+  #connection { order: 3; width: 100% }
+  #exit { margin-left: auto }
+}

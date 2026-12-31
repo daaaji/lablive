@@ -78,6 +78,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--home", help="데이터 폴더 (기본: ~/.lablive.json 또는 ~/lablive_data)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    monitor = sub.add_parser("monitor", help="SQLite 측정 현황 읽기 전용 웹 모니터")
+    monitor.add_argument("--sim", action="store_true", help="기본 데이터 폴더의 sim 하위 폴더 사용")
+    monitor.add_argument("--bind", default="127.0.0.1", help="수신 IPv4 주소 (외부 주소는 TLS 필수)")
+    monitor.add_argument("--port", type=int, default=8766)
+    monitor.add_argument("--cert", help="TLS 인증서 체인 PEM 파일")
+    monitor.add_argument("--key", help="TLS 개인 키 PEM 파일")
+
     # bench
     p_bench = sub.add_parser("bench", help="벤치 장비 구성 및 자동/수동 바인딩")
     bsub = p_bench.add_subparsers(dest="bcmd", required=True)
@@ -194,6 +201,24 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     ap = build_parser()
     a = ap.parse_args(argv)
+    if a.cmd == "monitor":
+        import sqlite3
+        from ..core.monitor import serve
+
+        common._utf8_console()
+        if a.home:
+            config.set_home(a.home)
+        elif a.sim:
+            config.set_home(os.path.join(config.home(), "sim"))
+        if not os.path.isfile(config.db_file()):
+            print("lablive.db가 없습니다. 측정에 사용한 --home 또는 --sim 설정을 확인하세요.", file=sys.stderr)
+            return 1
+        try:
+            serve(config.db_file(), bind=a.bind, port=a.port, cert=a.cert, key=a.key)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            print(f"모니터 시작 실패 · {exc}", file=sys.stderr)
+            return 1
+        return 0
     if a.cmd == "verify":
         from ..core.verify import verify_bench
         if a.live and not a.device:
