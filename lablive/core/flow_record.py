@@ -19,6 +19,7 @@ class WorkflowRecord:
         self.store = store
         self.graph = graph
         self.operator = operator
+        self.warning_scopes = report.warning_scopes
         self.log = log
         self.run_id = new_run_id("studio")
         self.created = False
@@ -49,9 +50,18 @@ class WorkflowRecord:
         self.instruments[alias] = instrument_info(device, limits)
 
     def _create(self, instruments):
+        acknowledgements = [dict(item, operator=self.operator) for item in self.warning_scopes]
         self.store.create_run(run_id=self.run_id, recipe="studio_flow", operator=self.operator,
-                              note=self.graph.name, params=self.params, instruments=instruments)
+                              note=self.graph.name, params=self.params, instruments=instruments,
+                              warnings_ack=acknowledgements)
         self.created = True
+        for item in acknowledgements:
+            self.store.log_audit(
+                event_type="warning_ack", operator=self.operator or "unknown",
+                target=f"{self.run_id}:{item['node_id']}:{item['driver']}.{item['param']}",
+                old_obj={"limit": item["limit"], "unit": item["unit"]},
+                new_obj={**item, "acked": True}, reason=item["label"] or "사용자 경고 숙지 확인",
+            )
 
     def start(self, devices, limits):
         for alias, dev in devices.items():

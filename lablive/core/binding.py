@@ -6,19 +6,34 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .flow_graph import FlowNode, PortSpec, _apply_loop_vars, _parse_for_values, node_device_key
-from .safety import SafetyGate
+from .recipe import check_recipe, offline_devices
+from .safety import HardLimitError, SafetyGate
 
 
 @dataclass
 class BindingReport:
     errors: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    warning_scopes: list[dict[str, Any]] = field(default_factory=list)
+    deferred_recipes: list[tuple] = field(default_factory=list)
     bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
     required_roles: dict[str, str] = field(default_factory=dict)
     users: dict[str, list[FlowNode]] = field(default_factory=dict)
     hard_limit: bool = False
     positions: dict[str, int] = field(default_factory=dict)
     writers: dict[str, list[tuple[str, int | None, bool]]] = field(default_factory=dict)
+
+    def add_warning(self, node, params, warning, **operation):
+        scope = dict(node_id=node.id, params=params, **operation, **vars(warning))
+        if scope not in self.warning_scopes:
+            self.warning_scopes.append(scope)
+            message = f"{node.id}: {warning.message()}"
+            if message not in self.warnings:
+                self.warnings.append(message)
+
+    def check_source(self, node, recipe, params, preview, limits):
+        for warning in check_recipe(recipe, params, preview, limits).warnings:
+            self.add_warning(node, params, warning, recipe=recipe.name)
 
     def claim(self, graph, node, key, channel=None, *, hold=False):
         writers = self.writers.setdefault(key, [])
@@ -121,6 +136,15 @@ def output_errors(node, mode, mapping):
     return errors
 
 
+def check_mode(mode, params, driver, spec, limits):
+    configured = limits.data.get("drivers", {}).get(driver, {})
+    bounds = {**(spec.limits_defaults if spec else {}), **configured}
+    checks = mode.safety_checks(params, driver)
+    if any(not math.isfinite(c.value) for c in checks):
+        raise ValueError("유한한 측정 범위가 필요합니다.")
+    return SafetyGate.evaluate(checks, {"drivers": {driver: bounds}})
+
+
 def _check_node(graph, node, drivers, modes, limits, sim, result):
     key, driver, address = node_device_key(node)
     cfg = node.config
@@ -147,8 +171,6 @@ def _check_node(graph, node, drivers, modes, limits, sim, result):
             raise ValueError(" / ".join(errors))
     elif "output_map" in cfg:
         raise ValueError("출력 매핑은 역할 노드에만 적용할 수 있습니다.")
-    configured = limits.data.get("drivers", {}).get(driver, {})
-    bounds = {**(spec.limits_defaults if spec else {}), **configured}
     channel_values = set()
     for raw in _variants(graph, node):
         if "required_role" in cfg:
@@ -184,17 +206,12 @@ def _check_node(graph, node, drivers, modes, limits, sim, result):
         for name, neutral in mode.unresolved_setpoints.items():
             if name in (cfg.get("param_bindings") or {}):
                 params[name] = neutral
-        checks = mode.safety_checks(params, driver)
-        if any(not math.isfinite(c.value) for c in checks):
-            raise ValueError("유한한 측정 범위가 필요합니다.")
-        report = SafetyGate.evaluate(checks, {"drivers": {driver: bounds}})
+        report = check_mode(mode, params, driver, spec, limits)
         if report.hard_violations:
             result.hard_limit = True
             raise ValueError("절대 상한 초과: " + ", ".join(v.message() for v in report.hard_violations))
         for warning in report.warnings:
-            message = f"{node.id}: {warning.message()}"
-            if message not in result.warnings:
-                result.warnings.append(message)
+            result.add_warning(node, params, warning, mode=operation)
     if spec is None:
         return
     if len(channel_values) != 1:
@@ -213,6 +230,7 @@ def _check_node(graph, node, drivers, modes, limits, sim, result):
 def check_bindings(graph, plan, drivers, modes, limits, *, sim: bool, recipe_registry=None) -> BindingReport:
     result = BindingReport()
     optional = []
+    sources = []
     position = 0
     for block in plan.blocks:
         for _, batch in block.batches():
@@ -226,6 +244,9 @@ def check_bindings(graph, plan, drivers, modes, limits, *, sim: bool, recipe_reg
                         _check_node(graph, node, drivers, modes, limits, sim, result)
                     elif node.kind == "source" and recipe_registry is not None:
                         recipe = recipe_registry.create(str(node.config.get("recipe") or ""))
+                        if node.config.get("param_bindings"):
+                            raise ValueError("레시피 노드는 동적 포트 바인딩을 지원하지 않습니다.")
+                        sources.append((node, recipe))
                         for alias, role in recipe.required_roles.items():
                             result.required_roles.setdefault(alias, role)
                             result.users.setdefault(alias, []).append(node)
@@ -239,4 +260,18 @@ def check_bindings(graph, plan, drivers, modes, limits, *, sim: bool, recipe_reg
         if alias in result.required_roles:
             result.users.setdefault(alias, []).append(node)
             result.claim(graph, node, alias)
+    for node, recipe in sources:
+        try:
+            preview = offline_devices(recipe, drivers, result.required_roles)
+            for raw in _variants(graph, node):
+                params = recipe.resolve_params(raw)
+                if preview is None:
+                    result.deferred_recipes.append((node, recipe, params))
+                else:
+                    result.check_source(node, recipe, params, preview, limits)
+        except HardLimitError as exc:
+            result.hard_limit = True
+            result.errors[node.id] = str(exc)
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            result.errors.setdefault(node.id, str(exc))
     return result

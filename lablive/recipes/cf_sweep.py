@@ -60,6 +60,11 @@ class CfSweepRecipe(Recipe):
         Param("read_monitor", type=bool, default=False, help="전압/전류 모니터(:DISP:MONI?) 함께 읽기"),
     ]
 
+    def preflight_roles(self, params):
+        if _parse_optional_dc_bias(params.get("dc_bias_v")) is not None:
+            return {**self.required_roles, "smu": self.optional_roles["smu"]}
+        return self.required_roles
+
     def safety_checks(self, params, devices):
         lcr = devices["lcr"]
         freqs = build_freq_sweep(

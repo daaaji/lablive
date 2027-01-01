@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 from dataclasses import dataclass, field
@@ -12,6 +13,11 @@ from pathlib import Path
 from typing import Any
 
 _PBKDF2_ITERS = 200_000
+
+
+def _validate_limits(warn, hard):
+    if any(v is not None and not math.isfinite(float(v)) for v in (warn, hard)):
+        raise ValueError("경고 기준과 절대 상한은 유한한 값이어야 합니다.")
 
 
 class HardLimitError(RuntimeError):
@@ -167,6 +173,7 @@ class LimitsStore:
         old_entry = dict(drv_map.get(param) or {})
         new_warn = warn if warn is not None else old_entry.get("warn")
         new_hard = hard if hard is not None else old_entry.get("hard")
+        _validate_limits(new_warn, new_hard)
         if new_warn is not None and new_hard is not None and float(new_warn) > float(new_hard):
             raise ValueError(f"경고 기준({new_warn})은 절대 상한({new_hard})보다 클 수 없음")
         new_entry: dict[str, Any] = {
@@ -197,13 +204,16 @@ class SafetyGate:
         report = SafetyReport()
         drv_limits = (limits_data or {}).get("drivers") or {}
         for chk in checks:
+            val = abs(float(chk.value))
+            if not math.isfinite(val):
+                raise ValueError(f"{chk.driver}.{chk.param}: 유한한 설정값이 필요합니다.")
             entry = (drv_limits.get(chk.driver) or {}).get(chk.param)
             if not entry:
                 continue
             unit = str(entry.get("unit") or "")
-            val = abs(float(chk.value))
             hard = entry.get("hard")
             warn = entry.get("warn")
+            _validate_limits(warn, hard)
             if hard is not None and val > float(hard) + 1e-12:
                 report.hard_violations.append(
                     SafetyIssue("hard", chk.driver, chk.param, float(chk.value), float(hard), unit, chk.label)

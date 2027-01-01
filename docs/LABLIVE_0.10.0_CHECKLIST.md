@@ -52,10 +52,10 @@
 
 대상은 `lablive/core/`의 `binding.py`, `flow_executor.py`, `recipe.py`, `safety.py`다. 특히 `WorkflowExecutor`의 `source` 분기에서 `rec.run()` 직전까지 추적한다.
 
-- [ ] **재현** — 모의 2400의 전류 절대 상한을 1 mA로 설정한다. 한 점 2 mA를 `instrument/iv_sweep`, `source/smu_iv`, 독립 레시피로 각각 요청한다. 세 경로에서 차단 결과와 모의 명령 기록을 비교한다.
-- [ ] 정적으로 확정된 값은 가능한 한 연결 전에 검사한다. 루프 변수·동적 값은 매 실행마다 실제 장비와 최종 파라미터를 확정한 뒤 첫 설정·출력 명령 전에 검사한다. 하위 레시피와 수동 변경도 확인한다.
-- [ ] 절대 상한 위반은 경고 승인으로도 진행할 수 없게 한다. 경고만 있는 경우에는 승인 전 차단하고 승인 범위와 적용값을 남긴다. NaN·무한대·필수값 누락도 거부한다.
-- [ ] **통과** — 2 mA 요청에서 해당 설정 명령과 출력 ON이 모두 0건이다. 상한 이내 정상값은 실행된다. 첫 반복은 정상이고 두 번째만 상한을 넘는 경우에도 두 번째 명령이 나가지 않는다.
+- [x] **재현** — 모의 2400의 전류 절대 상한을 1 mA로 설정한다. 한 점 2 mA를 `instrument/iv_sweep`, `source/smu_iv`, 독립 레시피로 각각 요청한다. 세 경로에서 차단 결과와 모의 명령 기록을 비교한다. · `test_three_paths` 수정 전 source만 설정 2건·ON 1건, 수정 후 세 경로 모두 0건
+- [x] 정적으로 확정된 값은 가능한 한 연결 전에 검사한다. 루프 변수·동적 값은 매 실행마다 실제 장비와 최종 파라미터를 확정한 뒤 첫 설정·출력 명령 전에 검사한다. 하위 레시피와 수동 변경도 확인한다. · `test_dynamic_current`, `test_loop_static_and_runtime`, `test_child`, `test_manual`
+- [x] 절대 상한 위반은 경고 승인으로도 진행할 수 없게 한다. 경고만 있는 경우에는 승인 전 차단하고 승인 범위와 적용값을 남긴다. NaN·무한대·필수값 누락도 거부한다. · `test_warning_scope_and_normal_run`, `test_changed_warning_is_not_approved`, `test_invalid_params`, `test_invalid_limits`
+- [x] **통과** — 2 mA 요청에서 해당 설정 명령과 출력 ON이 모두 0건이다. 상한 이내 정상값은 실행된다. 첫 반복은 정상이고 두 번째만 상한을 넘는 경우에도 두 번째 명령이 나가지 않는다. · `test_three_paths`, `test_loop_static_and_runtime`, `test_failure_and_user_abort`
 
 ## 02 · P0 · 출력 OFF 판정 통일
 
@@ -180,3 +180,25 @@
 - 사본 준비 전 비교 자료 없음 → 준비 후 임시 폴더에서 `test_upgrade_copy` 및 별도 비교 명령 통과.
 - `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 결과 291건 수집·통과, 실패·오류·건너뜀 0건 (93.915초, unittest OK). PowerShell 로그 수집 파이프라인은 정상 테스트의 stderr를 NativeCommandError로 표시하고 코드 1을 반환했다.
 - 모의 검증만 완료. Windows 설치판과 실장비 미검증. 다음은 01이며 P0 01–05 및 09–11 미완료로 출시 보류.
+
+### 2026-12-31 · 01 모의 검증 완료 · 기준 79aeb13
+
+- `lablive/core/binding.py`에서 역할별 드라이버와 For 값을 미리 확정할 수 있으면 연결 전 검사한다. `recipe.py`의 공통 검사에서 `SafetyGate`를 사용하고 `flow_executor.py`는 매 호출 직전 실제 장비와 최종값으로 다시 검사한다. `safety.py`는 비유한 수치와 한도를 거부한다. `flow_record.py`에 노드·레시피·승인자·한도·요청값·파라미터를 기록한다. 하위 호출은 경고를 자동 승인하지 않는다.
+- `tests/test_recipe_limits.py`의 `test_three_paths`에서 임시 한도 1 mA, 2 mA 한 점, 경고 승인 상태로 `SimBusTransport._handle`을 기록했다. 수정 전 `:SOUR:CURR:LEV 0.002` / `:OUTP ON` 건수는 instrument 0/0, source 2/1, 독립 0/0이었다. 수정 후 세 경로 모두 연결 전 차단, 0/0이다.
+- For 1→2 mA는 사전 확정 시 전체 차단했다. 사전 장비 확정을 생략한 모의 시험에서는 1 mA만 실행하고 두 번째 설정과 ON은 모두 0건이었다. 동적 장비 바인딩과 수동 Hold 변경도 차단했다. 정상 완료와 실패·사용자 중단 시 상태 및 OFF 명령을 확인했다.
+- 최초 전체 회귀 298건 중 C-f 선택 SMU 누락 오류 1건을 수정했다. `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 최종 301건 수집·통과(기존 290 + 00 사본 1 + 01 신규 10), 실패·오류·건너뜀 0건, 83.792초.
+- 00 사본·기본 한도 보존. Windows 설치판 및 실장비 미검증. 다음은 02이며 P0 02–05 및 09–11 미완료로 출시 보류.
+
+### 2026-12-31 · 01 검토 반영 완료 · 기준 79aeb13
+
+- 추가 재현 6건은 수정 전 실패 2건·오류 4건이었다. `binding.py`는 전체 필수 역할 수집 후 선택 장비를 판정하고 `bench.py`의 매핑 직후 검사로 미확정 드라이버와 독립 실행의 경고를 장비 열기 전에 처리한다. `test_optional_smu_absent`, `test_missing_bias_before_open`, `test_deferred_warning_retry`, `test_standalone_warning_before_open` 통과.
+- `flow_executor.py`는 시작 기록 전에 중단을 확인하고 런타임 안전 예외 타입을 유지한다. `test_loop_static_and_runtime`은 첫 반복 후 상한을 3→1 mA로 낮춰 두 번째 2 mA 설정과 추가 ON이 0건임을 확인했다. `test_changed_warning_is_not_approved`와 중단 메시지 검사도 통과했다. `flow_record.py`의 instrument/source 승인값과 감사 기록은 `test_instrument_warning_audit`, `test_deferred_warning_retry`에서 확인했다.
+- `recipe.py`의 하위 승인 범위는 `test_loop_example_same_warning`, `test_child_different_warning_requires_approval`로 검증했다. 임시 홈에서 `lablive run loop_example --sim --ack-warnings -P cycles=1 -P points=2 -P i_stop=0.21 -P settle_s=0` CLI 진입점 실행 결과 dark/light 2단계 완료, 모의 SMU verified_off.
+- `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 결과 308건 수집·통과(기존 290 + 00 사본 1 + 01 전용 17), 실패·오류·건너뜀 0건, 97.940초. 00 사본 보존. 모의 검증만 완료했고 설치판과 실장비는 미검증이다. 다음은 02이며 P0 02–05 및 09–11 미완료로 출시 보류.
+
+### 2027-01-01 · 01 잔여 검토 반영 · 기준 79aeb13
+
+- 수정 전 모의 재현은 21건 중 실패 4건(장비 노드 하위 사례 2건 포함)·오류 1건이었다. 빈 스캔 결과에서 필수 장비 미탐색 오류가 먼저 났고, 경고 거부 전 장비가 열렸으며, 지연 검사 배지가 갱신되지 않았다. 반복문 밖 장비 노드는 바뀐 상한과 경고를 놓쳤다.
+- `recipe.py`와 `cf_sweep.py`는 단독 실행에 필요한 역할을 먼저 정한다. 드라이버가 유일하면 탐색 전 상한을 검사한다. DC 바이어스에 필요한 SMU만 사전 역할에 추가한다. 매핑 후 열기 전에 경고를 확인하고, 열린 장비에서 승인 범위를 다시 검사한다. `test_hard_limit_before_auto_discovery`, `test_prompt_before_open`, `test_changed_limit_after_prompt_is_blocked` 통과.
+- `binding.py`와 `flow_executor.py`가 장비 모드 검사를 공유한다. `test_deferred_badge`는 상태 콜백에서 상한·값 오류를 확인했다. `test_instrument_rechecks_limits_after_mapping`에서 매핑 후 상한과 경고 기준을 각각 바꿔 설정·ON 0건을 확인했다.
+- `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 결과 313건 수집·통과(기존 290 + 00 사본 1 + 01 전용 22), 실패·오류·건너뜀 0건, 93.151초. 00 사본 보존. 모의 검증만 수행했다. 설치판·실장비 미검증. 다음은 02이며 P0 02–05 및 09–11 미완료로 출시 보류.

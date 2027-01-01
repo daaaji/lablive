@@ -176,12 +176,17 @@ class WorkflowExecutor:
         if dev is None:
             return False, f"연결된 장비 없음: {dev_key}"
 
-        params = mode.resolve_params(new_params)
-        checks = mode.safety_checks(params, drv_name)
-        report = SafetyGate.evaluate(checks, self.limits.data)
+        try:
+            params = mode.resolve_params(new_params)
+            checks = mode.safety_checks(params, drv_name)
+            report = SafetyGate.evaluate(checks, self.limits.data)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            return False, str(exc)
         if report.hard_violations:
             msg = "; ".join(v.message() for v in report.hard_violations)
             return False, f"절대 상한 초과로 실시간 적용 거부: {msg}"
+        if report.warnings:
+            return False, "; ".join(w.message() for w in report.warnings)
 
         new_meta = dict(meta)
         if not mode.update_live(dev, params, new_meta):
@@ -282,9 +287,9 @@ class WorkflowExecutor:
         from .bus import BusManager
         from .identity import MappingError
         from .store import guard_cleanup
-        from .binding import check_bindings
+        from .binding import check_bindings, check_mode
         from .modes import ModeContext
-        from .safety import HardLimitError, SafetyGate, WarningAckRequiredError
+        from .safety import HardLimitError, WarningAckRequiredError
 
         if not math.isfinite(poll_interval_s) or poll_interval_s <= 0:
             raise ValueError("폴링 주기는 유한한 양수여야 합니다.")
@@ -312,8 +317,21 @@ class WorkflowExecutor:
                 self._set_status(nid, message)
             error_type = HardLimitError if report.hard_limit else RuntimeError
             raise error_type("\n".join(f"{nid}: {msg}" for nid, msg in report.errors.items()))
-        if report.warnings and not ack_warnings:
-            raise WarningAckRequiredError("경고 기준 초과:\n  - " + "\n  - ".join(report.warnings))
+
+        def check_mapping(preview):
+            for node, recipe, params in report.deferred_recipes:
+                try:
+                    report.check_source(node, recipe, params, preview, self.limits)
+                except (HardLimitError, KeyError, TypeError, ValueError, OverflowError) as exc:
+                    self._set_status(node.id, str(exc))
+                    raise
+            if report.warnings and not ack_warnings:
+                for scope in report.warning_scopes:
+                    self._set_status(scope["node_id"], "경고 확인 필요")
+                raise WarningAckRequiredError("경고 기준 초과:\n  - " + "\n  - ".join(report.warnings))
+
+        if not report.deferred_recipes:
+            check_mapping({})
 
         bm = BusManager()
         journal = WorkflowRecord(self.store, graph, plan, snapshot, report, operator=operator,
@@ -399,6 +417,7 @@ class WorkflowExecutor:
                 raise RuntimeError("실행 중단 요청됨")
             resolving = True
             devices = resolve_devices(
+                before_open=check_mapping if report.deferred_recipes else None,
                 required_roles=req_roles,
                 expected_drivers=expected_drivers,
                 operator=operator,
@@ -446,6 +465,14 @@ class WorkflowExecutor:
                             raise RuntimeError(f"{key}: 수동 OFF로 Hold 출력 시작 차단")
                     yield
 
+            def _check_scope(node, params, safety, **operation):
+                if safety.hard_violations:
+                    raise HardLimitError("; ".join(v.message() for v in safety.hard_violations))
+                for warning in safety.warnings:
+                    scope = dict(node_id=node.id, params=params, **operation, **vars(warning))
+                    if not ack_warnings or scope not in report.warning_scopes:
+                        raise WarningAckRequiredError(warning.message())
+
             def _run_node(n: FlowNode, loop_vars: dict[str, Any] | None = None, is_free: bool = False,
                           prepared: dict[str, Any] | None = None) -> None:
                 if evt.is_set():
@@ -463,12 +490,10 @@ class WorkflowExecutor:
                     else:
                         raw_p = _apply_loop_vars(dict(n.config.get("params") or {}), loop_vars or {})
                         params = mode.resolve_params(raw_p)
-                    # for 루프 등으로 바뀐 파라미터에 대해 절대 상한 재확인
-                    if loop_vars and prepared is None:
-                        rep_lv = SafetyGate.evaluate(mode.safety_checks(params, drv_name), self.limits.data)
-                        if rep_lv.hard_violations:
-                            raise HardLimitError("; ".join(v.message() for v in rep_lv.hard_violations))
                     dev_obj = None if drv_name == "control" else devices.get(dev_key)
+                    spec = dev_obj.spec if dev_obj is not None else None
+                    safety = check_mode(mode, params, drv_name, spec, self.limits)
+                    _check_scope(n, params, safety, mode=mode_name)
                     mctx = ModeContext(
                         node_id=n.id,
                         driver=dev_obj,
@@ -506,7 +531,7 @@ class WorkflowExecutor:
                     journal.save_rows(invocation, res.get("rows"))
                 elif n.kind == "source" and recipe_registry is not None:
                     rec = recipe_registry.create(str(n.config.get("recipe") or ""))
-                    from .recipe import RunContext
+                    from .recipe import RunContext, check_recipe
 
                     raw_p = _apply_loop_vars(dict(n.config.get("params") or {}), loop_vars or {})
                     rctx = RunContext(
@@ -522,7 +547,10 @@ class WorkflowExecutor:
                         emit_callback=lambda _t, d, nid=n.id: self.engine.push_source(nid, d),
                         stream_prefix=f"{n.id}_", data_refs=[],
                     )
+                    safety = check_recipe(rec, rctx.params, devices, self.limits)
+                    _check_scope(n, rctx.params, safety, recipe=rec.name)
                     self._set_status(n.id, "실행 중...")
+                    rctx.check_abort()
                     journal.started(invocation, rctx.params, recipe=n.config["recipe"],
                                     stream_prefix=rctx.stream_prefix, data_refs=rctx.data_refs)
                     rec.run(rctx)
@@ -624,6 +652,8 @@ class WorkflowExecutor:
                             t.join()
                     if failures or errors:
                         nid, exc = (failures or errors)[0]
+                        if isinstance(exc, (HardLimitError, WarningAckRequiredError)):
+                            raise exc
                         if not failures and evt.is_set():
                             raise RuntimeError(f"노드 '{nid}' 실행 중단: {exc}") from exc
                         raise RuntimeError(f"노드 '{nid}' 실패: {exc}") from exc
@@ -946,6 +976,8 @@ class WorkflowExecutor:
             if failures:
                 nid, cause = failures[0]
                 summary["error"] = f"{nid}: {type(cause).__name__}: {cause}"
+                if isinstance(cause, (HardLimitError, WarningAckRequiredError)):
+                    raise cause
                 if e is not cause and e.__cause__ is not cause:
                     raise RuntimeError(summary["error"]) from cause
                 raise

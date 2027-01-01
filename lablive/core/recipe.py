@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import math
 import os
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from .bench import EstopRequest, resolve_devices
@@ -31,7 +33,7 @@ class Param:
 
 def coerce_param(spec: Param, raw: Any) -> Any:
     if raw is None:
-        if spec.required:
+        if getattr(spec, "required", True):
             raise ValueError(f"필수 파라미터 '{spec.name}' 누락")
         return spec.default
     if spec.type is bool:
@@ -47,6 +49,8 @@ def coerce_param(spec: Param, raw: Any) -> Any:
                 raise ValueError(f"파라미터 '{spec.name}'는 bool이어야 함 (입력: {raw!r})")
     else:
         val = spec.type(raw)
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError(f"{spec.name}: 유한한 설정값이 필요합니다.")
     if spec.choices and val not in spec.choices:
         raise ValueError(f"파라미터 '{spec.name}' 값은 {spec.choices} 중 하나여야 함 (입력: {val!r})")
     return val
@@ -94,6 +98,7 @@ class RunContext:
     _runner: RecipeRunner | None = None
     _recipe_registry: RecipeRegistry | None = None
     _step_counter: int = 0
+    _approved_limits: frozenset = frozenset()
     stream_prefix: str = ""
     data_refs: list[dict[str, Any]] | None = None
 
@@ -196,7 +201,7 @@ class RunContext:
         raw_params: dict[str, Any] | None = None,
         conditions: dict[str, Any] | None = None,
         device_map: dict[str, BaseDriver] | None = None,
-        ack_warnings: bool = True,
+        ack_warnings: bool = False,
     ) -> dict[str, Any]:
         """현재 회차의 하위 단계(자식 run)로 다른 레시피를 실행한다.
 
@@ -219,15 +224,13 @@ class RunContext:
             merged_cond.update(conditions)
 
         # 2단계 안전 게이트 (절대 상한은 항상 차단)
-        checks = sub_recipe.safety_checks(sub_params, sub_devices)
-        report = SafetyGate.evaluate(checks, self._runner.limits.data)
-        if report.hard_violations:
-            msgs = [v.message() for v in report.hard_violations]
-            raise HardLimitError("하위 레시피 절대 상한 초과로 실행이 차단됨:\n  - " + "\n  - ".join(msgs))
+        report = check_recipe(sub_recipe, sub_params, sub_devices, self._runner.limits)
         ack_records: list[dict[str, Any]] = []
         if report.warnings:
             msgs = [w.message() for w in report.warnings]
-            if not ack_warnings:
+            inherited = (all(self.devices.get(k) is dev for k, dev in sub_devices.items())
+                         and warning_limits(report) <= self._approved_limits)
+            if not ack_warnings and not inherited:
                 raise WarningAckRequiredError(
                     f"하위 레시피 '{recipe_name}' 경고 기준 초과:\n  - " + "\n  - ".join(msgs)
                 )
@@ -297,6 +300,7 @@ class RunContext:
             note=self.note,
             _runner=self._runner,
             _recipe_registry=self._recipe_registry,
+            _approved_limits=warning_limits(report),
         )
         sub_status = "failed"
         try:
@@ -316,6 +320,36 @@ class RunContext:
                 self.store.finish_run(sub_run_id, sub_status, sub_ctx.summary, log=self.log)
 
 
+def warning_limits(report):
+    """Child labels can differ, but the approved quantity, value and limit must match."""
+    return frozenset((w.driver, w.param, w.value, w.limit, w.unit) for w in report.warnings)
+
+
+def offline_devices(recipe, registry, roles):
+    """Preview only known roles with a unique driver, without bus discovery."""
+    devices = {}
+    for alias in recipe.required_roles.keys() | recipe.optional_roles.keys():
+        if alias not in roles:
+            continue
+        role = roles[alias]
+        candidates = registry.by_role(role)
+        if len(candidates) != 1:
+            return None
+        devices[alias] = SimpleNamespace(spec=candidates[0])
+    return devices
+
+
+def check_recipe(recipe, params, devices, limits):
+    for name, value in params.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{name}: 유한한 설정값이 필요합니다.")
+    checks = recipe.safety_checks(params, devices)
+    report = SafetyGate.evaluate(checks, limits.data)
+    if report.hard_violations:
+        raise HardLimitError("; ".join(v.message() for v in report.hard_violations))
+    return report
+
+
 class Recipe:
     """모든 측정 레시피의 베이스 클래스."""
 
@@ -325,6 +359,10 @@ class Recipe:
     optional_roles: dict[str, str] = {}
     params: list[Param] = []
     output_ports: list[str] = []
+
+    def preflight_roles(self, params):
+        """Roles known to be needed before standalone discovery."""
+        return self.required_roles
 
     def resolve_params(self, raw_params: dict[str, Any] | None = None) -> dict[str, Any]:
         raw = raw_params or {}
@@ -542,12 +580,37 @@ class RecipeRunner:
             with self._active_lock:
                 self._active_devices[alias] = dev
 
+        approved = frozenset()
+
+        def require_approval(report, *, prompt=False):
+            nonlocal approved
+            requested = warning_limits(report)
+            if requested <= approved:
+                return
+            msgs = [w.message() for w in report.warnings]
+            if prompt and (ack_warnings or (ack_callback and ack_callback(msgs))):
+                approved = requested
+                return
+            raise WarningAckRequiredError(
+                "경고 기준을 초과했습니다. 실행 전 내용을 숙지하고 확인(--ack-warnings)해야 합니다:\n  - "
+                + "\n  - ".join(msgs)
+            )
+
+        def check_mapping(preview):
+            require_approval(check_recipe(recipe, params, preview, self.limits), prompt=True)
+
         try:
             if already_estopped:
                 bus_manager.emergency_cancel_all(latch=True)
                 raise RunAbortedError("중단 요청됨 (실행 전 ESTOP)")
+            preview = offline_devices(recipe, self.registry, recipe.preflight_roles(params))
+            if preview is not None:
+                static = check_recipe(recipe, params, preview, self.limits)
+                if not ack_warnings and ack_callback is None:
+                    require_approval(static)
             resolving = True
             devices = resolve_devices(
+                before_open=check_mapping,
                 required_roles=recipe.required_roles,
                 optional_roles=recipe.optional_roles,
                 registry=self.registry,
@@ -567,23 +630,11 @@ class RecipeRunner:
                     raise RunAbortedError("중단 요청됨 (장비 연결 직후 ESTOP)")
 
             # 2단계 안전 게이트 (절대 상한 차단 / 경고 시 확인 체크)
-            checks = recipe.safety_checks(params, devices)
-            report = SafetyGate.evaluate(checks, self.limits.data)
-            if report.hard_violations:
-                msgs = [v.message() for v in report.hard_violations]
-                raise HardLimitError("절대 상한 초과로 실행이 차단됨:\n  - " + "\n  - ".join(msgs))
+            report = check_recipe(recipe, params, devices, self.limits)
 
             ack_records: list[dict[str, Any]] = []
             if report.warnings:
-                msgs = [w.message() for w in report.warnings]
-                confirmed = bool(ack_warnings)
-                if not confirmed and ack_callback is not None:
-                    confirmed = bool(ack_callback(msgs))
-                if not confirmed:
-                    raise WarningAckRequiredError(
-                        "경고 기준을 초과했습니다. 실행 전 내용을 숙지하고 확인(--ack-warnings)해야 합니다:\n  - "
-                        + "\n  - ".join(msgs)
-                    )
+                require_approval(report)
                 for w in report.warnings:
                     ack_records.append(
                         {
@@ -649,6 +700,7 @@ class RecipeRunner:
                 note=note,
                 _runner=self,
                 _recipe_registry=recipe_registry,
+                _approved_limits=warning_limits(report),
             )
             with self._active_lock:
                 if evt.is_set() or self._estop_active:

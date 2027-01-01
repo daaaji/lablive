@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, NamedTuple
 
 import yaml
@@ -457,6 +458,7 @@ def resolve_devices(
     abort_exc: type[BaseException] = RuntimeError,
     expected_drivers: dict[str, str] | None = None,
     operator: str = "",
+    before_open: Callable[[dict[str, SimpleNamespace]], None] | None = None,
 ) -> dict[str, BaseDriver]:
     """역할 요구사항을 실제 드라이버 인스턴스로 바인딩해 연다.
 
@@ -565,6 +567,10 @@ def resolve_devices(
             manual_owners[physical] = alias
         resolved_specs[alias] = found
         used_addresses[key] = alias
+
+    if before_open is not None:
+        before_open({alias: SimpleNamespace(spec=registry.get(name))
+                     for alias, (name, _) in resolved_specs.items()})
 
     if resolved_specs:
         lease = bus_manager.device_lease or DeviceLease(bench_path, sim, operator)
