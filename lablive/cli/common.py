@@ -8,6 +8,27 @@ from datetime import datetime
 from .. import __version__, config
 
 
+def finish_speed_test(k, log=print):
+    """Report OFF before restoring NPLC, preserving any measurement exception."""
+    pending_error = sys.exc_info()[0] is not None
+    try:
+        off = k.safe_off()
+    except Exception as exc:
+        log(f"!! 2400 OUTPUT OFF 확인 실패: {exc} — 전면 패널 확인 !!")
+        if not pending_error:
+            raise
+        return False
+    if not off:
+        log("!! 2400 OUTPUT OFF 확인 실패 — 전면 OUTPUT 버튼으로 끌 것 !!")
+    try:
+        k.ws(":SENS:VOLT:NPLC 1")
+    except Exception as exc:
+        log(f"2400 NPLC 복원 실패: {exc}")
+        if not pending_error:
+            raise
+    return off
+
+
 def _utf8_console():
     for s in (sys.stdout, sys.stderr):
         try:

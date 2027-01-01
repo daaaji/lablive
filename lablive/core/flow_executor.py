@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from .bus import bus_key
 from .flow_engine import FlowEngine
+from .driver import safe_off_result, safe_off_status_label
 from .flow_graph import FlowGraph, FlowNode, _apply_loop_vars, _parse_for_values, node_device_key
 from .flow_plan import PlanBlock
 from .flow_record import WorkflowRecord
@@ -63,6 +64,8 @@ class WorkflowExecutor:
         self._manual_control_ready: bool = False
         self._shutdown_lock = threading.Lock()
         self._shutdown_results_by_alias: dict[str, tuple[str, str, str]] = {}
+        self.last_shutdown: dict[str, str] = {}
+        self.last_status = None
         self._output_state: dict[str, bool] = {}
         # Serialize a device's toggles and Hold registration, never ESTOP or unrelated buses.
         self._output_locks: dict[str, threading.RLock] = {}
@@ -256,15 +259,22 @@ class WorkflowExecutor:
                     self._set_status(nid, f"출력 ON (수동 토글){restored_msg}")
                 return True
 
-            dev.safe_off(reason="user_toggle_off")
+            try:
+                result = safe_off_result(dev, dev.safe_off(reason="user_toggle_off"))
+            except Exception:
+                self._notify_output(dev_key, None)
+                for nid in hold_nids:
+                    self._set_status(nid, "OFF 미확인")
+                raise
             with self._dev_lock:
                 if not self._manual_control_ready or self._active_devices.get(dev_key) is not dev:
                     return False
                 self._output_state[dev_key] = False
-            self.log(f"  [토글 OFF] {dev_key}")
-            self._notify_output(dev_key, False)
+            label = safe_off_status_label(result)
+            self._notify_output(dev_key, False if result == "verified_off" else None)
             for nid in hold_nids:
-                self._set_status(nid, "출력 OFF (수동 토글)")
+                self._set_status(nid, f"{label} (수동 토글)")
+            self.log(f"  [토글 OFF] {dev_key} {label}")
             return False
         finally:
             with self._dev_lock:
@@ -291,6 +301,8 @@ class WorkflowExecutor:
         from .modes import ModeContext
         from .safety import HardLimitError, WarningAckRequiredError
 
+        self.last_shutdown = {}
+        self.last_status = None
         if not math.isfinite(poll_interval_s) or poll_interval_s <= 0:
             raise ValueError("폴링 주기는 유한한 양수여야 합니다.")
         graph = deepcopy(self.graph)
@@ -1009,18 +1021,21 @@ class WorkflowExecutor:
                 status_by_alias = {
                     alias: st for alias, (_dn, _ad, st) in shutdown_results.items()
                 }
+            self.last_shutdown = status_by_alias
+            self.last_status = status
             uncertain = [key for key in opened_aliases
                          if status_by_alias.get(key) not in ("verified_off", "passive")]
             timeline.end(shutdown_time, "unverified" if uncertain else "completed", ", ".join(uncertain))
             for alias in opened_aliases:
                 st = status_by_alias.get(alias, "unverified")
                 with guard_cleanup(run_id, f"{alias} 출력 상태 표시", self.log):
-                    self._notify_output(alias, False if st in ("verified_off", "passive") else None)
+                    self._notify_output(alias, False if st == "verified_off" else None)
             for nid in summary.get("hold_active", []):
                 alias = hold_dev_by_nid.get(nid)
                 st = status_by_alias.get(alias, "unverified") if alias else "unverified"
                 with guard_cleanup(run_id, f"{nid} 노드 상태 표시", self.log):
-                    self._set_status(nid, "OFF (safe_off)" if st in ("verified_off", "passive") else "OFF 미확인")
+                    self._set_status(nid, "OFF (safe_off)" if st == "verified_off" else
+                                     "출력 없음" if st == "passive" else "OFF 미확인")
             journal.log_outcome()
             self.engine.graph = original_graph
             self.engine.history = None

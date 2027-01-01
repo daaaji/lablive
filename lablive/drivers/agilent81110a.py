@@ -5,6 +5,7 @@ import time
 
 from ..core.bus import Priority
 from ..core.driver import BaseDriver
+from ..output_state import OUTPUTS, output_state
 
 
 class Driver(BaseDriver):
@@ -110,12 +111,20 @@ class Driver(BaseDriver):
 
     def safe_off(self, reason: str = "finish") -> bool:
         """EMERGENCY 우선순위로 OUT1/OUT2를 모두 끄고 확인."""
+        self.last_safe_off_status = "unverified"
+        channels = OUTPUTS["agilent81110a"]
         ok = True
         with self.transport.worker.emergency_stop(self.device_id, keep_latched=(reason == "estop")):
-            for ch in (1, 2):
+            # Send both OFF commands before waiting for either readback.
+            for channel in channels:
                 try:
-                    self.raw_write(f":OUTP{ch} OFF", priority=Priority.EMERGENCY)
-                    if not self.raw_query(f":OUTP{ch}?", priority=Priority.EMERGENCY).strip().endswith("0"):
+                    self.raw_write(channel + " OFF", priority=Priority.EMERGENCY)
+                except Exception:
+                    ok = False
+            for channel in channels:
+                try:
+                    reply = self.raw_query(channel + "?", priority=Priority.EMERGENCY)
+                    if output_state("agilent81110a", reply) != "OFF":
                         ok = False
                 except Exception:  # noqa: BLE001
                     ok = False

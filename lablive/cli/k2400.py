@@ -23,6 +23,7 @@ import time
 from .. import __version__
 from ..gpibdev import gpib_available, scan_gpib_instruments
 from ..keithley2400 import Keithley2400
+from ..output_state import output_state
 from . import common
 
 
@@ -98,11 +99,13 @@ def _print_status(k):
     st = k.status_summary()
     print(f"연결        {st['port']} ({k.bus_info})")
     print(f"IDN         {st['idn']}")
-    print(f"출력        {'ON' if str(st['output']).endswith('1') else 'OFF'} ({st['output']})")
+    state = output_state("keithley2400", st["output"])
+    print(f"출력        {state} ({st['output']})")
     print(f"소스 모드   {st['source_func']}  (4-wire: {'ON' if str(st['rsense']).endswith('1') else 'OFF'})")
     print(f"전류 소스   level={st['curr_level']} A, range={st['curr_range']} A, V-compliance={st['volt_prot']} V")
     print(f"전압 소스   level={st['volt_level']} V, range={st['volt_range']} V, I-compliance={st['curr_prot']} A")
     print(f"오류 큐     {st['errors'] or '비어 있음'}")
+    return state != "UNKNOWN"
 
 
 def _timeit(fn, n):
@@ -135,13 +138,11 @@ def _run_speed(k, n=30):
             k.ws(f":SENS:VOLT:NPLC {nplc:g}")
             res[f":READ? (NPLC {nplc:g})"] = _timeit(k.read, n)
     finally:
-        off = k.safe_off()
-        k.ws(":SENS:VOLT:NPLC 1")
-        if not off:
-            print("!! 2400 OUTPUT OFF 확인 실패 — 전면 OUTPUT 버튼으로 끌 것 !!")
+        off = common.finish_speed_test(k)
     print(f"\n{'항목':26s} {'평균 ms':>8s} {'중앙 ms':>8s} {'p95 ms':>8s} {'최대 Hz':>8s}")
     for name, r in res.items():
         print(f"{name:26s} {r['mean_ms']:8.1f} {r['median_ms']:8.1f} {r['p95_ms']:8.1f} {r['max_hz']:8.1f}")
+    return off
 
 
 def _send_scpi(k, cmd, raw=False, check_err=True):
@@ -192,6 +193,7 @@ def _run_source_i(k, a):
             print(f"OUTPUT OFF: {'확인' if off else '실패 — 전면 OUTPUT 버튼으로 끌 것'}")
         else:
             print("주의: --keep-on 지정으로 출력이 ON 상태로 유지됨")
+    return a.keep_on or off
 
 
 def _run_source_v(k, a):
@@ -221,6 +223,7 @@ def _run_source_v(k, a):
             print(f"OUTPUT OFF: {'확인' if off else '실패 — 전면 OUTPUT 버튼으로 끌 것'}")
         else:
             print("주의: --keep-on 지정으로 출력이 ON 상태로 유지됨")
+    return a.keep_on or off
 
 
 def _run_repl(k, keep_on=False):
@@ -228,6 +231,7 @@ def _run_repl(k, keep_on=False):
     print(f"  IDN: {k.idn()}")
     print("  'help'로 단축 명령 확인, 'quit' 또는 Ctrl+C로 종료\n")
     turned_on = False
+    off = True
     try:
         while True:
             try:
@@ -248,8 +252,9 @@ def _run_repl(k, keep_on=False):
                 elif head == "err":
                     print("  오류 큐:", k.errors() or "비어 있음")
                 elif head == "off":
-                    print("  OUTPUT OFF:", "확인" if k.safe_off() else "실패 — 전면 OUTPUT 버튼")
-                    turned_on = False
+                    off = k.safe_off()
+                    print("  OUTPUT OFF:", "확인" if off else "실패 — 전면 OUTPUT 버튼")
+                    turned_on = not off
                 elif head == "on":
                     ok = k.output(True)
                     turned_on = True
@@ -289,8 +294,8 @@ def _run_repl(k, keep_on=False):
                             time.sleep(iv)
                 elif head == "speed":
                     n = int(parts[1]) if len(parts) >= 2 else 20
-                    _run_speed(k, n)
-                    turned_on = False
+                    off = _run_speed(k, n)
+                    turned_on = not off
                 else:
                     if ":OUTP" in line.upper() and "ON" in line.upper():
                         turned_on = True
@@ -303,6 +308,7 @@ def _run_repl(k, keep_on=False):
         if turned_on and not keep_on:
             off = k.safe_off()
             print(f"종료 정리 OUTPUT OFF: {'확인' if off else '실패 — 전면 OUTPUT 버튼'}")
+    return off
 
 
 def main(argv=None):
@@ -330,7 +336,7 @@ def main(argv=None):
     k = Keithley2400(a.port, transport=a.bus)
     try:
         if action == "status":
-            _print_status(k)
+            return 0 if _print_status(k) else 1
         elif action == "off":
             off = k.safe_off()
             print(f"2400 {k.port} ({k.bus_info}) OUTPUT OFF: {'확인' if off else '실패 — 전면 OUTPUT 버튼'}")
@@ -340,13 +346,13 @@ def main(argv=None):
                 print(f"> {c}")
                 _send_scpi(k, c, raw=a.raw, check_err=not a.no_err_check)
         elif action == "repl":
-            _run_repl(k, keep_on=a.keep_on)
+            return 0 if _run_repl(k, keep_on=a.keep_on) else 1
         elif action == "source-i":
-            _run_source_i(k, a)
+            return 0 if _run_source_i(k, a) else 1
         elif action == "source-v":
-            _run_source_v(k, a)
+            return 0 if _run_source_v(k, a) else 1
         elif action == "speed":
-            _run_speed(k, a.n)
+            return 0 if _run_speed(k, a.n) else 1
     finally:
         k.close()
     return 0

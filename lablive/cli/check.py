@@ -74,10 +74,9 @@ def speed_test(pm, k, n=30, log=print):
                 log(f"2400 :READ? NPLC {nplc:g} …")
                 res[f"2400 :READ? (NPLC {nplc:g})"] = _timeit(k.read, n)
         finally:
-            off = k.safe_off()
-            k.ws(":SENS:VOLT:NPLC 1")
-            if not off:
-                log("!! 2400 OUTPUT OFF 확인 실패 — 전면 OUTPUT 버튼으로 끌 것 !!")
+            off = common.finish_speed_test(k, log)
+        if not off:
+            raise RuntimeError("2400 OUTPUT OFF 미확인")
     return res
 
 
@@ -150,8 +149,18 @@ def main(argv=None):
 
         if k:
             if a.off:
-                print(f"  OUTPUT OFF: {'확인' if k.safe_off() else '실패 — 전면 OUTPUT 버튼'}")
-            print(f"  출력 {'ON !' if k.output_is_on() else 'OFF'}   오류 큐 {k.errors() or '비어 있음'}")
+                off = k.safe_off()
+                ok &= off
+                print(f"  OUTPUT OFF: {'확인' if off else '실패 — 전면 OUTPUT 버튼'}")
+            try:
+                on = k.output_is_on()
+            except Exception as exc:
+                ok = False
+                print(f"  출력 미확인: {exc}")
+            else:
+                if a.off and on:
+                    ok = False
+                print(f"  출력 {'ON !' if on else 'OFF'}   오류 큐 {k.errors() or '비어 있음'}")
         if pm:
             st = pm.save_state()
             print("  설정 " + "  ".join(f"{q[3:-1]}={v}" for q, v in st.items()))

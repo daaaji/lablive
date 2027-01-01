@@ -10,6 +10,7 @@ from time import monotonic
 from .. import config
 from .bench import SIM_DEVICES, load_bench
 from .bus import BusManager, Priority, bus_key
+from ..output_state import OUTPUTS, output_state
 from .driver import DriverRegistry
 from .identity import address_key, identity_keys, manual_ids
 from .store import new_run_id
@@ -24,7 +25,6 @@ MODELS = {
     "newport1936": r"NEWPORT[ ,]+1936(?:-R)?\b",
     "chromex250is": r"NEO,\s*NEOCHROMEX250IS\b",
 }
-OUTPUTS = {"keithley2400": (":OUTP",), "agilent81110a": (":OUTP1", ":OUTP2")}
 
 
 def _probe(registry, bm, row, sim, off, manual, owners):
@@ -51,9 +51,12 @@ def _probe(registry, bm, row, sim, off, manual, owners):
         values = []
         for channel in OUTPUTS[name]:
             cmd = channel + "?"
-            answer = timed(cmd, lambda: dev.raw_query(cmd, priority=Priority.EMERGENCY))
-            values.append({"0": "OFF", "+0": "OFF", "OFF": "OFF", "1": "ON", "+1": "ON",
-                           "ON": "ON"}.get(answer.strip().upper(), "UNKNOWN"))
+            try:
+                answer = timed(cmd, lambda: dev.raw_query(cmd, priority=Priority.EMERGENCY))
+            except Exception:
+                # timed() records the error. Still attempt OFF and read every channel.
+                answer = None
+            values.append(output_state(name, answer))
         return values
 
     try:

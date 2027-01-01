@@ -28,7 +28,7 @@ import sys
 
 from .. import __version__, config
 from ..core.bench import emergency_shutdown, load_bench, save_bench, scan_all_buses
-from ..core.driver import DriverRegistry, safe_off_status_label
+from ..core.driver import SWITCHABLE_OUTPUT_ROLES, DriverRegistry, run_status_label, safe_off_status_label
 from ..core.identity import address_key, manual_ids
 from ..core.export import export_runs
 from ..core.recipe import RecipeRegistry, RecipeRunner
@@ -383,9 +383,13 @@ def main(argv=None):
             sim=a.sim,
             recipe_registry=rec_reg,
         )
-        print(f"\n[{status.upper()}] run_id={run_id}")
+        print(f"\n[{run_status_label(status.upper(), summary)}] run_id={run_id}")
         print(f"요약: {json.dumps(summary, ensure_ascii=False)}")
         print(f"DB:   {store.db_path}")
+        roles = {**recipe.optional_roles, **recipe.required_roles}
+        for alias, result in summary.get("shutdown", {}).items():
+            if result == "failed" or (roles.get(alias) in SWITCHABLE_OUTPUT_ROLES and result != "verified_off"):
+                return 1
         return 0
 
     if a.cmd == "limits":

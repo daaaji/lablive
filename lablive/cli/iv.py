@@ -86,7 +86,7 @@ def main(argv=None):
         pm.close()
         k.close()
     report(s, prof, run_dir, log)
-    return 0
+    return 0 if s.get("k_off_ok") else 1
 
 
 def main_unknown(a):
@@ -114,7 +114,7 @@ def main_unknown(a):
         k.close()
     report(s, None, run_dir, log)
     report_unknown(s.get("unknown") or {}, run_dir, a, log)
-    return 0
+    return 0 if s.get("k_off_ok") else 1
 
 
 def report_unknown(c, run_dir, a, log=print):

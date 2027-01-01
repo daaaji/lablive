@@ -20,9 +20,18 @@ STYLE = {
     "settled": ("#1e8449", "SETTLED"),
     "anomaly": ("#c0392b", "ANOMALY (noise burst)"),
     "pulse": ("#117a8b", "PULSE MODE"),
-    "fault": ("#c0392b", "FAULT - LED OFF"),
-    "stopped": ("#555555", "STOPPED - LED OFF"),
+    "fault": ("#c0392b", "FAULT"),
+    "stopped": ("#555555", "STOPPED"),
 }
+
+
+def status_style(state, off_ok):
+    color, label = STYLE.get(state, ("#8d8d8d", state.upper()))
+    if state in ("fault", "stopped"):
+        if off_ok is not True:
+            return "#b00020", f"{label} - LED OFF 미확인"
+        label += " - LED OFF"
+    return color, label
 
 
 # 그림 요소 색 (GUI '색' 창에서 바꾸고 ~/.lablive.json에 저장)
@@ -141,6 +150,9 @@ class LivePlot:
     def update(self, _frame=None):
         s = self.s
         st = s.status()
+        color, label = status_style(st["state"], s.meta.get("k_off_ok"))
+        self.badge.set_text(label)
+        self.badge.get_bbox_patch().set_facecolor(color)
         tol = 100 * s.tol
         pd = s.snapshot_pd()
         kd = s.snapshot_k()
@@ -227,9 +239,6 @@ class LivePlot:
                 pad = max(0.05 * (hi - lo), 0.005)
                 self.ax_v.set_ylim(lo - pad, hi + pad)
 
-        color, label = STYLE.get(st["state"], ("#8d8d8d", st["state"].upper()))
-        self.badge.set_text(label)
-        self.badge.get_bbox_patch().set_facecolor(color)
         self.txt.set_text("\n".join(self._lines(st)))
 
         if (self.duration_s and not self._done and st.get("t_since_on")

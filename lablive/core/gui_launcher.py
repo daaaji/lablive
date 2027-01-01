@@ -19,7 +19,7 @@ from typing import Any
 
 from .. import __version__, config
 from .bench import SIM_DEVICES, emergency_shutdown, load_bench, save_bench, scan_all_buses
-from .driver import DriverRegistry, safe_off_status_label
+from .driver import DriverRegistry, run_status_label, safe_off_status_label
 from .identity import address_key, manual_ids
 from .export import export_runs
 from .recipe import Recipe, RecipeRegistry, RecipeRunner, RunAbortedError, coerce_param
@@ -493,13 +493,15 @@ class RunTab(ttk.Frame):
                     abort_event=self._abort_event,
                     prompt_callback=self._ask_user_from_worker,
                 )
+                label = run_status_label(status.upper(), summary)
                 self.app.post_ui(
-                    lambda: self._on_run_done(f"[{status.upper()}] {run_id}\n요약: {json.dumps(summary, ensure_ascii=False)}", status)
+                    lambda: self._on_run_done(f"[{label}] {run_id}\n요약: {json.dumps(summary, ensure_ascii=False)}", label)
                 )
-            except RunAbortedError as e:
-                self.app.post_ui(lambda err=e: self._on_run_done(f"[ABORTED] {err}", "aborted"))
             except Exception as e:  # noqa: BLE001
-                self.app.post_ui(lambda err=e: self._on_run_done(f"[FAILED] {type(err).__name__}: {err}", "failed"))
+                status = "ABORTED" if isinstance(e, RunAbortedError) else "FAILED"
+                label = run_status_label(status, {"shutdown": runner.last_shutdown})
+                message = f"[{label}] {type(e).__name__}: {e}"
+                self.app.post_ui(lambda: self._on_run_done(message, label))
             finally:
                 self._active_runner = None
 
@@ -515,7 +517,7 @@ class RunTab(ttk.Frame):
         self._running = False
         self._abort_event = None
         self.stop_btn.config(state="disabled")
-        self.run_state_lbl.config(text=f"완료 ({status})")
+        self.run_state_lbl.config(text=status)
         self.append_log(msg)
         self._update_run_button()
         self.app.data_tab.refresh()
@@ -596,7 +598,7 @@ class DataTab(ttk.Frame):
                 "end",
                 iid=iid,
                 text=self._label_with_box(iid, raw),
-                values=(run["recipe"], run["status"]),
+                values=(run["recipe"], run_status_label(run["status"], run.get("summary") or {})),
                 open=parent_iid == "",
             )
             for s in self.app.store.get_series(rid):

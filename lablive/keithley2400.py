@@ -13,6 +13,7 @@ import re
 import time
 
 from .gpibdev import GpibDevice, find_gpib_port, is_gpib_spec, normalize_gpib_spec
+from .output_state import output_is_on, output_state
 
 _NUM = re.compile(r"[-+]?\d+(?:\.\d*)?(?:[Ee][-+]?\d+)?")
 
@@ -261,19 +262,23 @@ class Keithley2400:
         return self.dev.query(q).strip().endswith("1")
 
     def output_is_on(self):
-        return self.dev.query(":OUTP?").strip().endswith("1")
+        return output_is_on("keithley2400", self.dev.query(":OUTP?"))
 
     def safe_off(self, tries=10):
         """OUTPUT OFF를 반드시 전달하고 :OUTP?로 확인. 포트가 죽었으면 다시 열어 재시도."""
         io_err = self.dev.io_errors
-        for _ in range(tries):
+        for attempt in range(tries):
             try:
                 self.dev.write(":OUTP OFF", 0.05)
                 self.dev.write(":SOUR:VOLT:LEV 0" if self.mode == "V" else ":SOUR:CURR:LEV 0", 0.05)
-                if self.dev.query(":OUTP?").strip().endswith("0"):
+                if output_state("keithley2400", self.dev.query(":OUTP?")) == "OFF":
                     return True
+            except NotImplementedError:
+                return False
             except io_err:
                 pass
+            if attempt + 1 == tries:
+                break
             try:
                 self.dev.reopen()
             except io_err:

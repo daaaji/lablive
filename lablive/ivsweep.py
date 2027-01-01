@@ -352,6 +352,7 @@ def run_iv(pm, k, *, mode="current", levels, compliance=12.0, i_max, ilim=None, 
                 w.writeheader()
                 w.writerows(rows)
         meta["summary"] = summarize(rows, mode) if rows else {}
+        meta["summary"]["k_off_ok"] = meta["k_off_ok"]
         if unknown and guard is not None:
             meta["summary"]["unknown"] = characterize(rows, guard, max(levels), unknown["p_max"])
         with open(os.path.join(run_dir, "meta.json"), "w", encoding="utf-8") as f:

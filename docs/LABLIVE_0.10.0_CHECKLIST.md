@@ -61,10 +61,10 @@
 
 대상은 `lablive/core/verify.py`, `lablive/core/driver.py`, `lablive/drivers/keithley2400.py`, `agilent81110a.py`와 기존 LED 경로다.
 
-- [ ] 2400과 81110A에 `BAD_REPLY_10`을 주입해 오류 응답이 `verified_off`로 기록되는 문제를 회귀 테스트에 넣는다.
-- [ ] `endswith("0")` 및 유사 판정을 제거한다. 장비별 허용 응답 전체를 비교하는 공통 판정기를 사용한다. 상태 조회·종료·진단·화면 표시가 동일한 의미를 사용하게 한다.
-- [ ] 정상 OFF, ON, 빈 응답, 손상, 타임아웃, 조회 미지원, 81110A 한 채널만 확인된 경우를 검사한다. 한 채널이 실패해도 나머지 채널의 OFF 시도를 계속한다.
-- [ ] **통과** — 최종적으로 모든 출력 채널의 OFF가 확인된 경우에만 `verified_off`다. 확인 실패와 미확인은 GUI·CLI·DB에서 성공으로 표시되지 않는다. 측정 전용 장비는 별도로 구분한다.
+- [x] 2400과 81110A에 `BAD_REPLY_10`을 주입해 오류 응답이 `verified_off`로 기록되는 문제를 회귀 테스트에 넣는다. · `test_corrupt_reply_never_verifies_off` 수정 전 세 경로 오판, 수정 후 모두 차단
+- [x] `endswith("0")` 및 유사 판정을 제거한다. 장비별 허용 응답 전체를 비교하는 공통 판정기를 사용한다. 상태 조회·종료·진단·화면 표시가 동일한 의미를 사용하게 한다. · `lablive/output_state.py`, `test_exact_replies`, `test_status_and_led_shutdown`, `test_status_cli_rejects_damaged_reply`
+- [x] 정상 OFF, ON, 빈 응답, 손상, 타임아웃, 조회 미지원, 81110A 한 채널만 확인된 경우를 검사한다. 한 채널이 실패해도 나머지 채널의 OFF 시도를 계속한다. · `test_retry_requires_final_confirmation`, `test_both_channels_must_confirm`, `test_first_write_failure_does_not_skip_second`, `test_verify_continues_after_read_failure`
+- [x] **통과** — 최종적으로 모든 출력 채널의 OFF가 확인된 경우에만 `verified_off`다. 확인 실패와 미확인은 GUI·CLI·DB에서 성공으로 표시되지 않는다. 측정 전용 장비는 별도로 구분한다. · `test_manual_off_unconfirmed`, `test_workflow_shutdown_db_and_gui`, `test_platform_cli_failed_readback`, `test_no_readback_is_not_verification`
 
 ## 03 · P0 · ESTOP의 성공 조건과 재출력 방지
 
@@ -202,3 +202,18 @@
 - `recipe.py`와 `cf_sweep.py`는 단독 실행에 필요한 역할을 먼저 정한다. 드라이버가 유일하면 탐색 전 상한을 검사한다. DC 바이어스에 필요한 SMU만 사전 역할에 추가한다. 매핑 후 열기 전에 경고를 확인하고, 열린 장비에서 승인 범위를 다시 검사한다. `test_hard_limit_before_auto_discovery`, `test_prompt_before_open`, `test_changed_limit_after_prompt_is_blocked` 통과.
 - `binding.py`와 `flow_executor.py`가 장비 모드 검사를 공유한다. `test_deferred_badge`는 상태 콜백에서 상한·값 오류를 확인했다. `test_instrument_rechecks_limits_after_mapping`에서 매핑 후 상한과 경고 기준을 각각 바꿔 설정·ON 0건을 확인했다.
 - `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 결과 313건 수집·통과(기존 290 + 00 사본 1 + 01 전용 22), 실패·오류·건너뜀 0건, 93.151초. 00 사본 보존. 모의 검증만 수행했다. 설치판·실장비 미검증. 다음은 02이며 P0 02–05 및 09–11 미완료로 출시 보류.
+
+### 2027-01-01 · 02 모의 검증 완료 · 기준 3f7959a
+
+- `lablive/output_state.py`의 응답 전체 비교를 두 플랫폼 드라이버, `core/verify.py`, 기존 LED 2400과 상태 CLI에 적용했다. `core/driver.py`는 읽기 근거 없는 성공 반환을 미확인으로 처리한다. Studio·플랫폼 GUI·LED GUI·CLI와 IV 요약에 종료 결과를 반영했다. [판정 규칙](SAFETY.md) 참조.
+- `tests/test_output_state.py`에서 `BAD_REPLY_10` 주입 시 수정 전 2400·81110A 모두 `verified_off`, 기존 LED는 True였다. 수정 후 두 드라이버는 `failed`, LED는 False다. 81110A 첫 채널 타임아웃에도 두 채널 OFF와 조회를 모두 시도했고 진단은 `UNVERIFIED UNKNOWN/OFF` 및 코드 1이었다. 손상 응답에서 `lablive run smu_iv --sim`은 코드 0에서 1로 바뀌고 DB에 `shutdown.smu=failed`를 남겼다.
+- 임시 홈의 `lablive studio --sim` 진입점에서 Qt offscreen으로 툴바·속성창의 확인 OFF → 미확인 전환을 확인했다. `.\.venv\Scripts\python.exe -B -m lablive.cli.selftest` 전체 통과. 정상 종료, 고장과 사용자 중단은 `test_safe_off_status_distinguishes_verified_unverified_failed_passive`, `test_failure_and_user_abort` 등에서 확인했다.
+- 최초 324건 중 모니터 테스트 한 건이 WinError 10053으로 중단됐다. 해당 모듈 단독 10/10 및 전체 재실행 324/324 통과. 모니터 코드는 변경하지 않았다.
+- CLI 종료 코드 회귀 추가 후 `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 최종 325건 수집·통과(01 종료 313 + 02 신규 12), 실패·오류·건너뜀 0건, 88.563초. 모의 검증만 수행했다. Windows 설치판·실장비 미검증. 다음은 03이며 P0 03–05 및 09–11 미완료로 출시 보류.
+
+### 2027-01-01 · 02 검토 반영 · 기준 3f7959a
+
+- `gui.py`와 `liveplot.py`는 정지·고장 후 매 갱신과 저장 시 같은 표시 규칙을 쓴다. 이전에는 확인 실패·결과 누락 시에도 OFF로 덮어썼다. `test_led_status_survives_refresh_and_save`에서 반복 갱신과 PNG 저장 후 배지를 검사했다. `led_session.py`는 재시도 전에 이전 확인을 지운다(`test_led_retry_clears_prior_confirmation`).
+- 두 2400 경로의 마지막 시도 후 재연결을 제거했다. 플랫폼의 조회 미지원은 수정 전 10회에서 1회로 줄고 재연결은 0회다(`test_no_reopen_after_unsupported_or_last_attempt`). `cli/common.py`에서 두 속도 시험의 OFF 실패를 NPLC 복원 전에 알리고 원래 측정 예외를 보존한다(`test_speed_preserves_off_warning_on_restore_error`).
+- `core/recipe.py`와 `core/flow_executor.py`에서 정리 후 결과를 보존한다. `core/gui_launcher.py`와 `core/studio.py`의 실패·중단 표시에서 빠지던 OFF 미확인과 장비 별칭을 확인했다(`test_exception_labels_after_shutdown`). `test_unknown_badge_is_red`와 임시 홈 `studio --sim`의 Qt offscreen 검사로 미확인 배지 색상 #555555 → #c62828 및 툴바·속성창 표시를 확인했다.
+- `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 결과 331건 수집·통과(기존 325 + 검토 후 6), 실패·오류·건너뜀 0건, 106.012초. `.\.venv\Scripts\python.exe -B -m lablive.cli.selftest`는 최초 정상 펄스 4개로 기준 5개 미달, 변경 없이 단독 재실행 시 6개로 17/17 통과했다. 편차 원인은 미확정이다. 실장비·설치판 미검증. 다음은 03이며 P0 03–05 및 09–11 미완료로 출시 보류.

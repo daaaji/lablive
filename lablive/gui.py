@@ -31,7 +31,7 @@ from matplotlib.figure import Figure
 
 from . import __version__, config
 from .led_session import LedSession, fmt_t
-from .liveplot import COLOR_NAMES, COLORS, STYLE, LivePlot
+from .liveplot import COLOR_NAMES, COLORS, LivePlot, status_style
 from .plotstyle import setup as font_setup
 from .profiles import Profile
 
@@ -358,7 +358,7 @@ class LiveApp:
 
     def _update_status(self):
         st = self.s.status()
-        color, label = STYLE.get(st["state"], ("#8d8d8d", st["state"].upper()))
+        color, label = status_style(st["state"], self.s.meta.get("k_off_ok"))
         f = st.get("fit")
         txt = f"{label}   t {fmt_t(st.get('t_since_on'))}"
         if st.get("n", 0) >= 10:
@@ -385,7 +385,7 @@ class LiveApp:
         if st["state"] == "fault" and not self._fault_shown:
             self._fault_shown = True
             self.stop()
-            messagebox.showwarning("FAULT — LED OFF", f"{st['fault']}\n\nLED는 꺼졌습니다. 기록: {self.s.run_dir}")
+            messagebox.showwarning("FAULT — LED 정지", f"{st['fault']}\n\n출력 OFF 확인 중. 기록: {self.s.run_dir}")
 
     def _rate_text(self, st):
         """설정 Hz와 실제(최근 50점) 판독 빈도, 공백 수."""
@@ -403,6 +403,9 @@ class LiveApp:
 
     def _after_stop(self):
         s = self.s
+        if s.meta.get("k_off_ok") is not True:
+            self._set_status("LED OFF 미확인", "#b00020")
+            messagebox.showwarning("LED OFF 미확인", "2400 전면 패널에서 출력을 확인하세요.")
         try:
             if self.plot is not None:
                 self.plot.save(os.path.join(s.run_dir, "final.png"))

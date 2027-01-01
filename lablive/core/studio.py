@@ -63,7 +63,7 @@ from .. import __version__, config
 from .bench import emergency_shutdown, load_bench, scan_all_buses
 from .binding import check_bindings, mode_port, output_errors, role_specs
 from .http_analysis import connection_settings
-from .driver import DriverRegistry, safe_off_status_label
+from .driver import DriverRegistry, run_status_label, safe_off_status_label
 from .flow import (
     FlowEdge,
     FlowEngine,
@@ -272,7 +272,7 @@ class NodeItem(QGraphicsRectItem):
         self._status_item.setText(_short_text(f"● {text}", 38))
         self._status_item.setToolTip(text)
         up = text.upper()
-        if "충돌" in text or "오류" in text:
+        if any(word in up for word in ("충돌", "오류", "실패", "미확인", "FAIL", "TRIP")):
             color = "#c62828"
         elif "HOLD" in up:
             color = "#d97706"
@@ -280,8 +280,6 @@ class NodeItem(QGraphicsRectItem):
             color = "#1565c0"
         elif "완료" in text or up.startswith("OK"):
             color = "#1b5e20"
-        elif "FAIL" in up or "TRIP" in up:
-            color = "#c62828"
         else:
             color = "#555555"
         self._status_item.setBrush(QBrush(QColor(color)))
@@ -1310,7 +1308,7 @@ class StudioWindow(QMainWindow):
                 if self._manual_output(drv) and dev_key not in seen:
                     seen.append(dev_key)
         for dev_key in seen:
-            is_on = self._driver_output_state.get(dev_key, False)
+            is_on = self._driver_output_state.get(dev_key)
             btn = QPushButton(self._device_toggle_label(dev_key, is_on))
             btn.setCheckable(True)
             btn.setChecked(bool(is_on))
@@ -1940,7 +1938,7 @@ class StudioWindow(QMainWindow):
 
             if node.kind == "instrument" and self._manual_output(drv):
                 dev_key = node_device_key(node)[0]
-                is_on = self._driver_output_state.get(dev_key, False)
+                is_on = self._driver_output_state.get(dev_key)
                 state = "미확인" if is_on is None else ("ON" if is_on else "OFF")
                 tbtn = QPushButton(f"출력: {state}")
                 tbtn.setCheckable(True)
@@ -2301,11 +2299,7 @@ class StudioWindow(QMainWindow):
                 self.btn_timeline.setEnabled(True)
                 self.btn_stop.setEnabled(False)
                 for drv_k, btn in self._toolbar_toggles.items():
-                    if self._driver_output_state.get(drv_k) is None:
-                        self._sync_toggle_ui(drv_k, None)
-                    else:
-                        self._driver_output_state[drv_k] = False
-                        self._sync_toggle_ui(drv_k, False)
+                    self._sync_toggle_ui(drv_k, self._driver_output_state.get(drv_k))
                     btn.setEnabled(False)
                 if self._insp_toggle_btn is not None:
                     self._insp_toggle_btn.setEnabled(False)
@@ -2387,7 +2381,8 @@ class StudioWindow(QMainWindow):
         self.btn_timeline.setEnabled(False)
         self.btn_stop.setEnabled(True)
         for drv_k, btn in self._toolbar_toggles.items():
-            self._sync_toggle_ui(drv_k, self._driver_output_state.setdefault(drv_k, False))
+            self._driver_output_state[drv_k] = None
+            self._sync_toggle_ui(drv_k, None)
             btn.setEnabled(True)
         if self._insp_toggle_btn is not None:
             self._insp_toggle_btn.setEnabled(True)
@@ -2419,14 +2414,18 @@ class StudioWindow(QMainWindow):
                     hybrid_live=True,
                     expected_plan=expected_plan,
                 )
-                self._log_queue.put(f"[{status.upper()}] {rid} -> {summary}")
+                self._log_queue.put(f"[{run_status_label(status.upper(), summary)}] {rid} -> {summary}")
             except HardLimitError as e:
-                self._log_queue.put(f"[BLOCKED] {e}")
+                label = run_status_label("BLOCKED", {"shutdown": ex.last_shutdown})
+                self._log_queue.put(f"[{label}] {e}")
             except WarningAckRequiredError as e:
-                self._log_queue.put(f"[경고 확인 필요] {e}")
+                label = run_status_label("경고 확인 필요", {"shutdown": ex.last_shutdown})
+                self._log_queue.put(f"[{label}] {e}")
                 self._warn_queue.put(str(e))
             except Exception as e:  # noqa: BLE001
-                self._log_queue.put(f"[FAILED] {type(e).__name__}: {e}")
+                status = "ABORTED" if ex.last_status == "aborted" else "FAILED"
+                label = run_status_label(status, {"shutdown": ex.last_shutdown})
+                self._log_queue.put(f"[{label}] {type(e).__name__}: {e}")
             finally:
                 self._active_executor = None
                 self._log_queue.put("__RUN_DONE__")

@@ -7,6 +7,7 @@ import time
 
 from ..core.bus import Priority
 from ..core.driver import BaseDriver
+from ..output_state import output_is_on, output_state
 
 _NUM = re.compile(r"[-+]?\d+(?:\.\d*)?(?:[Ee][-+]?\d+)?")
 
@@ -84,7 +85,7 @@ class Driver(BaseDriver):
         return self.raw_ws(":OUTP ON" if on else ":OUTP OFF", priority=Priority.CONTROL if on else Priority.EMERGENCY)
 
     def output_is_on(self, priority: Priority = Priority.CONTROL) -> bool:
-        return self.raw_query(":OUTP?", priority=priority).strip().endswith("1")
+        return output_is_on("keithley2400", self.raw_query(":OUTP?", priority=priority))
 
     def verify_current(self, amps: float):
         func = self.raw_query(":SOUR:FUNC?").strip('"')
@@ -116,20 +117,23 @@ class Driver(BaseDriver):
 
     def safe_off(self, tries: int = 10, reason: str = "finish") -> bool:
         """EMERGENCY 우선순위로 대기 명령을 취소하고 OUTPUT OFF 및 레벨 0을 확인."""
-        io_err = self.transport.io_errors
+        self.last_safe_off_status = "unverified"
         with self.transport.worker.emergency_stop(self.device_id, keep_latched=(reason == "estop")):
-            for _ in range(tries):
+            for attempt in range(tries):
                 try:
                     self.raw_write(":OUTP OFF", pause=0.02, priority=Priority.EMERGENCY)
                     lvl_cmd = ":SOUR:VOLT:LEV 0" if self.mode == "V" else ":SOUR:CURR:LEV 0"
                     self.raw_write(lvl_cmd, pause=0.02, priority=Priority.EMERGENCY)
-                    if self.raw_query(":OUTP?", priority=Priority.EMERGENCY).strip().endswith("0"):
+                    reply = self.raw_query(":OUTP?", priority=Priority.EMERGENCY)
+                    if output_state("keithley2400", reply) == "OFF":
                         self.last_safe_off_status = "verified_off"
                         return True
-                except io_err:
-                    pass
+                except NotImplementedError:
+                    break
                 except Exception:  # noqa: BLE001
                     pass
+                if attempt + 1 == tries:
+                    break
                 try:
                     self.transport.reopen(priority=Priority.EMERGENCY)
                 except Exception:  # noqa: BLE001

@@ -32,10 +32,30 @@ _SAFE_OFF_LABELS: dict[str, str] = {
     "passive": "출력 없음",
 }
 
+# Hioki restores its minimum test level and has no switchable OFF readback.
+SWITCHABLE_OUTPUT_ROLES = frozenset({"source_meter", "pulse_generator", "temperature_controller"})
+
+
+def run_status_label(status: str, summary: dict) -> str:
+    """Keep acquisition status separate from the final shutdown result."""
+    uncertain = [alias for alias, result in (summary.get("shutdown") or {}).items()
+                 if result not in ("verified_off", "passive")]
+    if uncertain:
+        return f"{status} / OFF 미확인 ({', '.join(uncertain)})"
+    return status
+
 
 def safe_off_status_label(status: str) -> str:
     """장비 안전 종료 상태 코드를 사용자 표시용 문자열로 변환한다."""
     return _SAFE_OFF_LABELS.get(status, "미확인")
+
+
+def safe_off_result(dev, ok: bool) -> str:
+    """Command success alone is not evidence of an OFF readback."""
+    status = getattr(dev, "last_safe_off_status", "unverified")
+    if not ok:
+        return "failed"
+    return status if status in _SAFE_OFF_LABELS else "unverified"
 
 
 def shutdown_devices_by_bus(
@@ -72,9 +92,7 @@ def shutdown_devices_by_bus(
                     ok = bool(dev.safe_off(reason=reason))
                 except TypeError:
                     ok = bool(dev.safe_off())
-                status = str(getattr(dev, "last_safe_off_status", "verified_off" if ok else "failed"))
-                if not ok and status == "verified_off":
-                    status = "failed"
+                status = safe_off_result(dev, ok)
                 if status == "failed":
                     _safe_log(f"!! [{alias}] safe_off() 확인 실패 (미확인) — 장비 전면 패널 확인 필요 !!")
                 elif status == "unverified":
@@ -188,6 +206,8 @@ class BaseDriver:
             with self.transport.worker.emergency_stop(self.device_id, keep_latched=(reason == "estop")):
                 if "output_off" in self.spec.commands:
                     self.raw_write(self.spec.commands["output_off"], priority=Priority.EMERGENCY)
+                    self.last_safe_off_status = "unverified"
+                elif SWITCHABLE_OUTPUT_ROLES.intersection(self.spec.roles) or "impedance_analyzer" in self.spec.roles:
                     self.last_safe_off_status = "unverified"
                 else:
                     self.last_safe_off_status = "passive"

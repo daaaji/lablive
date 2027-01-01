@@ -471,6 +471,7 @@ class RecipeRunner:
         self._has_completed_run = False
         self._shutdown_lock = threading.Lock()
         self._shutdown_results_by_alias: dict[str, tuple[str, str, str]] = {}
+        self.last_shutdown: dict[str, str] = {}
 
     def latch_emergency_stop(self) -> EstopRequest:
         """현재 실행 중인 버스 워커에 즉시 ESTOP 래치를 적용하고 실행 중단 이벤트를 설정한다."""
@@ -558,6 +559,7 @@ class RecipeRunner:
         parent_run_id: str | None = None,
         step_index: int | None = None,
     ) -> tuple[str, dict[str, Any], str]:
+        self.last_shutdown = {}
         params = recipe.resolve_params(raw_params)
         evt = abort_event if abort_event is not None else threading.Event()
         bus_manager = BusManager()
@@ -731,6 +733,7 @@ class RecipeRunner:
             with self._active_lock:
                 final_reason = "estop" if self._estop_active else status
             self._shutdown_active_devices(reason=final_reason, close_after=True)
+            self.last_shutdown = {alias: result[2] for alias, result in shutdown_results.items()}
             with guard_cleanup(run_id, "종료 DB 기록", self.log):
                 if resolving and shutdown_results:
                     summary["phase"] = "resolve_devices"
@@ -741,5 +744,5 @@ class RecipeRunner:
                     )
                     run_created = True
                 if run_created:
-                    summary["shutdown"] = {alias: result[2] for alias, result in shutdown_results.items()}
+                    summary["shutdown"] = self.last_shutdown
                     self.store.finish_run(run_id, status, summary, log=self.log)

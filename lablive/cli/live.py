@@ -114,7 +114,7 @@ def main(argv=None):
         pm.close()
         k.close()
     report(s, a, prof, log)
-    return 1 if s.fault else 0
+    return 1 if s.fault or not s.meta.get("k_off_ok") else 0
 
 
 def parse_widths(txt):

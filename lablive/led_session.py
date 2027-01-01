@@ -433,11 +433,12 @@ class LedSession:
                         self.fault = f"{s.name} comm error: {s.error}"
                         break
             if self.fault and self.led_on:
-                self.event(f"FAULT: {self.fault} -> LED OFF")
+                self.event(f"FAULT: {self.fault} -> LED OFF requested")
                 self._led_off()
 
     def _led_off(self):
         with self._off_lock:
+            self.meta["k_off_ok"] = None  # Never reuse a previous confirmation during a retry.
             was_on = self.led_on
             self.led_on = False          # 먼저 내려야 꺼지는 동안의 0 A가 판정/피팅에 안 섞임
             if was_on and self.t_on:
