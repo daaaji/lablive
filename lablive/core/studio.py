@@ -63,7 +63,8 @@ from .. import __version__, config
 from .bench import emergency_shutdown, load_bench, scan_all_buses
 from .binding import check_bindings, mode_port, output_errors, role_specs
 from .http_analysis import connection_settings
-from .driver import DriverRegistry, run_status_label, safe_off_status_label
+from .driver import DriverRegistry, run_status_label
+from .estop import EstopReport, perform_estop
 from .flow import (
     FlowEdge,
     FlowEngine,
@@ -820,6 +821,8 @@ class StudioWindow(QMainWindow):
         self._plot_queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._status_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self._output_queue: queue.Queue[tuple[str, bool | None]] = queue.Queue()
+        self._estop_queue: queue.Queue[tuple[object, EstopReport]] = queue.Queue()
+        self._idle_estop = None
         self._warn_queue: queue.Queue[str] = queue.Queue()
         self._log_queue: queue.Queue[str] = queue.Queue()
         self._abort_event: threading.Event | None = None
@@ -2308,6 +2311,22 @@ class StudioWindow(QMainWindow):
 
         while True:
             try:
+                token, report = self._estop_queue.get_nowait()
+            except queue.Empty:
+                break
+            # Active executions publish their own per-device states. Ignore
+            # late idle readbacks after a new run or a newer request.
+            if token is self._idle_estop:
+                for key in self._toolbar_toggles:
+                    state = report.output_state(key)
+                    self._driver_output_state[key] = state
+                    self._sync_toggle_ui(key, state)
+            self._append_log(("장비 OFF 확인\n" if report.ok else "ESTOP 경고\n") + report.summary)
+            if not report.ok:
+                QMessageBox.warning(self, "ESTOP 경고", report.summary)
+
+        while True:
+            try:
                 wmsg = self._warn_queue.get_nowait()
             except queue.Empty:
                 break
@@ -2375,6 +2394,7 @@ class StudioWindow(QMainWindow):
         for ni in self._node_items.values():
             ni.set_status_text("대기")
         self.engine.clear_buffers()
+        self._idle_estop = None
         self._abort_event = threading.Event()
         self._running = True
         self.btn_run.setEnabled(False)
@@ -2441,14 +2461,15 @@ class StudioWindow(QMainWindow):
         self.stop_run()
         ex = self._active_executor
         request = ex.latch_emergency_stop() if ex is not None else None
+        token = object()
+        self._idle_estop = token if ex is None else None
         self._log_queue.put("!! 비상 OFF (ESTOP) 실행 중 !!")
 
         def _worker() -> None:
-            statuses = emergency_shutdown(self.drv_reg, self.sim, request)
-            ok_all = all(st in ("verified_off", "passive") for _, _, st in statuses)
-            msgs = [f"{name} @ {addr}: {safe_off_status_label(st)}" for name, addr, st in statuses]
-            self.store.log_audit(event_type="estop", operator="studio", target="all", new_obj={"ok": ok_all}, reason="Studio ESTOP")
-            self._log_queue.put("ESTOP: " + (", ".join(msgs) if msgs else "대상 장비 없음"))
+            report = perform_estop(
+                emergency_shutdown, self.drv_reg, self.sim, request, bench_path=self.bench_path,
+                store_factory=lambda: self.store, operator="studio")
+            self._estop_queue.put((token, report))
 
         threading.Thread(target=_worker, daemon=True).start()
 

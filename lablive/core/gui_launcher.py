@@ -19,7 +19,8 @@ from typing import Any
 
 from .. import __version__, config
 from .bench import SIM_DEVICES, emergency_shutdown, load_bench, save_bench, scan_all_buses
-from .driver import DriverRegistry, run_status_label, safe_off_status_label
+from .driver import DriverRegistry, run_status_label
+from .estop import perform_estop
 from .identity import address_key, manual_ids
 from .export import export_runs
 from .recipe import Recipe, RecipeRegistry, RecipeRunner, RunAbortedError, coerce_param
@@ -984,28 +985,20 @@ class PlatformApp(tk.Tk):
         self.run_tab.append_log("!! 비상 OFF (ESTOP) 실행 중 !!")
 
         def _worker() -> None:
-            statuses = emergency_shutdown(self.drv_reg, self.sim, request)
-            ok_all = all(st in ("verified_off", "passive") for _, _, st in statuses)
-            results = [f"{name} @ {addr}: {safe_off_status_label(st)}" for name, addr, st in statuses]
-            self.store.log_audit(
-                event_type="estop",
-                operator=operator,
-                target="all",
-                new_obj={"ok": ok_all},
-                reason="GUI 비상 정지",
-            )
-            summary = "\n".join(results) if results else "감지된 출력 장비 없음"
-            self.post_ui(lambda: self._on_estop_done(summary, ok_all))
+            report = perform_estop(
+                emergency_shutdown, self.drv_reg, self.sim, request, bench_path=self.bench_path,
+                store_factory=lambda: self.store, operator=operator)
+            self.post_ui(lambda: self._on_estop_done(report.summary, report.ok))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_estop_done(self, summary: str, ok_all: bool) -> None:
         self.run_tab.append_log(f"ESTOP 결과:\n{summary}")
-        self.limits_tab.refresh()
         if ok_all:
-            messagebox.showinfo("ESTOP 완료", summary, parent=self)
+            messagebox.showinfo("장비 OFF 확인", summary, parent=self)
         else:
-            messagebox.showerror("ESTOP 경고", "일부 장비 OFF 확인 실패 — 전면 패널 확인!\n" + summary, parent=self)
+            messagebox.showerror("ESTOP 경고", "장비 전면 패널과 실행 상태를 확인하세요.\n" + summary, parent=self)
+        self.limits_tab.refresh()
 
     def on_close(self) -> None:
         if self._after_id is not None:

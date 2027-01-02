@@ -74,6 +74,26 @@ class ReservationBook:
         self.path = Path(bench_path).resolve().with_name("reservations.db")
         self.scope = "sim" if sim else "live"
 
+    def active_addresses(self) -> set[str]:
+        """Read other processes' claims without waiting for or modifying the book."""
+        if not self.path.exists():
+            return set()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            # Older books have no creation times. Do not migrate them during ESTOP.
+            field = "pid_start" if any(r[1] == "pid_start" for r in db.execute(
+                "PRAGMA table_info(allocations)")) else "NULL"
+            rows = db.execute(f"""SELECT resource, pid, {field} FROM allocations
+                                  WHERE scope=? AND pid<>? AND resource LIKE 'address:%'""",
+                              (self.scope, os.getpid())).fetchall()
+        starts = {pid: _process_start(pid) for pid in {r[1] for r in rows}}
+        addresses = set()
+        for resource, pid, started in rows:
+            current = starts[pid]
+            if current == 0 or (current is not None and started is not None and current != started):
+                continue
+            addresses.add(address_key(resource.removeprefix("address:")))
+        return addresses
+
     @contextmanager
     def transaction(self, *, process_starts=None):
         self.path.parent.mkdir(parents=True, exist_ok=True)

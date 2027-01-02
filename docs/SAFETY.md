@@ -4,12 +4,16 @@
 
 - [x] 모의 Keithley 2400 두 대에서 초기 표본 전송 후 Hold 등록 전에 수동 OFF를 완료한다. 23번은 잘못된 ON 통지 없이 `out_on=0` 표본을 보내고 24번은 계속 측정한다. 23번을 명시적으로 다시 켜면 2 V 설정을 복원한다. `test_dual_keithley2400_independent_addresses_and_toggles`에서 작업 스레드를 해당 시점에 멈춰 수정 전 실패와 수정 후 10회 연속 통과를 확인했다.
 - [x] 모의 Keithley 2400의 전압·전류 Hold 설정 중 수동 OFF가 먼저 완료되면 뒤늦은 출력 ON 명령을 차단하고 실행을 실패로 종료한다. `test_k2400_manual_off_during_setup_blocks_late_hold_on` 참조. 모의 OFF 표본은 실장비의 전기적 출력 차단을 입증하지 않는다.
-- [ ] 가짜 버스에서 긴 I/O 도중 ESTOP을 요청한다. 대기 중인 일반 명령이 재실행되지 않고 현재 I/O가 끝나거나 타임아웃된 직후 정지 절차가 시작되는지 확인한다. 요청부터 출력 차단 확인까지 걸린 시간을 기록한다.
+- [x] 모의 2400의 진행 중 I/O를 ESTOP 요청 후 약 100 ms 더 유지했다. 대기 ON은 취소됐고 수동 ON은 거부됐다. 단일 측정에서 요청 후 162.20 ms, I/O 대기 해제 후 49.17 ms에 모의 OFF가 확인됐다. 실장비 시간 보장값은 아니다. `test_estop_waits_for_in_flight_io_after_caller_timeout_and_transport_timeout`, `test_active_workflow_executor_estop_cancels_queued_and_blocks_manual_toggle`
 - [ ] 종료와 명령 제출을 동시에 시도한다. 신규 요청을 차단하고 대기자 모두에게 취소 또는 종료 예외를 전달한다. 진행 중인 I/O 정리 후 연결과 워커가 남지 않아야 한다.
 - [ ] 정상 종료·오류·사용자 중단 경로에서 장비별 안전 종료를 시험한다. 출력 OFF 명령 후 상태를 조회하고 응답이 없거나 조회를 지원하지 않으면 ‘미확인’으로 표시한다.
 - [ ] 별칭·주소와 물리 장비 식별자를 구분한다. 같은 모델 두 대는 독립 제어하고 한 장비를 두 주소로 중복 점유하면 차단한다. 시리얼이 없거나 모호하면 사용자가 매핑을 확인한다.
 - [ ] 같은 스텝에서 같은 물리 채널에 서로 다른 설정을 쓰는 노드 두 개를 배치한다. 명시적인 순서나 제어권 이전이 없으면 실행 전에 두 노드를 표시하고 출력을 막는다. 다른 채널은 장비가 독립 제어를 지원하는 경우에만 허용한다.
-- [ ] ESTOP 이후 이전 실행의 대기 명령과 수동 토글로 출력이 다시 켜지지 않는지 확인한다. 종료 확인 실패를 UI·로그·알림 모두에서 ‘미확인’으로 유지한다.
+- [x] 동일 실행에서 ESTOP 이후 대기 명령과 수동 ON을 차단하고 Hold 복원 중 정지 시 ON 호출 0건을 확인했다. Studio 모의 로그·경고창·툴바와 감사 기록에서 실패·미확인을 구분했다. `test_estop_during_restore_never_calls_output`, `test_partial_failure`, 03 종료 기록
+
+## ESTOP 판정 (2027-01-02 모의 검증)
+
+장비 OFF 확인과 실행 종료를 구분한다. [명령과 결과](PLATFORM.md#estop-결과-읽기) 참조. 별도 프로세스의 명령 큐나 재출력은 CLI에서 차단할 수 없다. 점유 조회는 읽기 전용이며 현재 PID와 종료·재사용이 확인된 PID를 제외한다. 외부 PID 확인이 불가능하면 점유를 유지한다. 측정 전용으로 확인되지 않은 미탐색 외부 점유 주소는 보수적으로 미확인 처리한다. `test_external_passive_devices_excluded`, `test_local_not_yet_open_is_not_external`, `test_stale_claim`, `test_reused_pid`, `test_active_process_not_confirmed_by_readback`
 
 ## 출력 OFF 판정 (2027-01-01 모의 검증)
 

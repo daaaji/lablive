@@ -15,7 +15,7 @@
   lablive export <run_ids...> -o <out>       체크 항목 다중 시트 .xlsx / CSV 폴더 / CSV ZIP 내보내기
   lablive gui [--sim]                        범용 플랫폼 GUI 런처 실행
   lablive studio [--sim]                     PySide6/pyqtgraph 노드형 실시간 감시 스튜디오
-  lablive estop [--sim]                      연결된 출력 장비 전체 비상 OFF (최우선 큐)
+  lablive estop [--sim]                      감지된 출력 장비 비상 OFF (별도 실행 중단 미보장)
 """
 from __future__ import annotations
 
@@ -28,7 +28,8 @@ import sys
 
 from .. import __version__, config
 from ..core.bench import emergency_shutdown, load_bench, save_bench, scan_all_buses
-from ..core.driver import SWITCHABLE_OUTPUT_ROLES, DriverRegistry, run_status_label, safe_off_status_label
+from ..core.driver import SWITCHABLE_OUTPUT_ROLES, DriverRegistry, run_status_label
+from ..core.estop import perform_estop
 from ..core.identity import address_key, manual_ids
 from ..core.export import export_runs
 from ..core.recipe import RecipeRegistry, RecipeRunner
@@ -37,12 +38,16 @@ from ..core.store import LabStore
 from . import common
 
 
-def _init_env(args):
+def _configure_home(args):
     common._utf8_console()
     if getattr(args, "home", None):
         config.set_home(args.home)
     if getattr(args, "sim", False) and not getattr(args, "home", None):
         config.set_home(os.path.join(config.home(), "sim"))
+
+
+def _init_env(args):
+    _configure_home(args)
     if args.cmd == "runs":
         # Historical records must be readable even with missing or broken plugins.
         return None, None, LabStore(config.db_file()), None
@@ -206,7 +211,8 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--out", help="검증 보고서 상위 폴더")
 
     # estop
-    p_es = sub.add_parser("estop", help="출력 장비 전체 비상 OFF (EMERGENCY 우선순위)")
+    p_es = sub.add_parser("estop", help="감지된 출력 장비 비상 OFF",
+                          description="장비 OFF만 확인합니다. 다른 프로세스의 중단과 재출력 방지는 보장하지 않습니다.")
     p_es.add_argument("--sim", action="store_true")
 
     return ap
@@ -279,6 +285,20 @@ def main(argv=None):
             return 1
         print(json.dumps(runs, ensure_ascii=False, indent=2))
         return 0
+    if a.cmd == "estop":
+        _configure_home(a)
+        registry_error = None
+        try:
+            registry = DriverRegistry().load_all(extra_dirs=(os.path.join(config.home(), "drivers"),))
+        except Exception as exc:
+            registry_error = str(exc)
+            registry = DriverRegistry().load_all()
+        report = perform_estop(
+            emergency_shutdown, registry, a.sim, None, bench_path=config.bench_file(),
+            store_factory=lambda: LabStore(config.db_file()), operator="cli", registry_error=registry_error)
+        print(report.summary)
+        return 0 if report.ok else 1
+
     drv_reg, rec_reg, store, limits = _init_env(a)
 
     if a.cmd == "bench":
@@ -546,14 +566,6 @@ def main(argv=None):
             return 1
         run_studio(home=config.home(), sim=a.sim)
         return 0
-
-    if a.cmd == "estop":
-        statuses = emergency_shutdown(drv_reg, a.sim, request=None, warn=print)
-        for name, addr, status in statuses:
-            print(f"  ESTOP {name} @ {addr}: {safe_off_status_label(status)}")
-        ok_all = all(status in ("verified_off", "passive") for _, _, status in statuses)
-        store.log_audit(event_type="estop", operator="cli", target="all", new_obj={"ok": ok_all}, reason="비상 정지")
-        return 0 if ok_all else 1
 
     return 2
 

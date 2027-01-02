@@ -10,7 +10,7 @@ from typing import Any, Callable, NamedTuple
 import yaml
 
 from .bus import BusCancelledError, BusManager, bus_key
-from .driver import BaseDriver, DriverRegistry, shutdown_devices_by_bus
+from .driver import SWITCHABLE_OUTPUT_ROLES, BaseDriver, DriverRegistry, shutdown_devices_by_bus
 from .identity import MappingError, address_key, identity_keys, manual_ids
 from .reservations import DeviceLease, OccupiedError, endpoint_keys
 
@@ -65,12 +65,17 @@ def emergency_shutdown(
                 name, addr = hit.get("driver"), hit.get("address")
                 if not name or not addr or not eligible(addr):
                     continue
-                if not {"source_meter", "pulse_generator", "impedance_analyzer"}.intersection(hit.get("roles") or []):
+                roles = hit.get("roles") or []
+                if not SWITCHABLE_OUTPUT_ROLES.intersection(roles) and "impedance_analyzer" not in roles:
+                    if roles:
+                        results.append((name, addr, "passive"))
                     continue
                 seen.add(address_key(addr))
                 groups.setdefault(bus_key(addr), []).append((name, addr))
-        except Exception:
+        except Exception as exc:
             results.append(("장비 검색", "-", "failed"))
+            if warn:
+                warn(str(exc))
         return groups
 
     with ThreadPoolExecutor(thread_name_prefix="estop") as pool:
@@ -90,6 +95,7 @@ def emergency_shutdown(
                 results.extend(stopped)
             except Exception:
                 results.append(("활성 장비", "-", "failed"))
+                busy_buses.update(owned_buses)
             # A driver may still be opening when the active shutdown takes its snapshot.
             reported = {address_key(addr) for _, addr, _ in results}
             for addr in sorted(request.owned):
@@ -193,7 +199,9 @@ def _scan_visa(
         for pattern in ("GPIB?*::INSTR", "USB?*::INSTR"):
             try:
                 resources = list(rm.list_resources(pattern))
-            except Exception:  # noqa: BLE001
+            except Exception as exc:
+                if warn:
+                    warn(f"{pattern} 검색 실패: {exc}")
                 continue
             for res in sorted(resources):
                 if eligible is not None and not eligible(res):
@@ -225,6 +233,8 @@ def _scan_visa(
                         hit["roles"] = list(spec.roles)
                 except Exception as e:  # noqa: BLE001
                     hit["idn"] = f"(응답 없음: {e})"
+                    if warn:
+                        warn(f"{res} {hit['idn']}")
                 finally:
                     if inst is not None:
                         try:
@@ -243,13 +253,16 @@ def _scan_visa(
 def _scan_serial(
     registry: DriverRegistry, skip_addresses: set[str] | None = None,
     eligible: Callable[[str], bool] | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """COM 포트를 읽기 전용(*IDN?)으로 탐색 (등록된 serial 드라이버의 baud 기준)."""
     out: list[dict[str, Any]] = []
     try:
         from ..newport1936 import echo_off
         from ..serialdev import kick, list_ports_info, scan_instruments
-    except Exception:  # noqa: BLE001
+    except Exception as exc:
+        if warn:
+            warn(f"COM 검색 실패: {exc}")
         return out
     probes = []
     seen_bauds: set[tuple[str, int]] = set()
@@ -274,7 +287,9 @@ def _scan_serial(
         if not ports:
             return out
         res = scan_instruments(probes, ports=ports, roles={"newport1936": "pm", "keithley2400": "k"})
-    except Exception:  # noqa: BLE001
+    except Exception as exc:
+        if warn:
+            warn(f"COM 검색 실패: {exc}")
         return out
     skip = {s.upper() for s in (skip_addresses or set())}
     for r in res:
@@ -431,7 +446,7 @@ def _scan_live(registry, warn, skip_addresses, eligible):
     cx_hits = _scan_chromex(registry, skip_addresses, eligible)
     cx_addrs = {h["address"].upper() for h in cx_hits}
     merged_skip = {s.upper() for s in (skip_addresses or set())} | cx_addrs
-    results += _scan_serial(registry, merged_skip or None, eligible)
+    results += _scan_serial(registry, merged_skip or None, eligible, warn=warn)
     results += cx_hits
     return results
 

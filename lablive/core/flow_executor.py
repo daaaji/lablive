@@ -192,6 +192,10 @@ class WorkflowExecutor:
             return False, "; ".join(w.message() for w in report.warnings)
 
         new_meta = dict(meta)
+        with self._dev_lock:
+            if (self._estop_active or not self._manual_control_ready
+                    or self._active_devices.get(dev_key) is not dev):
+                return False, "정지 중이거나 실행이 종료되었습니다."
         if not mode.update_live(dev, params, new_meta):
             return False, "이 모드는 실시간 설정 변경을 지원하지 않습니다."
 
@@ -248,6 +252,12 @@ class WorkflowExecutor:
                 if hold_entries:
                     _nid, mode, params, meta = hold_entries[0]
                     restored_msg = mode.restore_output(dev, params, meta)
+                # Restoration can span several I/O calls. The bus latch also
+                # rejects a submission racing the final check.
+                with self._dev_lock:
+                    if (self._estop_active or not self._manual_control_ready
+                            or self._active_devices.get(dev_key) is not dev):
+                        return False
                 dev.output(True)
                 with self._dev_lock:
                     if not self._manual_control_ready or self._active_devices.get(dev_key) is not dev:

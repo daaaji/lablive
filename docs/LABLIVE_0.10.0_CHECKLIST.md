@@ -70,10 +70,10 @@
 
 대상은 `lablive/cli/platform.py`, `lablive/core/bench.py`, `bus.py`, `flow_executor.py`, `recipe.py`다.
 
-- [ ] CLI에서 검색 결과가 빈 경우를 재현한다. 대상 0건, 검색 실패, 알려진 활성 대상 누락, 일부 장비 실패를 구분한다. `all([])`로 성공 처리하지 않는다.
-- [ ] 종료 코드, 사용자 메시지, 감사 로그에 대상 수와 장비별 확인 결과를 일치시킨다. 기록 실패로 실제 정지 시도가 생략되지 않도록 한다.
-- [ ] 동일 프로세스에서는 대기 명령 취소, 수동 ON 차단, 종료 경합, 지연된 응답을 검사한다. 별도 CLI에서 정지를 요청한 경우에는 장비 OFF 확인과 실행 중인 다른 프로세스의 정지 확인을 구분한다.
-- [ ] **통과** — 대상 0건·부분 실패는 0이 아닌 종료 코드와 미확인 사유를 남긴다. 활성 실행의 정지 확인 없이 전체 정지 성공을 표시하지 않는다. 별도 프로세스 정지를 보장할 수 없다면 그 한계를 화면과 설명서에 명시한다.
+- [x] CLI에서 검색 결과가 빈 경우를 재현한다. 대상 0건, 검색 실패, 알려진 활성 대상 누락, 일부 장비 실패를 구분한다. `all([])`로 성공 처리하지 않는다. · `test_no_targets`, `test_search_failure_is_not_a_device`, `test_active_address_missing`, `test_partial_failure`
+- [x] 종료 코드, 사용자 메시지, 감사 로그에 대상 수와 장비별 확인 결과를 일치시킨다. 기록 실패로 실제 정지 시도가 생략되지 않도록 한다. · `test_device_confirmation_only`, `test_audit_unavailable_does_not_block_off`, `test_claims_and_audit_errors_preserve_device_results`
+- [x] 동일 프로세스에서는 대기 명령 취소, 수동 ON 차단, 종료 경합, 지연된 응답을 검사한다. 별도 CLI에서 정지를 요청한 경우에는 장비 OFF 확인과 실행 중인 다른 프로세스의 정지 확인을 구분한다. · `test_bus_estop.py`, `test_estop_during_restore_never_calls_output`, `test_active_process_not_confirmed_by_readback`
+- [x] **통과** — 대상 0건·부분 실패는 0이 아닌 종료 코드와 미확인 사유를 남긴다. 활성 실행의 정지 확인 없이 전체 정지 성공을 표시하지 않는다. 별도 프로세스 정지를 보장할 수 없다면 그 한계를 화면과 설명서에 명시한다. · [ESTOP 결과 읽기](PLATFORM.md#estop-결과-읽기), 03 모의 검증 기록
 
 ## 04 · P0 · 장비 명령 실패를 측정 결과에 반영
 
@@ -217,3 +217,11 @@
 - 두 2400 경로의 마지막 시도 후 재연결을 제거했다. 플랫폼의 조회 미지원은 수정 전 10회에서 1회로 줄고 재연결은 0회다(`test_no_reopen_after_unsupported_or_last_attempt`). `cli/common.py`에서 두 속도 시험의 OFF 실패를 NPLC 복원 전에 알리고 원래 측정 예외를 보존한다(`test_speed_preserves_off_warning_on_restore_error`).
 - `core/recipe.py`와 `core/flow_executor.py`에서 정리 후 결과를 보존한다. `core/gui_launcher.py`와 `core/studio.py`의 실패·중단 표시에서 빠지던 OFF 미확인과 장비 별칭을 확인했다(`test_exception_labels_after_shutdown`). `test_unknown_badge_is_red`와 임시 홈 `studio --sim`의 Qt offscreen 검사로 미확인 배지 색상 #555555 → #c62828 및 툴바·속성창 표시를 확인했다.
 - `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 결과 331건 수집·통과(기존 325 + 검토 후 6), 실패·오류·건너뜀 0건, 106.012초. `.\.venv\Scripts\python.exe -B -m lablive.cli.selftest`는 최초 정상 펄스 4개로 기준 5개 미달, 변경 없이 단독 재실행 시 6개로 17/17 통과했다. 편차 원인은 미확정이다. 실장비·설치판 미검증. 다음은 03이며 P0 03–05 및 09–11 미완료로 출시 보류.
+
+### 2027-01-02 · 03 ESTOP 모의 검증 완료 · 기준 5d0e29e
+
+- `cli/platform.py`, `core/estop.py`, `bench.py`, `reservations.py`에서 장비 확인 범위와 점유 판정을 통일했다. 수정 전 `test_estop_report.py` 최초 9건은 실패 7·오류 2였다. 빈 검색의 성공 반환과 감사 DB 오류 시 정지 생략을 재현했다. 수정 후 대상 0건·검색 실패·활성 누락·부분 실패는 코드 1이고 확인된 출력 장비 2대만 있을 때 코드 0이다. 저장 실패 시에도 OFF 결과를 표시한다.
+- 검토 재현 6건은 실패 5·오류 1이었다. 측정 전용 3대와 SMU가 출력 대상 4건으로 잡히던 사례는 1건으로 수정했다. 동일 PID·종료·재사용 PID를 제외하고 식별 불가 외부 PID는 유지한다. 온도 제어기 검색 결과에 OFF를 시도하며 사용자 드라이버 디렉터리 접근 실패 시 내장 드라이버로 계속한다. `test_temperature_controller_is_stopped`, `test_user_driver_directory_unreadable`
+- `core/flow_executor.py`에서 Hold 복원 중 ESTOP이 걸리면 ON 호출과 실시간 변경을 차단한다. 기존 `bus.py`와 `recipe.py`의 대기 취소·종료 경합·지연 응답은 `test_bus_estop.py` 24건으로 검증했다. [모의 지연 시험](SAFETY.md)에서 요청 후 162.20 ms에 OFF를 확인했다. 정상·실패·사용자 중단은 `test_warning_scope_and_normal_run`, `test_failure_and_user_abort` 참조.
+- `core/gui_launcher.py`와 `studio.py`가 같은 판정을 표시한다. 임시 홈의 `studio --sim`에서 Qt offscreen으로 기본 검색과 빈 검색을 실행했다. 경고창 각 1회, 2400 툴바·속성창 OFF → 미확인 전환을 검증했다. 별도 Python 프로세스의 `estop --sim`은 2400·81110A OFF, Hioki 미확인으로 대상 3건·코드 1이었다. 부모가 점유한 4대 중 2400만 외부 점유로 남았고 감사 로그에 `process_unconfirmed`가 기록됐다.
+- `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v` 결과 351건 수집·통과(기존 331 + 신규 20), 실패·오류·건너뜀 0건, 114.274초. 실장비 연결·출력 변경 없이 모의 검증만 수행했다. 별도 CLI는 타 프로세스 실행 중단 및 재출력을 통제할 수 없다. 다음은 04다. P0 04–05 및 09–11 미완료, Windows 설치판·실장비 미검증으로 출시 보류.
